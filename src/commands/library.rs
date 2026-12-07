@@ -14,7 +14,10 @@ use std::collections::HashSet;
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 #[cfg(debug_assertions)]
@@ -25,6 +28,37 @@ mod error;
 
 const RECENT_META_CACHE_TTL: Duration = Duration::from_secs(30);
 const RECENT_NETWORK_METADATA_TIMEOUT: Duration = Duration::from_millis(150);
+const MAX_CONCURRENT_NETWORK_PROBES: usize = 8;
+
+static ACTIVE_NETWORK_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+struct NetworkProbeSlot;
+
+impl NetworkProbeSlot {
+    fn try_acquire() -> Option<Self> {
+        let mut current = ACTIVE_NETWORK_PROBES.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_NETWORK_PROBES {
+                return None;
+            }
+            match ACTIVE_NETWORK_PROBES.compare_exchange(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for NetworkProbeSlot {
+    fn drop(&mut self) {
+        ACTIVE_NETWORK_PROBES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 fn map_db_open_error(error: crate::db::DbError) -> LibraryError {
     LibraryError::new(LibraryErrorCode::DatabaseOpenFailed, error.to_string())
@@ -56,9 +90,13 @@ fn should_prune_recent_error(error: &io::Error) -> bool {
 
 fn probe_recent_metadata(path: &Path) -> RecentMetadataProbe {
     let result = if is_network_location(path) {
+        let Some(slot) = NetworkProbeSlot::try_acquire() else {
+            return RecentMetadataProbe::TimedOut;
+        };
         let path = path.to_path_buf();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let _slot = slot;
             let _ = tx.send(fs::symlink_metadata(&path));
         });
         match rx.recv_timeout(RECENT_NETWORK_METADATA_TIMEOUT) {
@@ -99,9 +137,22 @@ fn toggle_star_impl(path: String) -> LibraryResult<bool> {
     res
 }
 
-#[tauri::command]
-pub fn list_starred(sort: Option<SortSpec>) -> ApiResult<DirListing> {
+pub(crate) fn list_starred_sync(sort: Option<SortSpec>) -> ApiResult<DirListing> {
     map_api_result(list_starred_impl(sort))
+}
+
+#[tauri::command]
+pub async fn list_starred(sort: Option<SortSpec>) -> ApiResult<DirListing> {
+    let result = tauri::async_runtime::spawn_blocking(move || list_starred_impl(sort))
+        .await
+        .map_err(|error| {
+            LibraryError::new(
+                LibraryErrorCode::ListFailed,
+                format!("Starred listing task failed: {error}"),
+            )
+        })
+        .and_then(|inner| inner);
+    map_api_result(result)
 }
 
 fn list_starred_impl(sort: Option<SortSpec>) -> LibraryResult<DirListing> {
@@ -123,9 +174,22 @@ fn list_starred_impl(sort: Option<SortSpec>) -> LibraryResult<DirListing> {
     })
 }
 
-#[tauri::command]
-pub fn list_recent(sort: Option<SortSpec>) -> ApiResult<DirListing> {
+pub(crate) fn list_recent_sync(sort: Option<SortSpec>) -> ApiResult<DirListing> {
     map_api_result(list_recent_impl(sort))
+}
+
+#[tauri::command]
+pub async fn list_recent(sort: Option<SortSpec>) -> ApiResult<DirListing> {
+    let result = tauri::async_runtime::spawn_blocking(move || list_recent_impl(sort))
+        .await
+        .map_err(|error| {
+            LibraryError::new(
+                LibraryErrorCode::ListFailed,
+                format!("Recent listing task failed: {error}"),
+            )
+        })
+        .and_then(|inner| inner);
+    map_api_result(result)
 }
 
 fn list_recent_impl(sort: Option<SortSpec>) -> LibraryResult<DirListing> {

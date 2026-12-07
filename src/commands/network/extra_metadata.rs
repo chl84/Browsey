@@ -80,7 +80,9 @@ fn parse_uri_for_extra(value: &str) -> Option<ParsedUri> {
 
     let (user, host_port) = match authority.rsplit_once('@') {
         Some((left, right)) => {
-            let decoded_user = safe_percent_decode(left.trim());
+            // Strip any embedded `:password` so secrets never leak into Properties.
+            let raw_user = left.split_once(':').map(|(u, _)| u).unwrap_or(left);
+            let decoded_user = safe_percent_decode(raw_user.trim());
             (
                 if decoded_user.is_empty() {
                     None
@@ -187,11 +189,22 @@ fn safe_percent_decode(value: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| value.to_string())
 }
 
+fn redact_password_from_uri(path: &str) -> String {
+    match url::Url::parse(path.trim()) {
+        Ok(mut url) if url.password().is_some() => {
+            let _ = url.set_password(None);
+            url.to_string()
+        }
+        _ => path.to_string(),
+    }
+}
+
 pub(crate) fn build_network_uri_extra_metadata(path: &str) -> ExtraMetadataResult {
+    let safe_address = redact_password_from_uri(path);
     let mut fields: Vec<ExtraMetadataField> = vec![ExtraMetadataField::new(
         "address",
         "Address",
-        path.to_string(),
+        safe_address,
     )];
 
     if let Some(parsed) = parse_uri_for_extra(path) {
@@ -269,5 +282,16 @@ mod tests {
         assert_eq!(value_for_key(&result, "protocol"), Some("DAV"));
         assert_eq!(value_for_key(&result, "host"), Some("files.example.local"));
         assert_eq!(value_for_key(&result, "path"), Some("/Documents"));
+    }
+
+    #[test]
+    fn build_network_uri_extra_metadata_redacts_embedded_password() {
+        let result = build_network_uri_extra_metadata(
+            "sftp://alice:super-secret@example.local:2222/home/alice",
+        );
+        assert_eq!(value_for_key(&result, "user"), Some("alice"));
+        let address = value_for_key(&result, "address").unwrap();
+        assert!(!address.contains("super-secret"));
+        assert_eq!(address, "sftp://alice@example.local:2222/home/alice");
     }
 }

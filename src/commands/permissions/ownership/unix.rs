@@ -384,7 +384,21 @@ fn run_ownership_with_pkexec(
         )
     })?;
 
-    let mut child = Command::new("pkexec")
+    let pkexec_bin = crate::binary_resolver::resolve_binary_checked("pkexec").map_err(|error| {
+        if error.code() == crate::binary_resolver::BinaryResolverErrorCode::NotFound {
+            PermissionsError::new(
+                PermissionsErrorCode::ElevatedRequired,
+                "pkexec is not installed; cannot request elevated ownership change",
+            )
+        } else {
+            PermissionsError::new(
+                PermissionsErrorCode::HelperStartFailed,
+                format!("Failed to resolve pkexec: {error}"),
+            )
+        }
+    })?;
+
+    let mut child = Command::new(&pkexec_bin)
         .arg(&exe)
         .arg(OWNERSHIP_HELPER_FLAG)
         .stdin(Stdio::piped())
@@ -405,18 +419,15 @@ fn run_ownership_with_pkexec(
             }
         })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        if let Err(e) = stdin.write_all(&payload) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(PermissionsError::from_io_error(
-                PermissionsErrorCode::HelperIoError,
-                "Failed to send helper request",
-                e,
-            ));
-        }
-    }
+    // Write request payload on a separate thread so payloads > pipe buffer size
+    // cannot deadlock and early exits (e.g. cancelled polkit auth, exit 126)
+    // still surface their real exit code instead of failing with BrokenPipe.
+    let writer_handle = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            stdin.write_all(&payload)
+        })
+    });
 
     let output = child.wait_with_output().map_err(|e| {
         PermissionsError::from_io_error(
@@ -425,8 +436,16 @@ fn run_ownership_with_pkexec(
             e,
         )
     })?;
+    let write_result = writer_handle.and_then(|handle| handle.join().ok());
     let parsed_stdout = parse_ownership_helper_response(&output.stdout)?;
     if output.status.success() {
+        if let Some(Err(e)) = write_result {
+            return Err(PermissionsError::from_io_error(
+                PermissionsErrorCode::HelperIoError,
+                "Failed to send helper request",
+                e,
+            ));
+        }
         if let Some(error) = parsed_stdout {
             return Err(error);
         }
@@ -493,6 +512,13 @@ fn set_ownership_batch_impl(
         let capabilities =
             super::super::filesystem::filesystem_capabilities(&target, meta.is_dir())?;
         capabilities.ensure_editable(true)?;
+        // Never allow the elevated helper to mutate ownership on network mounts.
+        if !allow_pkexec_retry && capabilities.network {
+            return Err(PermissionsError::new(
+                PermissionsErrorCode::PermissionDenied,
+                "Elevated ownership changes are not allowed on network mounts",
+            ));
+        }
         let current_gid = meta.gid();
         let uid_update = desired_uid.filter(|uid| *uid != current_uid);
         let gid_update = desired_gid.filter(|gid| *gid != current_gid);

@@ -40,7 +40,7 @@ pub use network_delete::{can_trash_paths, network_delete_entries, network_delete
 pub use open_ops::open_entry;
 pub(crate) use open_ops::open_path_without_recent;
 pub use startup_ops::get_startup_path;
-pub(crate) use trash::resolve_pending_trash;
+pub(crate) use trash::{resolve_pending_trash, restore_trashed_for_undo, retrash_for_redo};
 pub use trash::{
     cleanup_stale_trash_staging, empty_trash, list_trash, move_to_trash, move_to_trash_many,
     purge_trash_items, restore_trash_items,
@@ -331,14 +331,14 @@ fn create_folder_impl(
             "Folder name cannot be empty",
         ));
     }
-    if trimmed.contains(['/', '\\']) {
+    if !crate::fs_utils::is_single_normal_filename(&name) {
         return Err(FsError::new(
             FsErrorCode::InvalidInput,
-            "Folder name cannot contain path separators",
+            "Folder name must be a single filename without path separators or relative segments",
         ));
     }
     let target = base.join(&name);
-    if target.exists() {
+    if fs::symlink_metadata(&target).is_ok() {
         return Err(FsError::new(
             FsErrorCode::TargetExists,
             "A file or directory with that name already exists",
@@ -381,15 +381,15 @@ fn create_file_impl(
             "File name cannot be empty",
         ));
     }
-    if trimmed.contains(['/', '\\']) {
+    if !crate::fs_utils::is_single_normal_filename(&name) {
         return Err(FsError::new(
             FsErrorCode::InvalidInput,
-            "File name cannot contain path separators",
+            "File name must be a single filename without path separators or relative segments",
         ));
     }
 
     let target = base.join(&name);
-    if target.exists() {
+    if fs::symlink_metadata(&target).is_ok() {
         return Err(FsError::new(
             FsErrorCode::TargetExists,
             "A file or directory with that name already exists",

@@ -329,10 +329,12 @@ fn eject_by_device_number(device_number: u32) -> FsResult<()> {
                 &mut required,
                 ptr::null_mut(),
             );
-            if required == 0 {
+            if (required as usize) < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
                 continue;
             }
-            let mut detail_buf = vec![0u8; required as usize];
+            // Align to u32 so casting to SP_DEVICE_INTERFACE_DETAIL_DATA_W is properly aligned.
+            let word_len = (required as usize).div_ceil(size_of::<u32>());
+            let mut detail_buf = vec![0u32; word_len];
             let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             let mut dev_info: SP_DEVINFO_DATA = zeroed();
@@ -350,13 +352,18 @@ fn eject_by_device_number(device_number: u32) -> FsResult<()> {
                 continue;
             }
 
-            // DevicePath is a null-terminated UTF-16 string
+            // DevicePath is a null-terminated UTF-16 string; bound scan to the allocated buffer.
             let dev_path_ptr = (*detail_ptr).DevicePath.as_ptr();
-            let mut len = 0usize;
-            while *dev_path_ptr.add(len) != 0 {
-                len += 1;
+            let buf_start = detail_buf.as_ptr() as usize;
+            let path_start = dev_path_ptr as usize;
+            let buf_bytes = word_len * size_of::<u32>();
+            if path_start < buf_start || path_start >= buf_start + buf_bytes {
+                continue;
             }
-            let dev_path = String::from_utf16_lossy(std::slice::from_raw_parts(dev_path_ptr, len));
+            let max_u16_len = (buf_start + buf_bytes - path_start) / size_of::<u16>();
+            let raw_slice = std::slice::from_raw_parts(dev_path_ptr, max_u16_len);
+            let len = raw_slice.iter().position(|&c| c == 0).unwrap_or(raw_slice.len());
+            let dev_path = String::from_utf16_lossy(&raw_slice[..len]);
             let file = match OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -416,16 +423,26 @@ fn eject_by_device_number(device_number: u32) -> FsResult<()> {
 }
 
 pub fn eject_drive(path: &str) -> FsResult<()> {
-    // Expect something like "D:\"; normalize to "D:".
-    let drive = path.trim_end_matches(['\\', '/']);
-    let mut chars = drive.chars();
-    let letter = chars
-        .next()
-        .ok_or_else(|| FsError::new(FsErrorCode::InvalidPath, "Invalid drive path"))?;
-    if !letter.is_ascii_alphabetic() {
-        return Err(FsError::new(FsErrorCode::InvalidPath, "Invalid drive path"));
+    // Only accept exact drive roots like "D:" or "D:\" — reject arbitrary paths.
+    let drive = path.trim().trim_end_matches(['\\', '/']);
+    let bytes = drive.as_bytes();
+    if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return Err(FsError::new(
+            FsErrorCode::InvalidPath,
+            "Invalid drive root path",
+        ));
     }
-    let target = format!("{}:", letter.to_ascii_uppercase());
+    let letter = (bytes[0] as char).to_ascii_uppercase();
+    let root = format!("{letter}:\\");
+    let root_w: Vec<u16> = root.encode_utf16().chain(iter::once(0)).collect();
+    let drive_type = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+    if !matches!(drive_type, DRIVE_REMOVABLE | DRIVE_CDROM) {
+        return Err(FsError::new(
+            FsErrorCode::InvalidInput,
+            format!("Refusing to eject non-removable drive {letter}:"),
+        ));
+    }
+    let target = format!("{letter}:");
 
     // Primary path: ask Configuration Manager to eject the device (same mechanism as Explorer).
     match device_number_for_drive(letter.to_ascii_uppercase()) {

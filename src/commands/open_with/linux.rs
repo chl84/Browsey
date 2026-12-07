@@ -464,13 +464,49 @@ fn linux_application_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn is_shell_binary(program: &str) -> bool {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "ash" | "csh" | "tcsh"
+    )
+}
+
+fn contains_file_placeholder(token: &str) -> bool {
+    let mut chars = token.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        match chars.next() {
+            Some('%') => {}
+            Some('f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn command_from_exec(entry: &DesktopEntry, target: &Path) -> OpenWithResult<(String, Vec<String>)> {
     let mut tokens = shell_words::split(&entry.exec)
         .map_err(|e| OpenWithError::invalid_input(format!("Failed to parse Exec: {e}")))?;
     if tokens.is_empty() {
         return Err(OpenWithError::invalid_input("Exec is empty"));
     }
+    if contains_file_placeholder(&tokens[0]) {
+        return Err(OpenWithError::invalid_input(
+            "Desktop Exec executable must not expand file placeholders",
+        ));
+    }
+    let program_is_shell = is_shell_binary(&tokens[0]);
     let target_str = target.to_string_lossy().to_string();
+    let target_uri = url::Url::from_file_path(target)
+        .map(String::from)
+        .unwrap_or_else(|_| target_str.clone());
     let desktop_str = entry.path.to_string_lossy().to_string();
     let parent = target
         .parent()
@@ -483,7 +519,21 @@ fn command_from_exec(entry: &DesktopEntry, target: &Path) -> OpenWithResult<(Str
         .unwrap_or_default();
 
     let mut used_placeholder = false;
-    for token in &mut tokens {
+    let mut prev_was_shell_c = false;
+    for (idx, token) in tokens.iter_mut().enumerate() {
+        if idx > 0 && program_is_shell && prev_was_shell_c && contains_file_placeholder(token) {
+            return Err(OpenWithError::invalid_input(
+                "Refusing to substitute file path inside shell command string",
+            ));
+        }
+        let is_shell_c = idx > 0
+            && program_is_shell
+            && (token == "-c"
+                || token == "-lc"
+                || token == "-cl"
+                || token == "-ic"
+                || token == "-ci");
+
         // Only scan the original Exec token. Substituted names and paths are
         // opaque arguments, even when they contain percent sequences.
         let mut expanded = String::with_capacity(token.len());
@@ -494,8 +544,12 @@ fn command_from_exec(entry: &DesktopEntry, target: &Path) -> OpenWithResult<(Str
                 continue;
             }
             match chars.next() {
-                Some('f' | 'F' | 'u' | 'U') => {
+                Some('f' | 'F') => {
                     expanded.push_str(&target_str);
+                    used_placeholder = true;
+                }
+                Some('u' | 'U') => {
+                    expanded.push_str(&target_uri);
                     used_placeholder = true;
                 }
                 Some('d' | 'D') => {
@@ -518,6 +572,7 @@ fn command_from_exec(entry: &DesktopEntry, target: &Path) -> OpenWithResult<(Str
             }
         }
         *token = expanded;
+        prev_was_shell_c = is_shell_c;
     }
 
     let mut args: Vec<String> = tokens.into_iter().filter(|s| !s.is_empty()).collect();
@@ -710,6 +765,46 @@ mod tests {
             assert_eq!(program, "viewer");
             assert_eq!(args, [target.to_string_lossy().as_ref(), "Viewer %i", "%f"]);
         }
+    }
+
+    #[test]
+    fn command_from_exec_blocks_executable_and_shell_c_injection_and_encodes_uri() {
+        let target = Path::new("/tmp/a #100% file.txt");
+
+        let exec_placeholder = DesktopEntry {
+            name: "Bad".into(),
+            comment: None,
+            exec: "%f --flag".into(),
+            mime_types: vec![],
+            icon: None,
+            terminal: false,
+            path: PathBuf::from("/demo/bad.desktop"),
+        };
+        assert!(command_from_exec(&exec_placeholder, target).is_err());
+
+        let shell_c = DesktopEntry {
+            name: "ShellBad".into(),
+            comment: None,
+            exec: "sh -c 'open %f'".into(),
+            mime_types: vec![],
+            icon: None,
+            terminal: false,
+            path: PathBuf::from("/demo/shell.desktop"),
+        };
+        assert!(command_from_exec(&shell_c, target).is_err());
+
+        let uri_entry = DesktopEntry {
+            name: "UriViewer".into(),
+            comment: None,
+            exec: "viewer %u".into(),
+            mime_types: vec![],
+            icon: None,
+            terminal: false,
+            path: PathBuf::from("/demo/uri.desktop"),
+        };
+        let (program, args) = command_from_exec(&uri_entry, target).unwrap();
+        assert_eq!(program, "viewer");
+        assert_eq!(args, ["file:///tmp/a%20%23100%25%20file.txt"]);
     }
     // GIO caches XDG paths globally. Exercise real persistence in a fresh child,
     // never mutate the test runner's environment or the user's mimeapps.list.

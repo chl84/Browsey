@@ -64,18 +64,31 @@ fn command_output_text(cmd: &str, args: &[&str]) -> Result<String, CmdError> {
 }
 
 #[cfg(not(target_os = "windows"))]
+fn parse_findmnt_source(stdout: &str) -> Option<String> {
+    let first = stdout.split_whitespace().next()?.trim();
+    // Strip Btrfs subvolume annotations such as `/dev/sdb1[/@]`.
+    let stripped = first.split('[').next()?.trim();
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 fn block_device_for_mount(target: &str) -> Option<String> {
+    if target.is_empty() || target.starts_with('-') || target.contains('\0') {
+        return None;
+    }
+    // Use `--mountpoint` (not `--target`) so an unmounted path never resolves
+    // upward to `/` or another parent filesystem.
     if let Ok(output) = Command::new("findmnt")
-        .args(["-n", "-o", "SOURCE", "--target", target])
+        .args(["-n", "-o", "SOURCE", "--mountpoint", "--", target])
         .output()
     {
         if output.status.success() {
             let src = String::from_utf8_lossy(&output.stdout);
-            if let Some(first) = src.split_whitespace().next() {
-                if !first.trim().is_empty() {
-                    return Some(first.trim().to_string());
-                }
-            }
+            return parse_findmnt_source(&src);
         }
     }
     None
@@ -101,6 +114,7 @@ struct LsblkDevice {
     fstype: Option<String>,
     #[serde(rename = "type")]
     kind: String,
+    #[allow(dead_code)]
     rm: bool,
     tran: Option<String>,
     pkname: Option<String>,
@@ -319,6 +333,40 @@ pub(super) fn is_local_block_mount(path: &str) -> NetworkResult<bool> {
 }
 
 #[cfg(not(target_os = "windows"))]
+fn is_protected_system_mount(mount: &str) -> bool {
+    let trimmed = mount.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        trimmed,
+        "/" | "/boot"
+            | "/boot/efi"
+            | "/efi"
+            | "/home"
+            | "/usr"
+            | "/var"
+            | "/var/log"
+            | "/etc"
+            | "/opt"
+            | "/srv"
+            | "/root"
+            | "/nix"
+            | "/nix/store"
+            | "/cdrom"
+            | "/run/archiso/bootmnt"
+            | "/run/initramfs/live"
+            | "/lib/live/mount/medium"
+            | "[SWAP]"
+    ) || trimmed.starts_with("/boot/")
+        || trimmed.starts_with("/efi/")
+        || trimmed.starts_with("/nix/")
+        || trimmed.starts_with("/run/archiso/")
+        || trimmed.starts_with("/run/initramfs/")
+        || trimmed.starts_with("/lib/live/")
+}
+
+#[cfg(not(target_os = "windows"))]
 fn removable_usb_disk_for_partition(listing: &LsblkOutput, device: &str) -> Option<String> {
     let target = listing
         .blockdevices
@@ -335,32 +383,44 @@ fn removable_usb_disk_for_partition(listing: &LsblkOutput, device: &str) -> Opti
     if parent.kind != "disk" || !parent.path.starts_with("/dev/") {
         return None;
     }
-    let is_usb = |entry: &LsblkDevice| {
-        entry.rm
-            || entry
-                .tran
-                .as_deref()
-                .is_some_and(|transport| transport == "usb")
+    let has_usb_transport = |entry: &LsblkDevice| {
+        entry
+            .tran
+            .as_deref()
+            .is_some_and(|transport| transport.eq_ignore_ascii_case("usb"))
     };
-    if !is_usb(target) && !is_usb(parent) {
+    // Require USB transport explicitly — hot-plug SATA/eSATA/SAS disks can
+    // report RM=1 without being removable USB media.
+    if !(has_usb_transport(parent) || has_usb_transport(target)) {
+        return None;
+    }
+    // Check mounts directly on the parent disk too (e.g. hybrid live-USB ISOs).
+    if parent
+        .mountpoints
+        .iter()
+        .flatten()
+        .any(|mount| is_protected_system_mount(mount))
+    {
         return None;
     }
     // Never offer a system disk or a disk with active layered devices for
     // whole-drive formatting, even when the machine booted from USB.
-    let partitions: Vec<_> = listing
+    let children: Vec<_> = listing
         .blockdevices
         .iter()
         .filter(|entry| entry.pkname.as_deref() == Some(&parent.path))
         .collect();
-    if partitions.iter().any(|entry| {
-        entry.mountpoints.iter().flatten().any(|mount| {
-            matches!(
-                mount.as_str(),
-                "/" | "/boot" | "/boot/efi" | "/home" | "/usr" | "/var" | "[SWAP]"
-            )
-        })
+    if children.iter().any(|entry| entry.kind != "part") {
+        return None;
+    }
+    if children.iter().any(|entry| {
+        entry
+            .mountpoints
+            .iter()
+            .flatten()
+            .any(|mount| is_protected_system_mount(mount))
     }) || listing.blockdevices.iter().any(|entry| {
-        partitions
+        children
             .iter()
             .any(|partition| entry.pkname.as_deref() == Some(&partition.path))
     }) {
@@ -760,8 +820,23 @@ pub(super) fn list_mounts_sync() -> NetworkResult<Vec<MountInfo>> {
 
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub fn eject_drive(path: String, watcher: tauri::State<WatchState>) -> ApiResult<()> {
-    map_api_result(eject_drive_impl(path, watcher))
+pub async fn eject_drive(path: String, watcher: tauri::State<'_, WatchState>) -> ApiResult<()> {
+    // Drop the active directory watcher before ejecting; open handles can block safe removal.
+    if let Err(error) = watcher.replace(None).map_err(NetworkError::from) {
+        return map_api_result(Err(error));
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        fs_windows::eject_drive(&path).map_err(NetworkError::from)
+    })
+    .await
+    .map_err(|error| {
+        NetworkError::new(
+            NetworkErrorCode::TaskFailed,
+            format!("eject task failed: {error}"),
+        )
+    })
+    .and_then(|inner| inner);
+    map_api_result(result)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -832,6 +907,17 @@ fn format_removable_partition_impl(
     let _guard = super::usb_format::acquire_format_lock()?;
     let (listing, disk) = removable_usb_disk_for_mount(path)?;
     let client = super::usb_format::Client::connect(&udisks_object_path(&disk)?)?;
+    // Verify UDisks2 drive identity directly and against the inspected snapshot
+    // so an unplug/replug swap cannot format a different drive.
+    let identity = client.inspect_and_verify_usb_drive()?;
+    if let Some(pinned) = super::usb_format::take_pinned_usb_identity(path) {
+        if pinned != identity {
+            return Err(NetworkError::new(
+                NetworkErrorCode::FormatNotAllowed,
+                "The USB drive changed after inspection. Reopen Format USB and confirm the target drive again.",
+            ));
+        }
+    }
     // Check daemon support before unmounting, not only after replacing the table.
     client.ensure_can_format(filesystem.udisks_type())?;
     client.ensure_idle()?;
@@ -843,7 +929,12 @@ fn format_removable_partition_impl(
         .unwrap_or_default();
     report(UsbFormatProgress::new("Unmounting USB volumes", None));
     unmount_mounted_partitions(&listing, &disk)?;
-    let new_partition = client.format_disk(filesystem.udisks_type(), label.as_deref(), report)?;
+    let new_partition = client.format_disk(
+        filesystem.udisks_type(),
+        label.as_deref(),
+        Some(&identity),
+        report,
+    )?;
     // Formatting replaces the partition table and necessarily unmounts the old filesystem.
     // Mount the newly created filesystem so it is immediately visible in Partitions.
     report(UsbFormatProgress::new("Mounting USB drive", None));
@@ -864,7 +955,10 @@ pub async fn get_removable_usb_format_info(path: String) -> ApiResult<UsbFormatI
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _guard = super::usb_format::acquire_format_lock()?;
         let (listing, disk) = removable_usb_disk_for_mount(&path)?;
-        super::usb_format::Client::connect(&udisks_object_path(&disk)?)?.ensure_idle()?;
+        let client = super::usb_format::Client::connect(&udisks_object_path(&disk)?)?;
+        let identity = client.inspect_and_verify_usb_drive()?;
+        client.ensure_idle()?;
+        super::usb_format::remember_pinned_usb_identity(&path, identity);
         let device = listing
             .blockdevices
             .iter()
@@ -896,13 +990,6 @@ pub async fn get_removable_usb_format_info(path: String) -> ApiResult<UsbFormatI
     map_api_result(result)
 }
 
-#[cfg(target_os = "windows")]
-fn eject_drive_impl(path: String, watcher: tauri::State<WatchState>) -> NetworkResult<()> {
-    // Drop the active directory watcher before ejecting; open handles can block safe removal.
-    watcher.replace(None).map_err(NetworkError::from)?;
-    fs_windows::eject_drive(&path).map_err(NetworkError::from)
-}
-
 #[tauri::command]
 pub async fn list_mounts() -> ApiResult<Vec<MountInfo>> {
     map_api_result(list_mounts_impl().await)
@@ -925,33 +1012,84 @@ pub(super) fn list_mounts_sync() -> NetworkResult<Vec<MountInfo>> {
 }
 
 #[cfg(not(target_os = "windows"))]
-#[tauri::command]
-pub fn eject_drive(path: String, watcher: tauri::State<WatchState>) -> ApiResult<()> {
-    map_api_result(eject_drive_impl(path, watcher))
+fn validate_eject_path(path: &str) -> NetworkResult<&str> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains(['\0', '\r', '\n'])
+        || (!trimmed.starts_with('/') && !trimmed.contains("://"))
+    {
+        return Err(NetworkError::new(
+            NetworkErrorCode::InvalidUri,
+            "Invalid mount path for eject.",
+        ));
+    }
+    Ok(trimmed)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn eject_drive_impl(path: String, watcher: tauri::State<WatchState>) -> NetworkResult<()> {
-    // Drop watcher to avoid open handles during unmount
-    watcher.replace(None).map_err(NetworkError::from)?;
+fn is_mount_still_present(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    if block_device_for_mount(path).is_some() {
+        return true;
+    }
+    if let Ok(contents) = fs::read_to_string("/proc/self/mounts") {
+        let target = path.trim_end_matches('/');
+        for line in contents.lines() {
+            if let Some(mountpoint) = line.split_whitespace().nth(1) {
+                let decoded = mountpoint.replace("\\040", " ");
+                if decoded.trim_end_matches('/') == target {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub async fn eject_drive(path: String, watcher: tauri::State<'_, WatchState>) -> ApiResult<()> {
+    // Drop watcher on the command thread to avoid open handles during unmount.
+    if let Err(error) = watcher.replace(None).map_err(NetworkError::from) {
+        return map_api_result(Err(error));
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || eject_drive_blocking(&path))
+        .await
+        .map_err(|error| {
+            NetworkError::new(
+                NetworkErrorCode::TaskFailed,
+                format!("eject task failed: {error}"),
+            )
+        })
+        .and_then(|inner| inner);
+    map_api_result(result)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn eject_drive_blocking(path: &str) -> NetworkResult<()> {
+    let path = validate_eject_path(path)?;
 
     gio_mounts::ensure_gvfsd_fuse_running();
 
-    let device = block_device_for_mount(&path);
+    let device = block_device_for_mount(path);
 
     let mut errors: Vec<String> = Vec::new();
     let mut busy_detected = false;
 
     // Prefer gio (GVFS) if available; it handles user mounts.
-    match command_output("gio", &["mount", "-u", &path]) {
+    match command_output("gio", &["mount", "-u", "--", path]) {
         Ok(_) => {
             invalidate_network_discovery_cache();
             power_off_device(device);
             return Ok(());
         }
         Err(e) => {
-            // Ignore noisy gvfsd-fuse lookup errors on unmount.
-            if e.message.contains("gvfsd-fuse") {
+            // Only ignore noisy gvfsd-fuse lookup errors when the mount is
+            // verified to be gone; never power off a still-mounted device.
+            if e.message.contains("gvfsd-fuse") && !is_mount_still_present(path) {
                 invalidate_network_discovery_cache();
                 power_off_device(device);
                 return Ok(());
@@ -961,8 +1099,8 @@ fn eject_drive_impl(path: String, watcher: tauri::State<WatchState>) -> NetworkR
         }
     }
 
-    // Fallback: plain umount.
-    match command_output("umount", &[&path]) {
+    // Fallback: plain umount (never lazy `-l`, which could power off while dirty writes exist).
+    match command_output("umount", &["--", path]) {
         Ok(_) => {
             invalidate_network_discovery_cache();
             power_off_device(device);
@@ -989,13 +1127,6 @@ fn eject_drive_impl(path: String, watcher: tauri::State<WatchState>) -> NetworkR
         }
     } else {
         errors.push("no block device found for this mount".into());
-    }
-
-    // Optional lazy unmount if we only saw busy errors
-    if busy_detected && command_output("umount", &["-l", &path]).is_ok() {
-        invalidate_network_discovery_cache();
-        power_off_device(device);
-        return Ok(());
     }
 
     let msg = if busy_detected {
@@ -1025,24 +1156,31 @@ pub(super) async fn mount_partition_impl(path: String, app: tauri::AppHandle) ->
     if path.starts_with("mtp://") {
         return mount_mtp_uri_impl(path, app).await.map(|_| ());
     }
+    let classified = super::uri::classify_uri(&path);
     #[cfg(target_os = "linux")]
-    if super::uri::classify_uri(&path).kind == super::uri::NetworkUriKind::Mountable {
+    if classified.kind == super::uri::NetworkUriKind::Mountable {
         return mount_network_uri_impl(path, app).await.map(|_| ());
     }
-    let lower = path.to_ascii_lowercase();
-    let scheme = lower
-        .split_once("://")
-        .map(|(prefix, _)| prefix.to_string());
-    let fs_kind = scheme.unwrap_or_else(|| "gvfs".to_string());
-    runtime_lifecycle::emit_if_running(
-        &app,
-        "mounting-started",
-        json!({ "path": &path, "fs": &fs_kind, "outcome": "connecting" }),
-    );
-    let started = Instant::now();
-
-    if lower.contains("://") {
-        let path_for_mount = path.clone();
+    if path.contains("://") {
+        if classified.kind != super::uri::NetworkUriKind::Mountable {
+            return Err(NetworkError::new(
+                NetworkErrorCode::UnsupportedUri,
+                "Unsupported URI scheme for mounting.",
+            ));
+        }
+        let validated = if classified.scheme.as_deref() == Some("mtp") {
+            classified.normalized_uri.unwrap_or(path)
+        } else {
+            super::saved::connection_uri(&path, None)?
+        };
+        let fs_kind = classified.scheme.unwrap_or_else(|| "gvfs".to_string());
+        runtime_lifecycle::emit_if_running(
+            &app,
+            "mounting-started",
+            json!({ "path": &validated, "fs": &fs_kind, "outcome": "connecting" }),
+        );
+        let started = Instant::now();
+        let path_for_mount = validated.clone();
         let status = tauri::async_runtime::spawn_blocking(move || {
             gio_mounts::mount_uri_status(&path_for_mount)
         })
@@ -1060,7 +1198,7 @@ pub(super) async fn mount_partition_impl(path: String, app: tauri::AppHandle) ->
             &app,
             "mounting-done",
             json!({
-                "path": &path,
+                "path": &validated,
                 "fs": &fs_kind,
                 "ok": ok,
                 "outcome": outcome,
@@ -1069,28 +1207,33 @@ pub(super) async fn mount_partition_impl(path: String, app: tauri::AppHandle) ->
         );
         if ok {
             invalidate_network_discovery_cache();
-            Ok(())
-        } else {
-            Err(NetworkError::new(
-                NetworkErrorCode::MountFailed,
-                format!("Failed to mount {fs_kind}"),
-            ))
+            return Ok(());
         }
-    } else {
-        let duration_ms = started.elapsed().as_millis() as u64;
-        runtime_lifecycle::emit_if_running(
-            &app,
-            "mounting-done",
-            json!({
-                "path": &path,
-                "fs": &fs_kind,
-                "ok": true,
-                "outcome": "connected",
-                "duration_ms": duration_ms
-            }),
-        );
-        Ok(())
+        return Err(NetworkError::new(
+            NetworkErrorCode::MountFailed,
+            format!("Failed to mount {fs_kind}"),
+        ));
     }
+    let fs_kind = "gvfs";
+    runtime_lifecycle::emit_if_running(
+        &app,
+        "mounting-started",
+        json!({ "path": &path, "fs": fs_kind, "outcome": "connecting" }),
+    );
+    let started = Instant::now();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    runtime_lifecycle::emit_if_running(
+        &app,
+        "mounting-done",
+        json!({
+            "path": &path,
+            "fs": fs_kind,
+            "ok": true,
+            "outcome": "connected",
+            "duration_ms": duration_ms
+        }),
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1463,5 +1606,50 @@ server:/export /mnt/nfs nfs4 rw 0 0\n",
             !nfs_mount.removable,
             "network mounts should not inherit removable heuristics"
         );
+    }
+
+    #[test]
+    fn rejects_non_usb_removable_disks_and_live_or_efi_system_mounts() {
+        let sata_hotplug = LsblkOutput {
+            blockdevices: vec![
+                lsblk_device("/dev/sdb", "disk", true, Some("sata"), None),
+                lsblk_device("/dev/sdb1", "part", true, None, Some("/dev/sdb")),
+            ],
+        };
+        assert!(removable_usb_disk_for_partition(&sata_hotplug, "/dev/sdb1").is_none());
+
+        let mut live_disk = lsblk_device("/dev/sdc", "disk", true, Some("usb"), None);
+        live_disk.mountpoints = vec![Some("/run/archiso/bootmnt".into())];
+        let live_listing = LsblkOutput {
+            blockdevices: vec![
+                live_disk,
+                lsblk_device("/dev/sdc1", "part", true, None, Some("/dev/sdc")),
+            ],
+        };
+        assert!(removable_usb_disk_for_partition(&live_listing, "/dev/sdc1").is_none());
+
+        let mut efi_part = lsblk_device("/dev/sdd1", "part", true, None, Some("/dev/sdd"));
+        efi_part.mountpoints = vec![Some("/efi".into())];
+        let efi_listing = LsblkOutput {
+            blockdevices: vec![
+                lsblk_device("/dev/sdd", "disk", true, Some("usb"), None),
+                efi_part,
+                lsblk_device("/dev/sdd2", "part", true, None, Some("/dev/sdd")),
+            ],
+        };
+        assert!(removable_usb_disk_for_partition(&efi_listing, "/dev/sdd2").is_none());
+    }
+
+    #[test]
+    fn parses_btrfs_subvolume_findmnt_source_and_validates_eject_paths() {
+        assert_eq!(
+            parse_findmnt_source("/dev/sdb1[/@data]\n"),
+            Some("/dev/sdb1".to_string())
+        );
+        assert!(validate_eject_path("-f").is_err());
+        assert!(validate_eject_path("").is_err());
+        assert!(validate_eject_path("relative/path").is_err());
+        assert!(validate_eject_path("/run/media/user/USB").is_ok());
+        assert!(validate_eject_path("mtp://phone/").is_ok());
     }
 }

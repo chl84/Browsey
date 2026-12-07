@@ -54,8 +54,16 @@ fn gvfs_listing_reports_pending_metadata_paths() {
     let root = fixture.entries(2, false).join("gvfs");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("photo.jpg"), b"test-only").unwrap();
-    let (listing, pending) = collect_directory(&root, &HashSet::new(), None).unwrap();
+    // An ordinary local folder named `gvfs` must NOT be misclassified as a GVFS mount.
+    let (_local_listing, local_pending) = collect_directory(&root, &HashSet::new(), None).unwrap();
+    assert!(local_pending.is_empty());
+
+    // When entries belong to an actual GVFS/network mount, stub entries and pending metadata
+    // paths are reported for background refresh.
+    let (listing, pending) =
+        collect_directory_with(&root, &HashSet::new(), None, |_| true).unwrap();
     assert_eq!(listing.entries.len(), 1);
+    assert!(listing.entries[0].network);
     assert_eq!(pending.len(), 1);
     assert_eq!(
         listing.pending_metadata_paths,

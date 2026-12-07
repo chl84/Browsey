@@ -2,9 +2,10 @@
 Type=Application
 Name=Browsey
 Comment=Fast and minimalist file explorer
-Exec=browsey
+Exec=browsey %u
 Icon=browsey
 Terminal=false
 StartupWMClass=browsey
+MimeType=inode/directory;
 Categories=Utility;FileTools;FileManager;
 Keywords=files;explorer;manager;folders;

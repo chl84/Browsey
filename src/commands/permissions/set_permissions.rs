@@ -427,11 +427,7 @@ pub(super) fn set_permissions_batch(
                             let _ = fs::set_permissions(&target, revert);
                         }
                     }
-                    return Err(PermissionsError::from_io_error(
-                        PermissionsErrorCode::PermissionsUpdateFailed,
-                        "Failed to update permissions",
-                        e,
-                    ));
+                    return Err(e);
                 }
                 changed = true;
             }
