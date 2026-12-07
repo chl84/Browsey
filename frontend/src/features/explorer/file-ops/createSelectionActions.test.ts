@@ -189,14 +189,35 @@ describe('shared selection actions', () => {
     expect(services.deleteEntries).not.toHaveBeenCalled()
   })
 
-  it('uses trash IDs and does not enter the native delete/trash services in Wastebasket', async () => {
-    const { actions, activityApi } = setup({ currentView: () => 'trash' })
+  it('requires confirmation before purging in Wastebasket when confirmDelete is enabled', async () => {
+    const { actions, confirmDelete, activityApi } = setup({ currentView: () => 'trash' })
+    const trashed = { ...entry, trash_id: 'trash-id' }
+    expect(await actions.trash([trashed])).toBe(true)
+    expect(confirmDelete).toHaveBeenCalledWith([trashed], 'trash')
+    expect(services.purgeTrashItems).not.toHaveBeenCalled()
+    expect(activityApi.start).not.toHaveBeenCalled()
+  })
+
+  it('uses trash IDs and does not enter the native delete/trash services in Wastebasket when confirmation is disabled', async () => {
+    const { actions, activityApi, showToast } = setup({
+      currentView: () => 'trash',
+      confirmDeleteEnabled: () => false,
+    })
     await actions.trash([{ ...entry, trash_id: 'trash-id' }])
     expect(services.purgeTrashItems).toHaveBeenCalledWith(['trash-id'])
     // The purge command has no cancellation token; do not offer a fake Cancel.
     expect(vi.mocked(activityApi.start).mock.calls[0][2]).toBeUndefined()
     expect(services.moveToTrashMany).not.toHaveBeenCalled()
     expect(services.deleteEntries).not.toHaveBeenCalled()
+    expect(showToast).toHaveBeenCalledWith('Deleted')
+  })
+
+  it('blocks overlapping delete requests when another deletion is already active', async () => {
+    const { actions, confirmDelete } = setup({ isDeletionBusy: () => true })
+    expect(await actions.trash([entry])).toBe(false)
+    expect(await actions.deletePermanently([entry])).toBe(false)
+    expect(confirmDelete).not.toHaveBeenCalled()
+    expect(services.moveToTrashMany).not.toHaveBeenCalled()
   })
 
   it('prevents duplicate mutations and does not refresh a newly navigated location', async () => {

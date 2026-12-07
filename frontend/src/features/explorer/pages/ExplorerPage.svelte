@@ -6,6 +6,7 @@
   import CloudExportModal from '../components/CloudExportModal.svelte'
   import ConfirmActionModal from '@/shared/ui/ConfirmActionModal.svelte'
   import { createEmptyTrashModal } from '../modals/emptyTrashModal'
+  import { createRemoveBookmarkModal, formatRemoveBookmarkMessage } from '../modals/removeBookmarkModal'
   import { createUsbFormatModal } from '../modals/createUsbFormatModal'
   import { getErrorMessage } from '@/shared/lib/error'
   import { get } from 'svelte/store'
@@ -833,7 +834,8 @@
 
   const displayName = (entry: Entry) => {
     if (entry.kind === 'file' && entry.ext) {
-      return entry.name.replace(new RegExp(`\\.${entry.ext}$`), '')
+      const suffix = `.${entry.ext}`
+      return entry.name.endsWith(suffix) ? entry.name.slice(0, -suffix.length) : entry.name
     }
     return entry.name
   }
@@ -1121,6 +1123,7 @@
     cancelConflicts,
   } = fileOps
   const archivePasswordState = fileOps.archivePasswordModal.state
+  let isSelectionDeleting = () => false
   const {
     deleteModal,
     deleteState,
@@ -1154,6 +1157,7 @@
     getCurrentPath: () => get(current),
     loadPath: (path, opts) => loadRaw(path, opts),
     parentPath,
+    isDeletionBusy: () => isSelectionDeleting(),
     checkDuplicatesModal,
     computeDirStats,
   }))
@@ -1173,9 +1177,11 @@
     getCurrentPath: () => get(current),
     confirmDeleteEnabled: () => get(explorer.confirmDelete),
     confirmDelete: (entries, mode) => modalActions.confirmDelete(entries, mode),
+    isDeletionBusy: () => deleteModal.isDeleting(),
     reloadCurrent,
     showToast,
   })
+  isSelectionDeleting = () => selectionActions.isDeleting()
 
   const fileActions = createExplorerFileActions({
     selectionActions, activityApi,
@@ -1500,9 +1506,18 @@
     void loadDirIfIdle(path)
   }
 
+  const removeBookmarkModal = createRemoveBookmarkModal({
+    removeBookmark,
+    onRemoved: (path) => {
+      bookmarksStore.update((list) => list.filter((b) => b.path !== path))
+    },
+    showToast,
+  })
+  const removeBookmarkState = removeBookmarkModal.state
+
   const handleSidebarRemoveBookmark = (path: string) => {
-    void removeBookmark(path)
-    bookmarksStore.update((list) => list.filter((b) => b.path !== path))
+    const existing = get(bookmarksStore).find((b) => b.path === path)
+    removeBookmarkModal.open(existing ?? { label: path, path })
   }
 
   const handleSidebarPartitionSelect = (path: string) => {
@@ -1913,4 +1928,14 @@
   danger
   onConfirm={() => void emptyTrashModal.confirm()}
   onCancel={emptyTrashModal.close}
+/>
+<ConfirmActionModal
+  open={$removeBookmarkState.target !== null}
+  busy={$removeBookmarkState.busy}
+  title="Remove bookmark?"
+  message={formatRemoveBookmarkMessage($removeBookmarkState.target)}
+  confirmLabel="Remove"
+  danger
+  onConfirm={() => void removeBookmarkModal.confirm()}
+  onCancel={removeBookmarkModal.close}
 />

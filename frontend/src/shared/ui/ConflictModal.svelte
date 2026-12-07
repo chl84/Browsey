@@ -20,7 +20,7 @@
     <svelte:fragment slot="header">Items already exist</svelte:fragment>
     <p>{conflicts.length} item{conflicts.length === 1 ? '' : 's'} are already present in the destination.</p>
     <div class="conflicts">
-      {#each conflicts as conflict (conflict.target)}
+      {#each conflicts as conflict, idx (`${conflict.src}\0${conflict.target}\0${idx}`)}
         <div class="row">
           <div class="name">
             {conflict.src}

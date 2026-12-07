@@ -13,6 +13,7 @@ export type ExplorerCallbacks = {
   onEntriesChanged?: () => void
   onCurrentChange?: (path: string) => void
   onOpenEntry?: (entry: Entry) => void | Promise<void>
+  onNavigateDir?: (path: string, opts: { recordHistory: boolean }) => Promise<void>
 }
 
 export const emptyListingFacets = (): ListingFacets => ({

@@ -15,7 +15,7 @@ const b: Entry = { ...a, path: '/mock/b', name: 'b' }
 
 const setup = (overrides: Partial<Parameters<typeof createExplorerFileActions>[0]> = {}) => {
   const deps = {
-    selectionActions: { copy: vi.fn(), cut: vi.fn(), trash: vi.fn(), trashDropped: vi.fn(), deletePermanently: vi.fn() },
+    selectionActions: { copy: vi.fn(), cut: vi.fn(), trash: vi.fn(), trashDropped: vi.fn(), deletePermanently: vi.fn(), isDeleting: vi.fn(() => false) },
     activityApi: { start: vi.fn(), requestCancel: vi.fn(), cleanup: vi.fn(), cleanupAll: vi.fn(async () => {}), clearNow: vi.fn(), hideSoon: vi.fn(), reportProgress: vi.fn(), hasHideTimer: () => false },
     currentView: (): CurrentView => 'dir', getCurrentPath: () => '/mock',
     getSelected: () => new Set([a.path]), getEntries: () => [a, b], getFilteredEntries: () => [a],
@@ -51,6 +51,15 @@ describe('Explorer file-action orchestration', () => {
       await activityApi.cleanup()
       activityApi.clearNow()
     }
+  })
+
+  it('blocks rename shortcut in Wastebasket and Network views', () => {
+    const trash = setup({ currentView: () => 'trash' })
+    expect(trash.actions.rename()).toBe(false)
+    expect(trash.startRename).not.toHaveBeenCalled()
+    const network = setup({ currentView: () => 'network' })
+    expect(network.actions.rename()).toBe(false)
+    expect(network.startRename).not.toHaveBeenCalled()
   })
 
   it('reads current selection for every copy/cut instead of capturing initial values', async () => {

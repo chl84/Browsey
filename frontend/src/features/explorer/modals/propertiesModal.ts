@@ -591,7 +591,7 @@ export const createPropertiesModal = (deps: Deps) => {
       if (currToken !== token) return
       state.update((s) => ({
         ...s,
-        entry: { ...entry, ...times },
+        entry: s.entry ? { ...s.entry, ...times } : { ...entry, ...times },
       }))
     } catch (err) {
       const code = getErrorCode(err)
@@ -692,6 +692,7 @@ export const createPropertiesModal = (deps: Deps) => {
         group?: Access
         other?: Access
       }>('set_permissions', payload)
+      if (activeToken !== token) return
       if (targets.length > 1) {
         await loadPermissionsMulti(current.targets, activeToken)
         return

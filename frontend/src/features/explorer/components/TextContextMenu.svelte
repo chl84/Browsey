@@ -47,8 +47,12 @@
       const text = value.slice(selectionStart, selectionEnd)
       if (text.length === 0) return
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text)
-        return
+        try {
+          await navigator.clipboard.writeText(text)
+          return
+        } catch {
+          // fall through to execCommand
+        }
       }
     }
     document.execCommand('copy')
@@ -61,7 +65,11 @@
       const text = value.slice(selectionStart, selectionEnd)
       if (text.length === 0) return
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text)
+        try {
+          await navigator.clipboard.writeText(text)
+        } catch {
+          document.execCommand('copy')
+        }
       } else {
         document.execCommand('copy')
       }
@@ -126,12 +134,15 @@
   const handleSelect = async (id: ActionId) => {
     const el = target
     if (!el) return
-    focusTarget(el)
-    if (id === 'copy') await copySelection(el)
-    else if (id === 'cut') await cutSelection(el)
-    else if (id === 'paste') await pasteText(el)
-    else if (id === 'select-all') selectAll(el)
-    onClose()
+    try {
+      focusTarget(el)
+      if (id === 'copy') await copySelection(el)
+      else if (id === 'cut') await cutSelection(el)
+      else if (id === 'paste') await pasteText(el)
+      else if (id === 'select-all') selectAll(el)
+    } finally {
+      onClose()
+    }
   }
 
   $: filteredActions = actions.filter((a) => {

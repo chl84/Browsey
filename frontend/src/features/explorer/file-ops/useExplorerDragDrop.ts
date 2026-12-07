@@ -68,7 +68,15 @@ export const useExplorerDragDrop = (deps: Deps) => {
   let listening = false
   // WebKitGTK can finish the DOM source before Tauri delivers its native drop.
   // Keep only a successful same-window completion, never an abandoned offer.
-  let completedDrop: { paths: string[]; dest: string; point: DropPosition; mode: Mode | null; expires: number; cloudToken?: string } | null = null
+  let completedDrop: {
+    paths: string[]
+    dest: string
+    point: DropPosition
+    mode: Mode | null
+    expires: number
+    cloudToken?: string
+    canTrash?: boolean
+  } | null = null
   const modeCache = new Map<string, Promise<Mode>>()
   const resolvedModes = new Map<string, Mode>()
   let sourceEntries = new Map<string, Entry>()
@@ -258,7 +266,14 @@ export const useExplorerDragDrop = (deps: Deps) => {
     else navigation.update(point, !hoverOpenedAt && allowed && allowed.path !== deps.currentPath() ? allowed : null)
   }
 
-  const performDrop = async (dest: string | null, paths: string[], keys: Modifiers, native: boolean, completedMode?: Mode | null) => {
+  const performDrop = async (
+    dest: string | null,
+    paths: string[],
+    keys: Modifiers,
+    native: boolean,
+    completedMode?: Mode | null,
+    completedCanTrash?: boolean,
+  ) => {
     if (transferring) return
     const trash = dest === wastebasketDropPath
     const accepted = dest !== null && (trash
@@ -276,7 +291,8 @@ export const useExplorerDragDrop = (deps: Deps) => {
     transferring = true
     try {
       if (trash) {
-        if (!await checkTrash(paths)) {
+        const trashAllowed = completedCanTrash ?? await checkTrash(paths)
+        if (!trashAllowed) {
           if (token === session) deps.showToast('These items cannot be moved to the trash. Nothing was deleted.')
           return
         }
@@ -362,7 +378,7 @@ export const useExplorerDragDrop = (deps: Deps) => {
         if (completed?.cloudToken === cloudToken && completed.expires >= Date.now()
           && dest === completed.dest && point.x === completed.point.x && point.y === completed.point.y) {
           if (!consumeCloud(cloudToken)) return
-          await performDrop(dest, completed.paths, noModifiers, false, completed.mode)
+          await performDrop(dest, completed.paths, noModifiers, false, completed.mode, completed.canTrash)
           return
         }
         if (cloudSource?.token === cloudToken) {
@@ -507,7 +523,10 @@ export const useExplorerDragDrop = (deps: Deps) => {
     const completed = successful ? { paths: [...dragPaths], dest, point: { ...lastPoint! },
       mode: sourceMode ?? (modifiers.ctrlKey || modifiers.metaKey ? 'copy' : modifiers.shiftKey ? 'cut'
         : resolvedModes.get(JSON.stringify([dragPaths, dest])) ?? null), expires: Date.now() + 2000,
-      cloudToken: cloudSource?.token } : null
+      cloudToken: cloudSource?.token,
+      canTrash: dest === wastebasketDropPath && dragPaths.some(isCloudPath)
+        ? dragPaths.every(path => sourceEntries.get(path)?.capabilities?.canTrash === true)
+        : undefined } : null
     handleRowDragEnd()
     completedDrop = completed
   }

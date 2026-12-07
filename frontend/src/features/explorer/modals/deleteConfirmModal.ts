@@ -11,6 +11,7 @@ type Deps = {
   activityApi: ActivityApi
   reloadCurrent: () => Promise<void>
   getCurrentPath?: () => string | null
+  isDeletionBusy?: () => boolean
   showToast: (msg: string) => void
 }
 
@@ -29,7 +30,7 @@ export const createDeleteConfirmModal = (deps: Deps) => {
   const isCloudPath = (path: string) => path.startsWith('rclone://')
 
   const open = (entries: Entry[], mode: DeleteConfirmState['mode'] = 'default') => {
-    if (deleting) { showToast('Wait for the current deletion to finish or cancel it first.'); return }
+    if (deleting || deps.isDeletionBusy?.()) { showToast('Wait for the current deletion to finish or cancel it first.'); return }
     if (mode === 'default' && entries.some(entry => entry.network || entry.path.includes('/gvfs/'))) mode = 'network'
     state.set({ open: true, targets: entries, mode })
   }
@@ -38,15 +39,25 @@ export const createDeleteConfirmModal = (deps: Deps) => {
 
   const confirm = async () => {
     const current = get(state)
-    if (!current.open || current.targets.length === 0 || deleting) return
+    if (!current.open || current.targets.length === 0 || deleting || deps.isDeletionBusy?.()) return
     deleting = true
-    // The confirmation is complete. Let the operation's shared progress UI
-    // receive cancellation instead of trapping it behind the modal overlay.
-    if (current.mode === 'network' || current.mode === 'network-trash') close()
+    const refreshTarget = getCurrentPath?.() ?? null
+    const isSameLocation = () => !refreshTarget || !getCurrentPath || getCurrentPath() === refreshTarget
+    // The confirmation is complete. Always close the modal so the shared Topbar
+    // progress & Cancel button is never trapped behind the modal overlay.
+    close()
     const progressEvent = `delete-progress-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    const cloudDelete =
+      current.mode !== 'trash' && current.targets.length > 0 && current.targets.every((t) => isCloudPath(t.path))
     try {
-      await activityApi.start(current.mode === 'network-trash' ? 'Moving to trash / deleting…' : 'Deleting…', progressEvent,
-        activityApi.requestCancel ? () => void activityApi.requestCancel?.(progressEvent) : undefined, { completeOnReply: current.targets.some(t => isCloudPath(t.path)) })
+      await activityApi.start(
+        current.mode === 'network-trash' ? 'Moving to trash / deleting…' : 'Deleting…',
+        progressEvent,
+        current.mode === 'trash' || !activityApi.requestCancel
+          ? undefined
+          : () => void activityApi.requestCancel?.(progressEvent),
+        { completeOnReply: current.targets.some((t) => isCloudPath(t.path)) },
+      )
       if (current.mode === 'trash') {
         const ids = current.targets.map((t) => t.trash_id ?? t.path)
         await purgeTrashItems(ids)
@@ -57,31 +68,33 @@ export const createDeleteConfirmModal = (deps: Deps) => {
         if (paths.every(isCloudPath)) await deleteEntries(paths, progressEvent, true, payload => activityApi.reportProgress?.(progressEvent, payload))
         else await deleteEntries(paths, progressEvent, true)
       }
-      const cloudDelete =
-        current.mode !== 'trash' && current.targets.length > 0 && current.targets.every((t) => isCloudPath(t.path))
-      if (cloudDelete) {
-        const refreshTarget = getCurrentPath?.() ?? null
-        void (async () => {
-          if (refreshTarget && getCurrentPath && getCurrentPath() !== refreshTarget) {
-            return
-          }
-          try {
-            await reloadCurrent()
-          } catch {
-            if (refreshTarget && getCurrentPath && getCurrentPath() !== refreshTarget) {
-              return
-            }
-            showToast('Delete completed, but refresh took too long. Press F5 to refresh.')
-          }
-        })()
-      } else {
-        try { await reloadCurrent() }
-        catch { showToast('Delete completed, but refresh failed. Press F5 to refresh.') }
+      const refresh = async () => {
+        if (!isSameLocation()) return
+        try {
+          await reloadCurrent()
+        } catch {
+          if (!isSameLocation()) return
+          showToast(
+            cloudDelete
+              ? 'Delete completed, but refresh took too long. Press F5 to refresh.'
+              : 'Delete completed, but refresh failed. Press F5 to refresh.',
+          )
+        }
       }
+      if (cloudDelete) void refresh()
+      else await refresh()
     } catch (err) {
       const msg = getErrorMessage(err)
       console.error('Failed to delete', err)
       showToast(`Delete failed: ${msg}`)
+      if (current.targets.length > 1 || current.mode === 'trash' || current.mode === 'network-trash') {
+        const refreshPartial = async () => {
+          if (!isSameLocation()) return
+          try { await reloadCurrent() } catch { /* preserve primary delete failure */ }
+        }
+        if (cloudDelete) void refreshPartial()
+        else await refreshPartial()
+      }
     } finally {
       deleting = false
       const hadTimer = activityApi.hasHideTimer(progressEvent)
@@ -98,5 +111,6 @@ export const createDeleteConfirmModal = (deps: Deps) => {
     open,
     close,
     confirm,
+    isDeleting: () => deleting,
   }
 }
