@@ -670,8 +670,14 @@ mod tests {
             verify_usb_drive_in_objects(&build_objects(false, "usb", true, "SER2"), disk).unwrap();
         assert_ne!(valid, swapped);
 
-        assert!(verify_usb_drive_in_objects(&build_objects(true, "usb", true, "SER1"), disk).is_err());
-        assert!(verify_usb_drive_in_objects(&build_objects(false, "sata", true, "SER1"), disk).is_err());
-        assert!(verify_usb_drive_in_objects(&build_objects(false, "usb", false, "SER1"), disk).is_err());
+        assert!(
+            verify_usb_drive_in_objects(&build_objects(true, "usb", true, "SER1"), disk).is_err()
+        );
+        assert!(
+            verify_usb_drive_in_objects(&build_objects(false, "sata", true, "SER1"), disk).is_err()
+        );
+        assert!(
+            verify_usb_drive_in_objects(&build_objects(false, "usb", false, "SER1"), disk).is_err()
+        );
     }
 }

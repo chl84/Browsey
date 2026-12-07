@@ -201,11 +201,8 @@ fn redact_password_from_uri(path: &str) -> String {
 
 pub(crate) fn build_network_uri_extra_metadata(path: &str) -> ExtraMetadataResult {
     let safe_address = redact_password_from_uri(path);
-    let mut fields: Vec<ExtraMetadataField> = vec![ExtraMetadataField::new(
-        "address",
-        "Address",
-        safe_address,
-    )];
+    let mut fields: Vec<ExtraMetadataField> =
+        vec![ExtraMetadataField::new("address", "Address", safe_address)];
 
     if let Some(parsed) = parse_uri_for_extra(path) {
         fields.push(ExtraMetadataField::new(

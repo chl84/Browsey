@@ -608,10 +608,8 @@ mod tests {
 
     #[test]
     fn preview_cache_size_cap_evicts_oldest_entries_and_prunes_stale_parts() {
-        let root = std::env::temp_dir().join(format!(
-            "browsey-cloud-open-sizecap-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("browsey-cloud-open-sizecap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create temp dir");
 

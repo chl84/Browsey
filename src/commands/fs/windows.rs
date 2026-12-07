@@ -362,7 +362,10 @@ fn eject_by_device_number(device_number: u32) -> FsResult<()> {
             }
             let max_u16_len = (buf_start + buf_bytes - path_start) / size_of::<u16>();
             let raw_slice = std::slice::from_raw_parts(dev_path_ptr, max_u16_len);
-            let len = raw_slice.iter().position(|&c| c == 0).unwrap_or(raw_slice.len());
+            let len = raw_slice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(raw_slice.len());
             let dev_path = String::from_utf16_lossy(&raw_slice[..len]);
             let file = match OpenOptions::new()
                 .read(true)

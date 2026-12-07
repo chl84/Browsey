@@ -314,7 +314,13 @@ pub(super) fn execute_cloud_to_local_file_transfer_with_aggregate_progress(
         emit_transfer_progress(progress, aggregate, total_bytes, false);
     };
     let download = if !options.overwrite {
-        provider.download_new_file_with_progress(src, dst, &progress.event_name, cancel, on_progress)
+        provider.download_new_file_with_progress(
+            src,
+            dst,
+            &progress.event_name,
+            cancel,
+            on_progress,
+        )
     } else {
         provider.download_file_with_progress(src, dst, &progress.event_name, cancel, on_progress)
     };

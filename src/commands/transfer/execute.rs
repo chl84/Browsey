@@ -452,7 +452,10 @@ fn execute_rclone_transfer(
         // A destination can appear after our preflight. This is an additional
         // rclone guard, not an atomic provider compare-and-swap transaction.
         spec = spec.arg("--immutable").arg("--checksum");
-        if matches!(subcommand, RcloneSubcommand::CopyTo | RcloneSubcommand::MoveTo) {
+        if matches!(
+            subcommand,
+            RcloneSubcommand::CopyTo | RcloneSubcommand::MoveTo
+        ) {
             spec = spec.arg("--ignore-existing").arg("--error-on-no-transfer");
         }
     }
@@ -471,7 +474,10 @@ fn execute_rclone_transfer(
     }
     if !options.overwrite && dst.local_path().is_some() {
         spec = spec.arg("--immutable").arg("--checksum");
-        if matches!(subcommand, RcloneSubcommand::CopyTo | RcloneSubcommand::MoveTo) {
+        if matches!(
+            subcommand,
+            RcloneSubcommand::CopyTo | RcloneSubcommand::MoveTo
+        ) {
             spec = spec.arg("--ignore-existing").arg("--error-on-no-transfer");
         }
     }

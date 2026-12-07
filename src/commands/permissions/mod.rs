@@ -526,17 +526,16 @@ pub async fn set_ownership(
         (_, Some(single)) => vec![single],
         _ => return map_api_result(Err(PermissionsError::invalid_input("No paths provided"))),
     };
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        set_ownership_batch(targets, owner, group)
-    })
-    .await
-    .map_err(|error| {
-        PermissionsError::new(
-            PermissionsErrorCode::OwnershipUpdateFailed,
-            format!("Ownership task failed: {error}"),
-        )
-    })
-    .and_then(|inner| inner);
+    let result =
+        tauri::async_runtime::spawn_blocking(move || set_ownership_batch(targets, owner, group))
+            .await
+            .map_err(|error| {
+                PermissionsError::new(
+                    PermissionsErrorCode::OwnershipUpdateFailed,
+                    format!("Ownership task failed: {error}"),
+                )
+            })
+            .and_then(|inner| inner);
     map_api_result(result)
 }
 

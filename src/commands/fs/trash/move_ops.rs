@@ -195,7 +195,8 @@ pub(crate) fn restore_trashed_for_undo(
     #[cfg(not(target_os = "windows"))]
     {
         let info = PathBuf::from(item_id);
-        crate::fs_utils::check_no_symlink_components(&info).map_err(crate::undo::UndoError::from)?;
+        crate::fs_utils::check_no_symlink_components(&info)
+            .map_err(crate::undo::UndoError::from)?;
         let identity = crate::fs_utils::FileIdentity::capture(&info).ok_or_else(|| {
             crate::undo::UndoError::not_found(format!(
                 "Trash entry for {} is no longer in the Wastebasket",
@@ -233,12 +234,15 @@ pub(super) fn restore_trashed_for_undo_with_backend<B: TrashBackend>(
     let items = backend.list_items().map_err(|error| {
         crate::undo::UndoError::new(crate::undo::UndoErrorCode::IoError, error.message())
     })?;
-    let item = items.iter().find(|entry| entry.id == item_id).ok_or_else(|| {
-        crate::undo::UndoError::not_found(format!(
-            "Trash entry for {} is no longer in the Wastebasket",
-            from.display()
-        ))
-    })?;
+    let item = items
+        .iter()
+        .find(|entry| entry.id == item_id)
+        .ok_or_else(|| {
+            crate::undo::UndoError::not_found(format!(
+                "Trash entry for {} is no longer in the Wastebasket",
+                from.display()
+            ))
+        })?;
     backend.restore_item(item, from).map_err(|error| {
         crate::undo::UndoError::new(crate::undo::UndoErrorCode::IoError, error.message())
     })

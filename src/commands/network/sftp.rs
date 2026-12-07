@@ -67,7 +67,9 @@ fn parse_gtk_bookmarks(contents: &str) -> Vec<(String, String)> {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let Some(raw_uri) = parts.next() else { continue };
+        let Some(raw_uri) = parts.next() else {
+            continue;
+        };
         if !is_sftp_uri(raw_uri) {
             continue;
         }

@@ -275,8 +275,7 @@ fn collect_applications(
     if let Ok(apps_key) = hkcr.open_subkey_with_flags("Applications", KEY_READ) {
         for app in &allowed {
             if let Ok(app_key) = apps_key.open_subkey_with_flags(app, KEY_READ) {
-                if let Ok(cmd_key) =
-                    app_key.open_subkey_with_flags(r"shell\open\command", KEY_READ)
+                if let Ok(cmd_key) = app_key.open_subkey_with_flags(r"shell\open\command", KEY_READ)
                 {
                     if let Ok(command) = cmd_key.get_value::<String, _>("") {
                         let id = format!("app:{app}");

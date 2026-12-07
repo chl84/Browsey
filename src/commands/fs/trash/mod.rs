@@ -15,8 +15,8 @@ mod tests;
 
 pub use listing::list_trash;
 pub(super) use move_ops::move_single_to_trash_with_system_backend;
-pub(crate) use move_ops::{resolve_pending_trash, restore_trashed_for_undo, retrash_for_redo};
 pub use move_ops::{move_to_trash, move_to_trash_many};
+pub(crate) use move_ops::{resolve_pending_trash, restore_trashed_for_undo, retrash_for_redo};
 pub use staging::cleanup_stale_trash_staging;
 
 pub(super) trait TrashOps {

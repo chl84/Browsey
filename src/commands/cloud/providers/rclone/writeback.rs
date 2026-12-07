@@ -737,10 +737,8 @@ impl RcloneCloudProvider {
             .header(reqwest::header::IF_MATCH, &expected.etag)
             .header(reqwest::header::CONTENT_TYPE, &expected.mime_type)
             .body(body);
-        let result = evict_drive_auth_on_unauthorized(
-            current.provider,
-            response(request, Some(&stop)),
-        )?;
+        let result =
+            evict_drive_auth_on_unauthorized(current.provider, response(request, Some(&stop)))?;
         let next = if current.provider == CloudProviderKind::Nextcloud {
             let next = result
                 .headers()

@@ -127,9 +127,10 @@ fn normalize_starred_paths(conn: &mut Connection) -> DbResult<()> {
 
 pub fn open() -> DbResult<Connection> {
     let path = db_path()?;
-    let mut conn = Connection::open(&path).map_err(map_db_sqlite(DbErrorCode::OpenFailed, || {
-        "Failed to open db".to_string()
-    }))?;
+    let mut conn = Connection::open(&path)
+        .map_err(map_db_sqlite(DbErrorCode::OpenFailed, || {
+            "Failed to open db".to_string()
+        }))?;
     conn.busy_timeout(DB_BUSY_TIMEOUT)
         .map_err(map_db_sqlite(DbErrorCode::OpenFailed, || {
             "Failed to configure db busy timeout".to_string()

@@ -160,16 +160,16 @@ sys.stderr.write('Unsupported fixture command');sys.exit(3)
                         .values()
                         .filter(|row| {
                             row.get("trashed").and_then(Value::as_bool) != Some(true)
-                                && row
-                                    .get("parents")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|parents| {
+                                && row.get("parents").and_then(Value::as_array).is_some_and(
+                                    |parents| {
                                         parents.iter().any(|p| {
                                             p.as_str().is_some_and(|pid| {
-                                                parent_query.contains(&format!("'{pid}' in parents"))
+                                                parent_query
+                                                    .contains(&format!("'{pid}' in parents"))
                                             })
                                         })
-                                    })
+                                    },
+                                )
                         })
                         .map(|row| json!({"id": row["id"]}))
                         .collect();

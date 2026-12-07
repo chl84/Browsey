@@ -204,7 +204,10 @@ pub fn is_single_normal_filename(name: &str) -> bool {
         return false;
     }
     let mut comps = Path::new(name).components();
-    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
 }
 
 fn normalize_lexical_absolute_path(pb: &Path) -> FsUtilsResult<PathBuf> {

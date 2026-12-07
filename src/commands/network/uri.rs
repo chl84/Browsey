@@ -235,9 +235,8 @@ pub(crate) fn resolve_mounted_path_for_uri_in_mounts(
         let target_path = normalize_path_for_compare(&uri_path(uri));
         let key = if scheme == "nfs" { "share" } else { "prefix" };
         candidates.retain(|candidate| {
-            normalize_path_for_compare(
-                candidate.params.get(key).map(String::as_str).unwrap_or(""),
-            ) == target_path
+            normalize_path_for_compare(candidate.params.get(key).map(String::as_str).unwrap_or(""))
+                == target_path
         });
         if candidates.is_empty() {
             return None;

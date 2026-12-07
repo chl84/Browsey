@@ -320,7 +320,9 @@ pub fn mount_uri_status(uri: &str) -> MountUriStatus {
             MountUriStatus::Failed
         }
         Err(e) => {
-            debug_log(&format!("mount_uri: spawn failed for gio mount {safe_uri}: {e}"));
+            debug_log(&format!(
+                "mount_uri: spawn failed for gio mount {safe_uri}: {e}"
+            ));
             MountUriStatus::Failed
         }
     }

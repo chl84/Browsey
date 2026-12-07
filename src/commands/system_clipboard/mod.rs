@@ -80,9 +80,7 @@ fn run_clipboard_write(
     label: &str,
 ) -> SystemClipboardResult<()> {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
     if payload.is_some() {
         cmd.stdin(Stdio::piped());
     } else {

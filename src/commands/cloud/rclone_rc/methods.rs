@@ -87,7 +87,9 @@ fn cloud_copy_payload(
     dst_remote: &str,
     overwrite: bool,
 ) -> Value {
-    cloud_transfer_payload(src_fs, src_remote, dst_fs, dst_remote, overwrite, !overwrite)
+    cloud_transfer_payload(
+        src_fs, src_remote, dst_fs, dst_remote, overwrite, !overwrite,
+    )
 }
 
 impl RcloneRcClient {
@@ -219,8 +221,9 @@ impl RcloneRcClient {
         overwrite: bool,
         cancel_token: Option<&AtomicBool>,
     ) -> Result<Value, RcloneCliError> {
-        let payload =
-            cloud_transfer_payload(src_fs, src_remote, dst_fs, dst_remote, overwrite, !overwrite);
+        let payload = cloud_transfer_payload(
+            src_fs, src_remote, dst_fs, dst_remote, overwrite, !overwrite,
+        );
         self.run_method_async_if_cancelable(
             RcloneRcMethod::OperationsCopyFile,
             payload,
@@ -274,7 +277,8 @@ impl RcloneRcClient {
             cancel_token,
             refuse_replace,
         } = spec;
-        let payload = local_download_payload(src_fs, src_remote, dst_dir, dst_remote, refuse_replace);
+        let payload =
+            local_download_payload(src_fs, src_remote, dst_dir, dst_remote, refuse_replace);
         self.run_method_async_with_job_control_and_progress(
             RcloneRcMethod::OperationsCopyFile,
             payload,

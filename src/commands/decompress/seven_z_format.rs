@@ -421,7 +421,12 @@ fn drain_skipped_7z_entry(
         budget,
         buf,
     )
-    .map_err(|e| SevenZError::Io(e, Cow::Owned(format!("Failed to skip 7z entry {}", entry.name))))?;
+    .map_err(|e| {
+        SevenZError::Io(
+            e,
+            Cow::Owned(format!("Failed to skip 7z entry {}", entry.name)),
+        )
+    })?;
     Ok(())
 }
 

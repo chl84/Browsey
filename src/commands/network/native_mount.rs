@@ -380,8 +380,11 @@ mod tests {
             "sftp://other%20user@server/Photos"
         );
         assert_eq!(
-            verified_mount_uri("smb://alice@server/share", "smb://WORKGROUP;alice@server/share")
-                .unwrap(),
+            verified_mount_uri(
+                "smb://alice@server/share",
+                "smb://WORKGROUP;alice@server/share"
+            )
+            .unwrap(),
             "smb://WORKGROUP%3Balice@server/share"
         );
         assert!(verified_mount_uri(

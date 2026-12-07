@@ -349,8 +349,7 @@ fn run(
                                 copy.auto_save = false;
                                 if let Ok(base) = root() {
                                     if let Ok(updated) = sync::with_copy_lock(&copy.id, || {
-                                        let mut latest =
-                                            load_manifest_at(&base, &copy.id, false)?;
+                                        let mut latest = load_manifest_at(&base, &copy.id, false)?;
                                         latest.save_status = CloudSaveStatus::Error;
                                         latest.save_message = Some(message.into());
                                         latest.auto_save = false;

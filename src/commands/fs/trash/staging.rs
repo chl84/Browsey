@@ -88,7 +88,11 @@ fn is_other_process_session_alive(journal_path: &Path, pid: u32) -> bool {
         return false;
     };
     let lock_path = parent.join(format!("trash-stage-session-{pid}.lock"));
-    let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
         return false;
     };
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -339,9 +343,7 @@ pub(super) fn load_trash_stage_journal_entries_at(
                 continue;
             }
         };
-        let owner_pid = parts
-            .next()
-            .and_then(|raw| raw.trim().parse::<u32>().ok());
+        let owner_pid = parts.next().and_then(|raw| raw.trim().parse::<u32>().ok());
 
         let staged = match decode_percent_encoded_unix_path(staged_enc) {
             Ok(path) => path,
@@ -464,10 +466,9 @@ fn add_trash_stage_journal_entry(staged: &Path, original: &Path) -> FsResult<()>
         original: original.to_path_buf(),
         owner_pid,
     };
-    if !entries
-        .iter()
-        .any(|existing| existing.staged == new_entry.staged && existing.original == new_entry.original)
-    {
+    if !entries.iter().any(|existing| {
+        existing.staged == new_entry.staged && existing.original == new_entry.original
+    }) {
         entries.push(new_entry);
     }
     store_trash_stage_journal_entries_at(&journal_path, &entries)
@@ -613,7 +614,10 @@ pub(super) fn rewrite_trash_info_original_path(
     if info_meta.file_type().is_symlink() || !info_meta.is_file() {
         return Err(FsError::new(
             FsErrorCode::TrashFailed,
-            format!("Refusing to rewrite non-regular trash info file {}", info_path.display()),
+            format!(
+                "Refusing to rewrite non-regular trash info file {}",
+                info_path.display()
+            ),
         ));
     }
     let contents = std::fs::read_to_string(&info_path).map_err(|e| {
@@ -692,13 +696,19 @@ pub(super) fn rewrite_trash_info_original_path(
         _ => {
             return Err(FsError::new(
                 FsErrorCode::TrashFailed,
-                format!("Failed to allocate temporary trash info file for {}", info_path.display()),
+                format!(
+                    "Failed to allocate temporary trash info file for {}",
+                    info_path.display()
+                ),
             ));
         }
     };
     {
         use std::io::Write;
-        if let Err(err) = tmp_file.write_all(output.as_bytes()).and_then(|()| tmp_file.sync_all()) {
+        if let Err(err) = tmp_file
+            .write_all(output.as_bytes())
+            .and_then(|()| tmp_file.sync_all())
+        {
             drop(tmp_file);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(FsError::new(

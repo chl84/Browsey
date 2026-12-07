@@ -551,7 +551,11 @@ mod tests {
         assert_eq!(saved.save_status, CloudSaveStatus::Pending);
         assert!(saved.dirty);
         assert!(
-            events.lock().unwrap().iter().all(|(_, completed)| !completed),
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, completed)| !completed),
             "must not emit save_completed when newer local edits are still pending"
         );
         assert_eq!(

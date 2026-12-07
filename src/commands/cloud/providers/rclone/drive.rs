@@ -377,15 +377,12 @@ impl RcloneCloudProvider {
                 "Google Drive folder verification response could not be parsed",
             )
         })?;
-        let files = body
-            .get("files")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                error(
-                    CloudCommandErrorCode::TaskFailed,
-                    "Google Drive folder verification response was incomplete",
-                )
-            })?;
+        let files = body.get("files").and_then(Value::as_array).ok_or_else(|| {
+            error(
+                CloudCommandErrorCode::TaskFailed,
+                "Google Drive folder verification response was incomplete",
+            )
+        })?;
         Ok(!files.is_empty())
     }
 
