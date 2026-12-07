@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct CloudToLocalBatchProgressPlan {
     pub(super) total_bytes: u64,
     pub(super) file_sizes: Vec<u64>,
+    pub(super) resolved_sources: Vec<CloudPath>,
 }
 
 pub(super) struct LocalToCloudBatchProgressPlan {
@@ -25,6 +26,7 @@ pub(super) fn try_execute_cloud_to_local_file_transfer_with_progress(
     dst: &LocalOrCloudArg,
     cancel: Option<&AtomicBool>,
     progress: Option<&TransferProgressContext>,
+    options: MixedTransferWriteOptions,
 ) -> TransferResult<Option<TransferResult<()>>> {
     let Some(progress) = progress else {
         return Ok(None);
@@ -45,6 +47,10 @@ pub(super) fn try_execute_cloud_to_local_file_transfer_with_progress(
     if !matches!(entry.kind, CloudEntryKind::File) {
         return Ok(None);
     }
+    let resolved_src = CloudPath::parse(&entry.path)
+        .ok()
+        .filter(|path| path.is_drive_address());
+    let effective_src = resolved_src.as_ref().unwrap_or(src_path);
 
     tracing::info!(
         op = if op == MixedTransferOp::Copy {
@@ -58,33 +64,38 @@ pub(super) fn try_execute_cloud_to_local_file_transfer_with_progress(
         "transfer dispatch"
     );
     let total = entry.size.unwrap_or(0);
-    let result = match op {
-        MixedTransferOp::Copy => provider
-            .download_file_with_progress(
-                src_path,
+    let download_file = |on_progress: &mut dyn FnMut(u64, u64)| {
+        if !options.overwrite {
+            provider.download_new_file_with_progress(
+                effective_src,
                 dst_path,
                 &progress.event_name,
                 cancel,
-                |bytes, total| {
-                    emit_transfer_progress(progress, bytes, total, false);
-                },
+                on_progress,
             )
-            .map_err(map_cloud_error_to_transfer),
+        } else {
+            provider.download_file_with_progress(
+                effective_src,
+                dst_path,
+                &progress.event_name,
+                cancel,
+                on_progress,
+            )
+        }
+    };
+    let mut on_progress = |bytes, total| {
+        emit_transfer_progress(progress, bytes, total, false);
+    };
+    let result = match op {
+        MixedTransferOp::Copy => download_file(&mut on_progress).map_err(map_cloud_error_to_transfer),
         MixedTransferOp::Move => {
-            provider
-                .download_file_with_progress(
-                    src_path,
-                    dst_path,
-                    &progress.event_name,
-                    cancel,
-                    |bytes, total| {
-                        emit_transfer_progress(progress, bytes, total, false);
-                    },
-                )
-                .map_err(map_cloud_error_to_transfer)?;
+            download_file(&mut on_progress).map_err(map_cloud_error_to_transfer)?;
             #[cfg(feature = "native-test")]
             crate::native_test::probes::checkpoint(
-                &src_path.to_string(), &dst_path.to_string_lossy(), "finalize", total,
+                &effective_src.to_string(),
+                &dst_path.to_string_lossy(),
+                "finalize",
+                total,
                 || transfer_cancelled(cancel),
             );
             if transfer_cancelled(cancel) {
@@ -92,7 +103,7 @@ pub(super) fn try_execute_cloud_to_local_file_transfer_with_progress(
                     "Move cancelled after download; downloaded output retained and cloud source not removed"));
             }
             provider
-                .delete_file(src_path, cancel)
+                .delete_file(effective_src, cancel)
                 .map_err(map_cloud_error_to_transfer)
         }
     }
@@ -100,7 +111,7 @@ pub(super) fn try_execute_cloud_to_local_file_transfer_with_progress(
         emit_transfer_progress(progress, total, total, false);
         #[cfg(feature = "native-test")]
         crate::native_test::probes::checkpoint(
-            &src_path.to_string(),
+            &effective_src.to_string(),
             &dst_path.to_string_lossy(),
             "finalize",
             total,
@@ -154,7 +165,7 @@ pub(super) fn try_execute_local_to_cloud_file_transfer_with_progress(
         staging = "direct",
         "transfer dispatch"
     );
-    let upload = if op == MixedTransferOp::Copy && !options.overwrite {
+    let upload = if !options.overwrite {
         provider.upload_new_file_with_progress(
             src_path,
             dst_path,
@@ -201,6 +212,7 @@ pub(super) fn build_cloud_to_local_batch_progress_plan(
 ) -> TransferResult<Option<CloudToLocalBatchProgressPlan>> {
     let provider = mixed_cloud_provider_for_cli(cli);
     let mut file_sizes = Vec::with_capacity(sources.len());
+    let mut resolved_sources = Vec::with_capacity(sources.len());
     let mut total_bytes = 0_u64;
     for src in sources {
         let Some(entry) = provider
@@ -218,6 +230,11 @@ pub(super) fn build_cloud_to_local_batch_progress_plan(
         let Some(size) = entry.size else {
             return Ok(None);
         };
+        let resolved = CloudPath::parse(&entry.path)
+            .ok()
+            .filter(|path| path.is_drive_address())
+            .unwrap_or_else(|| src.clone());
+        resolved_sources.push(resolved);
         file_sizes.push(size);
         total_bytes = total_bytes.saturating_add(size);
     }
@@ -227,6 +244,7 @@ pub(super) fn build_cloud_to_local_batch_progress_plan(
     Ok(Some(CloudToLocalBatchProgressPlan {
         total_bytes,
         file_sizes,
+        resolved_sources,
     }))
 }
 
@@ -264,6 +282,7 @@ pub(super) fn execute_cloud_to_local_file_transfer_with_aggregate_progress(
     src: &CloudPath,
     dst: &std::path::Path,
     aggregate: AggregateTransferProgress<'_>,
+    options: MixedTransferWriteOptions,
 ) -> TransferResult<()> {
     let AggregateTransferProgress {
         cancel,
@@ -290,12 +309,16 @@ pub(super) fn execute_cloud_to_local_file_transfer_with_aggregate_progress(
         })
     }));
     let provider = mixed_cloud_provider_for_cli(&cli);
-    provider
-        .download_file_with_progress(src, dst, &progress.event_name, cancel, |bytes, _| {
-            let aggregate = completed_before.saturating_add(bytes.min(file_size));
-            emit_transfer_progress(progress, aggregate, total_bytes, false);
-        })
-        .map_err(map_cloud_error_to_transfer)?;
+    let on_progress = |bytes: u64, _| {
+        let aggregate = completed_before.saturating_add(bytes.min(file_size));
+        emit_transfer_progress(progress, aggregate, total_bytes, false);
+    };
+    let download = if !options.overwrite {
+        provider.download_new_file_with_progress(src, dst, &progress.event_name, cancel, on_progress)
+    } else {
+        provider.download_file_with_progress(src, dst, &progress.event_name, cancel, on_progress)
+    };
+    download.map_err(map_cloud_error_to_transfer)?;
     if op == MixedTransferOp::Move {
         #[cfg(feature = "native-test")]
         crate::native_test::probes::checkpoint(
@@ -362,7 +385,7 @@ pub(super) fn execute_local_to_cloud_file_transfer_with_aggregate_progress(
         let aggregate = completed_before.saturating_add(bytes.min(file_size));
         emit_transfer_progress(progress, aggregate, total_bytes, false);
     };
-    let upload = if op == MixedTransferOp::Copy && !options.overwrite {
+    let upload = if !options.overwrite {
         provider.upload_new_file_with_progress(src, dst, &progress.event_name, cancel, on_progress)
     } else {
         provider.upload_file_with_progress(src, dst, &progress.event_name, cancel, on_progress)

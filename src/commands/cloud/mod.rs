@@ -575,9 +575,18 @@ async fn prepare_cloud_working_copy_impl(
     let guard = register_cloud_cancel(&cancel, &progress_event)?;
     let token = guard.as_ref().map(|guard| guard.token());
     let result = tauri::async_runtime::spawn_blocking(move || {
-        limits::with_cloud_remote_permits(vec![path.remote().to_owned()], || {
-            open::prepare_working_copy(&path, &app, progress_event.as_deref(), token.as_deref())
-        })
+        let mut copy = limits::with_cloud_remote_permits(vec![path.remote().to_owned()], || {
+            open::prepare_working_copy_unregistered(
+                &path,
+                &app,
+                progress_event.as_deref(),
+                token.as_deref(),
+            )
+        })?;
+        // Register after releasing remote permits to prevent AB-BA deadlock with
+        // the writeback monitor thread acquiring remote permits.
+        workspace::register_open_copy(&app, &mut copy)?;
+        Ok(copy)
     })
     .await;
     let result = map_spawn_result(result, "Cloud working-copy download task failed");

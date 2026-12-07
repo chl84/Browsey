@@ -1,5 +1,5 @@
 use super::{
-    daemon::{daemon_is_running, kill_daemon, rclone_rc_state, spawn_daemon},
+    daemon::{daemon_is_running, is_shutting_down, kill_daemon, rclone_rc_state, spawn_daemon},
     RcloneCliError, RcloneRcClient, RcloneRcMethod, RcloneSubcommand,
     RCLONE_RC_ERROR_TEXT_MAX_CHARS, RCLONE_RC_START_FAILURE_COOLDOWN,
 };
@@ -38,6 +38,11 @@ impl RcloneRcClient {
     }
 
     pub(super) fn ensure_daemon_ready(&self) -> Result<PathBuf, RcloneCliError> {
+        if is_shutting_down() {
+            return Err(RcloneCliError::Shutdown {
+                subcommand: RcloneSubcommand::Rc,
+            });
+        }
         if !self.is_enabled() {
             return Err(RcloneCliError::Io(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -49,6 +54,11 @@ impl RcloneRcClient {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        if is_shutting_down() {
+            return Err(RcloneCliError::Shutdown {
+                subcommand: RcloneSubcommand::Rc,
+            });
+        }
         let now = Instant::now();
         if let Some(until) = state.startup_blocked_until {
             let binary_matches = state
@@ -93,20 +103,28 @@ impl RcloneRcClient {
             state.daemon = None;
         }
 
-        let daemon = match spawn_daemon(&self.binary) {
+        let mut daemon = match spawn_daemon(&self.binary) {
             Ok(daemon) => daemon,
             Err(error) => {
-                let cooldown_until = Instant::now() + RCLONE_RC_START_FAILURE_COOLDOWN;
-                state.startup_blocked_until = Some(cooldown_until);
-                state.startup_blocked_binary = Some(self.binary.clone());
-                warn!(
-                    cooldown_ms = RCLONE_RC_START_FAILURE_COOLDOWN.as_millis() as u64,
-                    error = %error,
-                    "rclone rcd startup failed; applying startup cooldown"
-                );
+                if !matches!(error, RcloneCliError::Shutdown { .. }) {
+                    let cooldown_until = Instant::now() + RCLONE_RC_START_FAILURE_COOLDOWN;
+                    state.startup_blocked_until = Some(cooldown_until);
+                    state.startup_blocked_binary = Some(self.binary.clone());
+                    warn!(
+                        cooldown_ms = RCLONE_RC_START_FAILURE_COOLDOWN.as_millis() as u64,
+                        error = %error,
+                        "rclone rcd startup failed; applying startup cooldown"
+                    );
+                }
                 return Err(error);
             }
         };
+        if is_shutting_down() {
+            let _ = kill_daemon(&mut daemon);
+            return Err(RcloneCliError::Shutdown {
+                subcommand: RcloneSubcommand::Rc,
+            });
+        }
         let socket_path = daemon.socket_path.clone();
         debug!(socket = %socket_path.display(), "started rclone rcd daemon");
         state.startup_blocked_until = None;
@@ -191,12 +209,70 @@ fn send_rc_http_request_over_unix_socket(
         payload_text
     );
 
-    stream.write_all(request.as_bytes()).map_err(|error| {
-        uncertain_write_response(method, map_rc_io_error(error, timeout, "write"))
-    })?;
+    let started = Instant::now();
+    let request_bytes = request.as_bytes();
+    let mut written = 0usize;
+    while written < request_bytes.len() {
+        if is_cancelled(cancel_token) {
+            let err = RcloneCliError::Cancelled {
+                subcommand: RcloneSubcommand::Rc,
+            };
+            return Err(if written > 0 {
+                uncertain_write_response(method, err)
+            } else {
+                err
+            });
+        }
+        if started.elapsed() >= timeout {
+            let err = RcloneCliError::Timeout {
+                subcommand: RcloneSubcommand::Rc,
+                timeout,
+                stdout: String::new(),
+                stderr: "rclone rc socket write timed out".to_string(),
+            };
+            return Err(if written > 0 {
+                uncertain_write_response(method, err)
+            } else {
+                err
+            });
+        }
+        match stream.write(&request_bytes[written..]) {
+            Ok(0) => {
+                return Err(uncertain_write_response(
+                    method,
+                    map_rc_io_error(
+                        io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "rclone rc socket closed during write",
+                        ),
+                        timeout,
+                        "write",
+                    ),
+                ));
+            }
+            Ok(n) => written += n,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                let mapped = map_rc_io_error(error, timeout, "write");
+                return Err(if written > 0 {
+                    uncertain_write_response(method, mapped)
+                } else {
+                    mapped
+                });
+            }
+        }
+    }
 
     let mut response_bytes = Vec::new();
-    let started = Instant::now();
     let mut buffer = [0u8; 8192];
     loop {
         if is_cancelled(cancel_token) {

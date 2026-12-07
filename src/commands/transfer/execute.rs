@@ -331,8 +331,12 @@ fn execute_rclone_transfer(
             .stat_path(source)
             .map_err(map_cloud_error_to_transfer)?
         {
-            let resolved = CloudPath::parse(&entry.path)
-                .map_err(|e| api_err("invalid_path", e.to_string()))?;
+            let resolved = CloudPath::parse(&entry.path).map_err(|e| {
+                transfer_err(
+                    TransferErrorCode::InvalidPath,
+                    format!("Invalid resolved cloud path: {e}"),
+                )
+            })?;
             if resolved.is_drive_address() {
                 return execute_rclone_transfer(
                     RcloneTransferContext {
@@ -351,7 +355,7 @@ fn execute_rclone_transfer(
     }
 
     if let Some(result) = progress::try_execute_cloud_to_local_file_transfer_with_progress(
-        cli, op, &src, &dst, cancel, progress,
+        cli, op, &src, &dst, cancel, progress, options,
     )? {
         return result;
     }
@@ -382,9 +386,12 @@ fn execute_rclone_transfer(
                     "ID-addressed mixed transfer needs a local destination",
                 )
             })?;
-            provider
-                .download_file(source, destination, cancel)
-                .map_err(map_cloud_error_to_transfer)?;
+            let download = if !options.overwrite {
+                provider.download_new_file(source, destination, cancel)
+            } else {
+                provider.download_file(source, destination, cancel)
+            };
+            download.map_err(map_cloud_error_to_transfer)?;
             if op == MixedTransferOp::Move {
                 provider
                     .delete_file(source, cancel)
@@ -441,11 +448,11 @@ fn execute_rclone_transfer(
     if options.overwrite {
         spec = spec.arg("--ignore-times");
     }
-    if op == MixedTransferOp::Copy && dst.cloud_path().is_some() && !options.overwrite {
+    if !options.overwrite && dst.cloud_path().is_some() {
         // A destination can appear after our preflight. This is an additional
         // rclone guard, not an atomic provider compare-and-swap transaction.
         spec = spec.arg("--immutable").arg("--checksum");
-        if subcommand == RcloneSubcommand::CopyTo {
+        if matches!(subcommand, RcloneSubcommand::CopyTo | RcloneSubcommand::MoveTo) {
             spec = spec.arg("--ignore-existing").arg("--error-on-no-transfer");
         }
     }
@@ -461,6 +468,12 @@ fn execute_rclone_transfer(
         spec = spec
             .arg("--create-empty-src-dirs")
             .arg("--delete-empty-src-dirs");
+    }
+    if !options.overwrite && dst.local_path().is_some() {
+        spec = spec.arg("--immutable").arg("--checksum");
+        if matches!(subcommand, RcloneSubcommand::CopyTo | RcloneSubcommand::MoveTo) {
+            spec = spec.arg("--ignore-existing").arg("--error-on-no-transfer");
+        }
     }
 
     tracing::info!(

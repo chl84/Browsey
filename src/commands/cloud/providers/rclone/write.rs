@@ -196,14 +196,20 @@ impl RcloneCloudProvider {
             // is safe here, unlike fallback after an unknown write-job outcome.
             if let Ok(before) = before {
                 let local_parent_str = local_parent.to_string_lossy().to_string();
-                let (dst_fs, dst_rel) = dst
-                    .parent_dir_path()
-                    .expect("destination parent")
-                    .drive_directory_spec();
+                let dst_parent = dst.parent_dir_path().ok_or_else(|| {
+                    CloudCommandError::new(
+                        CloudCommandErrorCode::InvalidPath,
+                        "Cannot upload to a cloud root as a file",
+                    )
+                })?;
+                let (dst_fs, dst_rel) = dst_parent.drive_directory_spec();
+                let leaf = dst
+                    .leaf_name()
+                    .map_err(crate::commands::cloud::map_cloud_path_error)?;
                 let dst_rel = if dst_rel.is_empty() {
-                    dst.leaf_name().expect("leaf").to_owned()
+                    leaf.to_owned()
                 } else {
-                    format!("{dst_rel}/{}", dst.leaf_name().expect("leaf"))
+                    format!("{dst_rel}/{leaf}")
                 };
                 match self.rc.operations_copyfile_from_local_with_progress(
                     RcCopyFileFromLocalProgressSpec {
@@ -300,19 +306,44 @@ impl RcloneCloudProvider {
         progress_group: &str,
         cancel: Option<&AtomicBool>,
         mut on_progress: F,
+        refuse_replace: bool,
     ) -> CloudCommandResult<()>
     where
         F: FnMut(u64, u64),
     {
         self.ensure_runtime_ready()?;
+        if refuse_replace {
+            match std::fs::symlink_metadata(local_dest) {
+                Ok(_) => {
+                    return Err(CloudCommandError::new(
+                        CloudCommandErrorCode::DestinationExists,
+                        format!("Destination already exists: {}", local_dest.display()),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(CloudCommandError::new(
+                        CloudCommandErrorCode::TaskFailed,
+                        format!("Failed to inspect local destination: {error}"),
+                    ));
+                }
+            }
+        }
         if src.is_drive_address() {
             self.is_drive_remote(src)?;
             if self.rc.is_write_enabled() && !crate::fs_utils::is_mtp_destination(local_dest) {
+                let target_id = src.drive_target_id().ok_or_else(|| {
+                    CloudCommandError::new(
+                        CloudCommandErrorCode::InvalidPath,
+                        "Missing Google Drive source ID",
+                    )
+                })?;
                 let result = self.rc.drive_copy_id_with_progress(
                     &format!("{}:", src.remote()),
-                    src.drive_target_id().expect("source ID"),
+                    target_id,
                     &local_dest.to_string_lossy(),
                     progress_group,
+                    refuse_replace,
                     cancel,
                     |stats| {
                         if let Some((bytes, total)) = rc_stats_progress(&stats) {
@@ -333,7 +364,7 @@ impl RcloneCloudProvider {
                     }
                 }
             }
-            return self.drive_download(src, local_dest, cancel);
+            return self.drive_download(src, local_dest, refuse_replace, cancel);
         }
 
         if is_cancelled(cancel) {
@@ -362,47 +393,77 @@ impl RcloneCloudProvider {
         let mut fell_back_from_rc = false;
         let mut fallback_reason: Option<&'static str> = None;
         if self.rc.is_write_enabled() {
-            let src_fs = format!("{}:", src.remote());
-            let local_parent_str = local_parent.to_string_lossy().to_string();
-            match self.rc.operations_copyfile_to_local_with_progress(
-                RcCopyFileToLocalProgressSpec {
-                    src_fs: &src_fs,
-                    src_remote: src.rel_path(),
-                    dst_dir: &local_parent_str,
-                    dst_remote: local_name,
-                    group: progress_group,
-                    cancel_token: cancel,
-                },
-                |stats| {
-                    if let Some((bytes, total)) = rc_stats_progress(&stats) {
-                        on_progress(bytes, total);
+            let before = if refuse_replace {
+                self.rc
+                    .core_stats(Some(progress_group), true)
+                    .map_err(|error| map_rclone_error_for_remote(src.remote(), error))
+                    .and_then(|stats| rc_transfer_count(&stats))
+                    .map(Some)
+            } else {
+                Ok(None)
+            };
+            if let Ok(before) = before {
+                let src_fs = format!("{}:", src.remote());
+                let local_parent_str = local_parent.to_string_lossy().to_string();
+                match self.rc.operations_copyfile_to_local_with_progress(
+                    RcCopyFileToLocalProgressSpec {
+                        src_fs: &src_fs,
+                        src_remote: src.rel_path(),
+                        dst_dir: &local_parent_str,
+                        dst_remote: local_name,
+                        group: progress_group,
+                        cancel_token: cancel,
+                        refuse_replace,
+                    },
+                    |stats| {
+                        if let Some((bytes, total)) = rc_stats_progress(&stats) {
+                            on_progress(bytes, total);
+                        }
+                    },
+                ) {
+                    Ok(_) => {
+                        let verified = if let Some(before) = before {
+                            self.rc
+                                .core_stats(Some(progress_group), true)
+                                .map_err(|_| {
+                                    CloudCommandError::new(
+                                        CloudCommandErrorCode::TaskFailed,
+                                        "Download completion could not be verified; refresh and verify the destination before retrying",
+                                    )
+                                })
+                                .and_then(|stats| verify_new_rc_transfer(before, &stats))
+                        } else {
+                            Ok(())
+                        };
+                        let _ = self.rc.core_stats_delete(progress_group);
+                        return verified;
                     }
-                },
-            ) {
-                Ok(_) => {
-                    let _ = self.rc.core_stats_delete(progress_group);
-                    return Ok(());
+                    Err(RcloneCliError::Cancelled { .. }) => {
+                        return Err(cloud_write_cancelled_error())
+                    }
+                    Err(error) if !should_fallback_to_cli_after_rc_error(&error) => {
+                        let _ = self.rc.core_stats_delete(progress_group);
+                        return Err(map_rclone_error_for_remote(src.remote(), error));
+                    }
+                    Err(error) => {
+                        let _ = self.rc.core_stats_delete(progress_group);
+                        fell_back_from_rc = true;
+                        fallback_reason = Some(classify_rc_fallback_reason(&error));
+                        debug!(
+                            src = %src,
+                            dst = %local_dest.display(),
+                            error = %error,
+                            "rclone rc download failed; falling back to CLI copyto"
+                        );
+                    }
                 }
-                Err(RcloneCliError::Cancelled { .. }) => return Err(cloud_write_cancelled_error()),
-                Err(error) if !should_fallback_to_cli_after_rc_error(&error) => {
-                    let _ = self.rc.core_stats_delete(progress_group);
-                    return Err(map_rclone_error_for_remote(src.remote(), error));
-                }
-                Err(error) => {
-                    let _ = self.rc.core_stats_delete(progress_group);
-                    fell_back_from_rc = true;
-                    fallback_reason = Some(classify_rc_fallback_reason(&error));
-                    debug!(
-                        src = %src,
-                        dst = %local_dest.display(),
-                        error = %error,
-                        "rclone rc download failed; falling back to CLI copyto"
-                    );
-                }
+            } else {
+                fell_back_from_rc = true;
+                fallback_reason = Some("rc_stats_before_write");
             }
         }
 
-        self.download_file_impl(src, local_dest, cancel)?;
+        self.download_file_impl(src, local_dest, cancel, refuse_replace)?;
         log_backend_selected(
             "cloud_open_file_download",
             "cli",
@@ -423,25 +484,48 @@ impl RcloneCloudProvider {
         src: &CloudPath,
         local_dest: &Path,
         cancel: Option<&AtomicBool>,
+        refuse_replace: bool,
     ) -> CloudCommandResult<()> {
         self.ensure_runtime_ready()?;
+        if refuse_replace {
+            match std::fs::symlink_metadata(local_dest) {
+                Ok(_) => {
+                    return Err(CloudCommandError::new(
+                        CloudCommandErrorCode::DestinationExists,
+                        format!("Destination already exists: {}", local_dest.display()),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(CloudCommandError::new(
+                        CloudCommandErrorCode::TaskFailed,
+                        format!("Failed to inspect local destination: {error}"),
+                    ));
+                }
+            }
+        }
         if src.is_drive_address() {
             self.is_drive_remote(src)?;
-            return self.drive_download(src, local_dest, cancel);
+            return self.drive_download(src, local_dest, refuse_replace, cancel);
         }
 
         if is_cancelled(cancel) {
             return Err(cloud_write_cancelled_error());
         }
+        let mut spec = RcloneCommandSpec::new(RcloneSubcommand::CopyTo)
+            .arg(src.to_rclone_remote_spec())
+            .arg(local_dest.as_os_str());
+        if refuse_replace {
+            spec = spec
+                .arg("--immutable")
+                .arg("--checksum")
+                .arg("--ignore-existing")
+                .arg("--error-on-no-transfer");
+        } else {
+            spec = spec.arg("--ignore-times");
+        }
         self.cli
-            .run_capture_text_with_cancel(
-                RcloneCommandSpec::new(RcloneSubcommand::CopyTo)
-                    .arg(src.to_rclone_remote_spec())
-                    .arg(local_dest.as_os_str())
-                    .arg("--ignore-times")
-                    .local_destination_options(local_dest),
-                cancel,
-            )
+            .run_capture_text_with_cancel(spec.local_destination_options(local_dest), cancel)
             .map_err(|error| map_rclone_error_for_remote(src.remote(), error))?;
         Ok(())
     }
@@ -773,10 +857,14 @@ impl RcloneCloudProvider {
             let src_fs = format!("{}:", src.remote());
             let dst_fs = format!("{}:", dst.remote());
             let rc_result = match mode {
-                TransferMode::Move => {
-                    self.rc
-                        .operations_movefile(&src_fs, src.rel_path(), &dst_fs, dst.rel_path())
-                }
+                TransferMode::Move => self.rc.operations_movefile(
+                    &src_fs,
+                    src.rel_path(),
+                    &dst_fs,
+                    dst.rel_path(),
+                    overwrite,
+                    !overwrite && !same_entry_alias,
+                ),
                 TransferMode::Copy => self.rc.operations_copyfile(
                     &src_fs,
                     src.rel_path(),
@@ -832,6 +920,11 @@ impl RcloneCloudProvider {
             });
         if overwrite {
             spec = spec.arg("--ignore-times");
+        } else if !same_entry_alias {
+            spec = spec.arg("--immutable").arg("--checksum");
+            if mode == TransferMode::Copy && !source_is_directory {
+                spec = spec.arg("--ignore-existing").arg("--error-on-no-transfer");
+            }
         }
         if (source_is_directory && mode == TransferMode::Copy) || merge_directory_move {
             spec = spec

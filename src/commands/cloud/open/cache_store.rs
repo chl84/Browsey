@@ -38,6 +38,40 @@ const CLOUD_OPEN_PART_SUFFIX: &str = ".part";
 const CLOUD_OPEN_CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 #[cfg(test)]
 const CLOUD_OPEN_CACHE_MAX_AGE: Duration = Duration::from_secs(60);
+#[cfg(not(test))]
+const CLOUD_OPEN_PART_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+#[cfg(test)]
+const CLOUD_OPEN_PART_MAX_AGE: Duration = Duration::from_secs(60);
+const CLOUD_OPEN_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+struct PartCleanupGuard {
+    part_path: PathBuf,
+    part_meta_path: PathBuf,
+    disarmed: bool,
+}
+
+impl PartCleanupGuard {
+    fn new(part_path: PathBuf, part_meta_path: PathBuf) -> Self {
+        Self {
+            part_path,
+            part_meta_path,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for PartCleanupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = fs::remove_file(&self.part_path);
+            let _ = fs::remove_file(&self.part_meta_path);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct CloudOpenCacheMetadata {
@@ -147,6 +181,7 @@ where
     let part_meta_path = cloud_open_metadata_path(&part_path);
     let _ = fs::remove_file(&part_path);
     let _ = fs::remove_file(&part_meta_path);
+    let mut part_guard = PartCleanupGuard::new(part_path.clone(), part_meta_path.clone());
 
     if let Some(event_name) = progress_event {
         provider.download_file_with_progress(src, &part_path, event_name, cancel, on_progress)?;
@@ -180,8 +215,12 @@ where
             format!("Failed to finalize cloud-open cache metadata: {error}"),
         )
     })?;
+    part_guard.disarm();
     set_owner_only_permissions(cache_path, false)?;
     set_owner_only_permissions(metadata_path, false)?;
+    if let Some(parent) = cache_path.parent() {
+        let _ = enforce_cloud_open_cache_size_cap(parent, CLOUD_OPEN_CACHE_MAX_BYTES);
+    }
     Ok(())
 }
 
@@ -193,13 +232,29 @@ pub(super) fn prepare_cloud_open_cache_dir(path: &Path) -> CloudCommandResult<()
         )
     })?;
     set_owner_only_permissions(path, true)?;
-    prune_cloud_open_cache_dir(path, CLOUD_OPEN_CACHE_MAX_AGE, SystemTime::now())?;
+    prune_cloud_open_cache_dir_with_part_age(
+        path,
+        CLOUD_OPEN_CACHE_MAX_AGE,
+        CLOUD_OPEN_PART_MAX_AGE,
+        SystemTime::now(),
+    )?;
+    enforce_cloud_open_cache_size_cap(path, CLOUD_OPEN_CACHE_MAX_BYTES)?;
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn prune_cloud_open_cache_dir(
     path: &Path,
     max_age: Duration,
+    now: SystemTime,
+) -> CloudCommandResult<()> {
+    prune_cloud_open_cache_dir_with_part_age(path, max_age, CLOUD_OPEN_PART_MAX_AGE, now)
+}
+
+pub(super) fn prune_cloud_open_cache_dir_with_part_age(
+    path: &Path,
+    max_age: Duration,
+    part_max_age: Duration,
     now: SystemTime,
 ) -> CloudCommandResult<()> {
     let read_dir = match fs::read_dir(path) {
@@ -237,6 +292,16 @@ pub(super) fn prune_cloud_open_cache_dir(
             Ok(age) => age,
             Err(_) => continue,
         };
+        let Some(name) = entry_path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        // Prune abandoned `.part` / `.part.json` files once they exceed `part_max_age`.
+        if name.ends_with(".part") || name.ends_with(".part.json") {
+            if age >= part_max_age {
+                remove_stale_cache_file(&entry_path)?;
+            }
+            continue;
+        }
         if age < max_age {
             continue;
         }
@@ -246,14 +311,6 @@ pub(super) fn prune_cloud_open_cache_dir(
             continue;
         }
 
-        let Some(name) = entry_path.file_name().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        // An interrupted/active transfer is recovery data until explicitly
-        // cleared. Age alone cannot establish that a part file is abandoned.
-        if name.ends_with(".part") || name.ends_with(".part.json") {
-            continue;
-        }
         if name.ends_with(".json") {
             remove_stale_cache_file(&entry_path)?;
             let paired = entry_path.with_file_name(name.trim_end_matches(".json"));
@@ -266,6 +323,76 @@ pub(super) fn prune_cloud_open_cache_dir(
             continue;
         }
         remove_stale_cache_file(&entry_path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn enforce_cloud_open_cache_size_cap(
+    path: &Path,
+    max_bytes: u64,
+) -> CloudCommandResult<()> {
+    let read_dir = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(CloudCommandError::new(
+                CloudCommandErrorCode::TaskFailed,
+                format!("Failed to read cloud-open cache directory: {error}"),
+            ));
+        }
+    };
+    let mut items: Vec<(SystemTime, u64, PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in read_dir {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let entry_path = entry.path();
+        let Some(name) = entry_path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".part") || name.ends_with(".part.json") || name.ends_with(".json") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let meta_path = cloud_open_metadata_path(&entry_path);
+        let (pair_meta, meta_size, stamp) = match fs::metadata(&meta_path) {
+            Ok(m) if m.is_file() => (
+                Some(meta_path),
+                m.len(),
+                m.modified()
+                    .or_else(|_| metadata.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH),
+            ),
+            _ => (
+                None,
+                0,
+                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            ),
+        };
+        let entry_bytes = metadata.len().saturating_add(meta_size);
+        total_bytes = total_bytes.saturating_add(entry_bytes);
+        items.push((stamp, entry_bytes, entry_path, pair_meta));
+    }
+    if total_bytes <= max_bytes {
+        return Ok(());
+    }
+    items.sort_by_key(|(stamp, _, _, _)| *stamp);
+    for (_, entry_bytes, data_path, pair_meta) in items {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        let _ = remove_stale_cache_file(&data_path);
+        if let Some(meta_path) = pair_meta {
+            let _ = remove_stale_cache_file(&meta_path);
+        }
+        total_bytes = total_bytes.saturating_sub(entry_bytes);
     }
     Ok(())
 }

@@ -349,8 +349,10 @@ fn normalize_rel_path(input: &str) -> Result<String, CloudPathParseError> {
                 "Cloud path must not contain relative segments",
             ));
         }
-        if segment.contains('\0') {
-            return Err(CloudPathParseError::new("Cloud path contains NUL byte"));
+        if segment.contains(['\\', '\0']) {
+            return Err(CloudPathParseError::new(
+                "Cloud path contains forbidden character",
+            ));
         }
         out.push(segment);
     }
@@ -647,6 +649,8 @@ mod drive_address_tests {
             "rclone://work//gdrive/id~a%00b",
             "rclone://work//gdrive/id~a%5Cb",
             "rclone://work//gdrive/id::other~file",
+            "rclone://work/docs\\..\\escape.txt",
+            "rclone://work/nested\\file.txt",
         ] {
             assert!(CloudPath::parse(path).is_err(), "{path}");
         }

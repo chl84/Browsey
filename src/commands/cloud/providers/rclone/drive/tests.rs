@@ -38,9 +38,10 @@ if 'version' in args: print('rclone v1.75.1');sys.exit()
 if 'listremotes' in args: print('Generated:');sys.exit()
 if 'config' in args and 'dump' in args: print(json.dumps({'Generated':{'type':'drive'}}));sys.exit()
 if 'backend' in args:
- i=args.index('backend');command=args[i+1];remote,ident,destination=args[i+2:i+5]
+ i=args.index('--') if '--' in args else args.index('backend')
+ command=args[i+1];remote,ident,destination=args[i+2:i+5]
  if command=='copyid':
-  values={'fileA':b'A'*24,'fileB':b'B'*47}
+  values={'fileA':b'A'*24,'fileB':b'B'*47,'-dashID':b'D'*12}
   if ident not in values: sys.stderr.write('File not found');sys.exit(3)
   pathlib.Path(destination).write_bytes(values[ident]);sys.exit()
  if command=='moveid':
@@ -143,20 +144,37 @@ sys.stderr.write('Unsupported fixture command');sys.exit(3)
                     assert!(n > 0);
                     bytes.extend_from_slice(&buffer[..n]);
                 }
-                let id = url
-                    .split('?')
-                    .next()
-                    .unwrap()
-                    .rsplit('/')
-                    .next()
-                    .unwrap()
-                    .to_owned();
+                let (path_only, query_part) = url.split_once('?').unwrap_or((&url, ""));
+                let id = path_only.rsplit('/').next().unwrap().to_owned();
                 server_requests
                     .lock()
                     .unwrap()
                     .push((method.clone(), id.clone()));
                 let mut rows = server_rows.lock().unwrap();
-                let (status, body) = if method == "DELETE" {
+                let (status, body) = if method == "GET" && path_only == "/drive/v3/files" {
+                    let parent_query = url::form_urlencoded::parse(query_part.as_bytes())
+                        .find(|(k, _)| k == "q")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    let matching: Vec<Value> = rows
+                        .values()
+                        .filter(|row| {
+                            row.get("trashed").and_then(Value::as_bool) != Some(true)
+                                && row
+                                    .get("parents")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|parents| {
+                                        parents.iter().any(|p| {
+                                            p.as_str().is_some_and(|pid| {
+                                                parent_query.contains(&format!("'{pid}' in parents"))
+                                            })
+                                        })
+                                    })
+                        })
+                        .map(|row| json!({"id": row["id"]}))
+                        .collect();
+                    (200, json!({"files": matching}).to_string())
+                } else if method == "DELETE" {
                     rows.remove(&id);
                     (204, String::new())
                 } else if let Some(row) = rows.get_mut(&id) {
@@ -504,4 +522,45 @@ fn folder_names_decode_rclone_standard_escaping_without_decoding_quoted_symbols(
     assert_eq!(decode_standard_name("‛．"), "．");
     assert_eq!(default_drive_name("‛／ ‛‛ ‛␀"), "／ ‛‛ ‛␀");
     assert_eq!(default_drive_name("␀"), "␀");
+}
+
+#[test]
+fn delete_dir_empty_queries_drive_api_and_refuses_non_empty_folder_even_when_rclone_lists_empty() {
+    let f = Fixture::new();
+    // Insert a native Google Doc under folderB. The fake rclone lsjson for folderB
+    // returns `[]`, so only a direct Drive API `files.list` query detects it.
+    f.rows.lock().unwrap().insert(
+        "hiddenDoc".to_owned(),
+        json!({
+            "id": "hiddenDoc",
+            "name": "Hidden Doc",
+            "mimeType": "application/vnd.google-apps.document",
+            "parents": ["folderB"],
+            "trashed": false
+        }),
+    );
+    let err = f
+        .provider
+        .delete_dir_empty(&f.folder("folderB"), None)
+        .expect_err("non-empty Drive folder must not be deleted");
+    assert_eq!(err.code(), CloudCommandErrorCode::DestinationExists);
+    assert!(f.rows.lock().unwrap().contains_key("folderB"));
+
+    // Once the child is trashed, Drive API reports no non-trashed children and delete succeeds.
+    f.rows.lock().unwrap().get_mut("hiddenDoc").unwrap()["trashed"] = json!(true);
+    f.provider
+        .delete_dir_empty(&f.folder("folderB"), None)
+        .expect("empty Drive folder should delete");
+    assert!(!f.rows.lock().unwrap().contains_key("folderB"));
+}
+
+#[test]
+fn drive_download_handles_leading_dash_object_id_safely() {
+    let f = Fixture::new();
+    let dash_path = f.file("-dashID");
+    let out = f.base.join("dash-out");
+    f.provider
+        .download_file(&dash_path, &out, None)
+        .expect("leading-dash ID must be passed after `--`");
+    assert_eq!(fs::read(out).unwrap(), vec![b'D'; 12]);
 }

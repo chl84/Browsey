@@ -199,8 +199,12 @@ pub(super) async fn validate_mixed_transfer_pair(
                     format!("Invalid cloud source path: {e}"),
                 )
             })?;
-            match cloud::stat_cloud_entry(src_path.to_string()).await? {
+            let resolved_src = match cloud::stat_cloud_entry(src_path.to_string()).await? {
                 Some(entry) if matches!(entry.kind, CloudEntryKind::File | CloudEntryKind::Dir) => {
+                    CloudPath::parse(&entry.path)
+                        .ok()
+                        .filter(|path| path.is_drive_address())
+                        .unwrap_or(src_path)
                 }
                 Some(_) => {
                     return Err(transfer_err(
@@ -214,7 +218,7 @@ pub(super) async fn validate_mixed_transfer_pair(
                         "Cloud source was not found",
                     ))
                 }
-            }
+            };
 
             let dst_path = sanitize_local_target_path_allow_missing(&dst)?;
             let parent = dst_path.parent().ok_or_else(|| {
@@ -237,9 +241,9 @@ pub(super) async fn validate_mixed_transfer_pair(
             }
 
             Ok(MixedTransferPair {
-                src: LocalOrCloudArg::Cloud(src_path.clone()),
+                src: LocalOrCloudArg::Cloud(resolved_src.clone()),
                 dst: LocalOrCloudArg::Local(dst_path),
-                cloud_remote_for_error_mapping: Some(src_path.remote().to_string()),
+                cloud_remote_for_error_mapping: Some(resolved_src.remote().to_string()),
             })
         }
         (false, false) => Err(api_err(
@@ -362,7 +366,11 @@ pub(super) async fn validate_cloud_to_local_route(
         })?;
         match cloud::stat_cloud_entry(path.to_string()).await? {
             Some(entry) if matches!(entry.kind, CloudEntryKind::File | CloudEntryKind::Dir) => {
-                cloud_sources.push(path)
+                let resolved = CloudPath::parse(&entry.path)
+                    .ok()
+                    .filter(|resolved| resolved.is_drive_address())
+                    .unwrap_or(path);
+                cloud_sources.push(resolved)
             }
             None => {
                 return Err(transfer_err(

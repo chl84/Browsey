@@ -153,11 +153,17 @@ pub(crate) fn start_cloud_writeback(app: &tauri::AppHandle) {
                     // Keep the persisted status while checking. Clean copies
                     // must not look like new saves just because we restarted.
                     if let Err(error) = register(&app, &copy) {
-                        let mut copy = copy;
-                        copy.save_status = CloudSaveStatus::Error;
-                        copy.save_message = Some(error.message().into());
-                        let _ = sync::persist(&base, &copy);
-                        callback(&app)(&copy, 0, 0, false);
+                        let message = error.message().to_owned();
+                        let updated = sync::with_copy_lock(&id, || {
+                            let mut latest = load_manifest_at(&base, &id, false)?;
+                            latest.save_status = CloudSaveStatus::Error;
+                            latest.save_message = Some(message.clone());
+                            sync::persist(&base, &latest)?;
+                            Ok(latest)
+                        });
+                        if let Ok(updated) = updated {
+                            callback(&app)(&updated, 0, 0, false);
+                        }
                     }
                 }
             }
@@ -336,11 +342,23 @@ fn run(
                                 .watch(&directory, RecursiveMode::NonRecursive)
                                 .is_err()
                             {
+                                let message =
+                                    "File watching failed. Your local copy is kept; use Save to original.";
                                 copy.save_status = CloudSaveStatus::Error;
-                                copy.save_message=Some("File watching failed. Your local copy is kept; use Save to original.".into());
+                                copy.save_message = Some(message.into());
                                 copy.auto_save = false;
                                 if let Ok(base) = root() {
-                                    let _ = sync::persist(&base, &copy);
+                                    if let Ok(updated) = sync::with_copy_lock(&copy.id, || {
+                                        let mut latest =
+                                            load_manifest_at(&base, &copy.id, false)?;
+                                        latest.save_status = CloudSaveStatus::Error;
+                                        latest.save_message = Some(message.into());
+                                        latest.auto_save = false;
+                                        sync::persist(&base, &latest)?;
+                                        Ok(latest)
+                                    }) {
+                                        copy = updated;
+                                    }
                                 }
                                 on_status(&copy, 0, 0, false);
                             } else {
@@ -453,23 +471,77 @@ fn run(
                     copies.insert(id, copy);
                 }
                 Err(error) => {
-                    if is_removed(&app, &id) || error.code() == CloudCommandErrorCode::NotFound {
+                    if is_removed(&app, &id) {
+                        if let Some(removed_copy) = copies.remove(&id) {
+                            if let Some(directory) = Path::new(&removed_copy.local_path).parent() {
+                                let _ = watcher.unwatch(directory);
+                                watched.remove(directory);
+                            }
+                        }
+                        pending.remove(&id);
+                        attempts.remove(&id);
                         continue;
                     }
-                    let loaded = root().and_then(|base| load_manifest_at(&base, &id, false));
-                    let mut copy = loaded.unwrap_or(copy);
+                    if error.code() == CloudCommandErrorCode::NotFound {
+                        let reloaded = root().and_then(|base| load_manifest_at(&base, &id, false));
+                        match reloaded {
+                            Ok(latest) => {
+                                // Remote item disappeared while the local working copy
+                                // remains; `save_original_at` already marked it Conflict.
+                                copies.insert(id, latest);
+                            }
+                            Err(_) => {
+                                // Local working copy directory/manifest disappeared: stop
+                                // watching and clear any stale Pending badge in the UI.
+                                if let Some(removed_copy) = copies.remove(&id) {
+                                    if let Some(directory) =
+                                        Path::new(&removed_copy.local_path).parent()
+                                    {
+                                        let _ = watcher.unwatch(directory);
+                                        watched.remove(directory);
+                                    }
+                                }
+                                pending.remove(&id);
+                                attempts.remove(&id);
+                                forget(&app, &id);
+                            }
+                        }
+                        continue;
+                    }
+                    let error_code = error.code();
+                    let error_message = error.message().to_owned();
+                    let mut copy = root()
+                        .and_then(|base| {
+                            sync::with_copy_lock(&id, || {
+                                let mut latest = load_manifest_at(&base, &id, false)?;
+                                if !matches!(
+                                    latest.save_status,
+                                    CloudSaveStatus::Conflict | CloudSaveStatus::Unsupported
+                                ) {
+                                    latest.save_status =
+                                        if error_code == CloudCommandErrorCode::Cancelled {
+                                            CloudSaveStatus::Pending
+                                        } else {
+                                            CloudSaveStatus::Error
+                                        };
+                                    latest.save_message = Some(error_message.clone());
+                                    sync::persist(&base, &latest)?;
+                                }
+                                Ok(latest)
+                            })
+                        })
+                        .unwrap_or(copy);
                     if !matches!(
                         copy.save_status,
                         CloudSaveStatus::Conflict | CloudSaveStatus::Unsupported
                     ) {
-                        copy.save_status = if error.code() == CloudCommandErrorCode::Cancelled {
-                            CloudSaveStatus::Pending
-                        } else {
-                            CloudSaveStatus::Error
-                        };
-                        copy.save_message = Some(error.message().into());
-                        if let Ok(base) = root() {
-                            let _ = sync::persist(&base, &copy);
+                        if copy.save_message.as_deref() != Some(error_message.as_str()) {
+                            copy.save_status = if error_code == CloudCommandErrorCode::Cancelled {
+                                CloudSaveStatus::Pending
+                            } else {
+                                CloudSaveStatus::Error
+                            };
+                            copy.save_message = Some(error_message);
                         }
                         on_status(&copy, 0, 0, false);
                     }
