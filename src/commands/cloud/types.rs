@@ -56,6 +56,7 @@ pub struct CloudEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudConflictInfo {
     pub src: String,
     pub target: String,

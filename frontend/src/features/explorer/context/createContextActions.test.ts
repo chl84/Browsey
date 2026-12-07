@@ -221,7 +221,7 @@ describe('createContextActions', () => {
   it('shows the purge error and refreshes potentially partial results in trash view', async () => {
     purgeTrashItemsMock.mockRejectedValueOnce(new Error('purge blocked'))
     const entry = { ...fileEntry('/tmp/a.txt', 'a.txt'), trash_id: 'trash-a' }
-    const deps = createDeps([entry], [entry.path], 'trash')
+    const deps = { ...createDeps([entry], [entry.path], 'trash'), confirmDeleteEnabled: () => false }
     const handle = createContextActions(deps)
 
     await handle('move-trash', entry)

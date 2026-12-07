@@ -76,25 +76,96 @@ pub(super) fn launch_windows_handler(target: &Path, app_id: &str) -> OpenWithRes
     }
 }
 
-fn launch_windows_command(template: &str, target: &Path) -> OpenWithResult<()> {
-    let target_str = target.to_string_lossy().to_string();
-    let replaced = template
-        .replace("%1", &target_str)
-        .replace("%l", &target_str)
-        .replace("%L", &target_str)
-        .replace("%*", &target_str);
-    let mut parts = shell_words::split(&replaced).map_err(|e| {
-        OpenWithError::from_external_message(format!("Failed to parse command template: {e}"))
-    })?;
-    if parts.is_empty() {
+/// Tokenize a Windows registry shell command template BEFORE substituting
+/// placeholders so backslashes are preserved and filenames containing spaces,
+/// quotes, or `%1` sequences can never split into extra arguments or re-expand.
+fn split_windows_command_template(template: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let mut chars = template.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                has_token = true;
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            c if c.is_ascii_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                has_token = true;
+                current.push(c);
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn expand_windows_placeholder_token(token: &str, target_str: &str) -> (String, bool) {
+    let mut out = String::with_capacity(token.len());
+    let mut used = false;
+    let mut chars = token.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            if matches!(chars.peek(), Some('1' | 'l' | 'L' | '*')) {
+                chars.next();
+                out.push_str(target_str);
+                used = true;
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    (out, used)
+}
+
+fn command_from_windows_template(
+    template: &str,
+    target: &Path,
+) -> OpenWithResult<(String, Vec<String>)> {
+    let raw_tokens = split_windows_command_template(template);
+    if raw_tokens.is_empty() {
         return Err(OpenWithError::from_external_message(
             "Command cannot be empty",
         ));
     }
-    if !replaced.contains(&target_str) {
-        parts.push(target_str);
+    let target_str = target.to_string_lossy().to_string();
+    let (program, program_used_placeholder) =
+        expand_windows_placeholder_token(&raw_tokens[0], &target_str);
+    if program.is_empty() || program_used_placeholder {
+        return Err(OpenWithError::from_external_message(
+            "Command executable cannot be empty or expand file placeholders",
+        ));
     }
-    let program = parts.remove(0);
+    let mut used_placeholder = false;
+    let mut args = Vec::with_capacity(raw_tokens.len());
+    for raw in &raw_tokens[1..] {
+        let (expanded, used) = expand_windows_placeholder_token(raw, &target_str);
+        used_placeholder |= used;
+        args.push(expanded);
+    }
+    if !used_placeholder {
+        args.push(target_str);
+    }
+    Ok((program, args))
+}
+
+fn launch_windows_command(template: &str, target: &Path) -> OpenWithResult<()> {
+    let (program, parts) = command_from_windows_template(template, target)?;
     let mut cmd = Command::new(&program);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -204,8 +275,7 @@ fn collect_applications(
     if let Ok(apps_key) = hkcr.open_subkey_with_flags("Applications", KEY_READ) {
         for app in &allowed {
             if let Ok(app_key) = apps_key.open_subkey_with_flags(app, KEY_READ) {
-                if let Ok(cmd_key) =
-                    app_key.open_subkey_with_flags(r"shell\\open\\command", KEY_READ)
+                if let Ok(cmd_key) = app_key.open_subkey_with_flags(r"shell\open\command", KEY_READ)
                 {
                     if let Ok(command) = cmd_key.get_value::<String, _>("") {
                         let id = format!("app:{app}");

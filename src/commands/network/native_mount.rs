@@ -128,6 +128,7 @@ fn mount_on_main_thread(
         destroy_operation.emit_by_name::<()>("aborted", &[]);
     });
     let callback_operation = operation.clone();
+    let is_smb = uri.starts_with("smb://");
     gio::File::for_uri(&uri).mount_enclosing_volume(
         gio::MountMountFlags::NONE,
         Some(&operation),
@@ -138,9 +139,23 @@ fn mount_on_main_thread(
             });
             parent.disconnect(destroy_signal);
             let result = match result {
-                Ok(()) => Ok(callback_operation
-                    .username()
-                    .map(|username| username.to_string())),
+                Ok(()) => {
+                    let username = callback_operation
+                        .username()
+                        .map(|u| u.to_string())
+                        .filter(|u| !u.is_empty());
+                    let domain = callback_operation
+                        .domain()
+                        .map(|d| d.to_string())
+                        .filter(|d| !d.is_empty());
+                    let account = match (is_smb, domain, username) {
+                        (true, Some(domain), Some(user)) if !user.contains(';') => {
+                            Some(format!("{domain};{user}"))
+                        }
+                        (_, _, user) => user,
+                    };
+                    Ok(account)
+                }
                 Err(error) if error.matches(gio::IOErrorEnum::AlreadyMounted) => Ok(None),
                 Err(error) if error.matches(gio::IOErrorEnum::Cancelled) => {
                     Err("Connection cancelled.".into())
@@ -154,6 +169,31 @@ fn mount_on_main_thread(
             }
         },
     );
+}
+
+fn accounts_compatible(scheme: &str, requested: &str, root: &str) -> bool {
+    if requested.is_empty() || root.is_empty() || requested == root {
+        return true;
+    }
+    if scheme == "smb" {
+        // GVFS SMB mounts often encode `DOMAIN;user` (sometimes percent-encoded as `%3B`).
+        let split_smb = |value: &str| {
+            let normalized = value.replace("%3B", ";").replace("%3b", ";");
+            match normalized.split_once(';') {
+                Some((domain, user)) => (Some(domain.to_ascii_lowercase()), user.to_string()),
+                None => (None, normalized),
+            }
+        };
+        let (req_domain, req_user) = split_smb(requested);
+        let (root_domain, root_user) = split_smb(root);
+        if req_user == root_user {
+            return match (req_domain, root_domain) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+        }
+    }
+    false
 }
 
 fn verified_mount_uri(request: &str, root: &str) -> NetworkResult<String> {
@@ -170,17 +210,17 @@ fn verified_mount_uri(request: &str, root: &str) -> NetworkResult<String> {
         "ftp" => Some(21),
         "ftps" => Some(990),
         "smb" => Some(445),
+        "nfs" => Some(2049),
         "dav" => Some(80),
         "davs" => Some(443),
+        "afp" => Some(548),
         _ => None,
     };
     let port = |url: &url::Url| url.port().or_else(|| default_port(url.scheme()));
     if requested.scheme() != root.scheme()
         || requested.host_str() != root.host_str()
         || port(&requested) != port(&root)
-        || (!requested.username().is_empty()
-            && !root.username().is_empty()
-            && requested.username() != root.username())
+        || !accounts_compatible(requested.scheme(), requested.username(), root.username())
     {
         return Err(NetworkError::new(
             NetworkErrorCode::MountFailed,
@@ -338,6 +378,27 @@ mod tests {
         assert_eq!(
             verified_mount_uri("sftp://server/Photos", "sftp://other%20user@server/").unwrap(),
             "sftp://other%20user@server/Photos"
+        );
+        assert_eq!(
+            verified_mount_uri(
+                "smb://alice@server/share",
+                "smb://WORKGROUP;alice@server/share"
+            )
+            .unwrap(),
+            "smb://WORKGROUP%3Balice@server/share"
+        );
+        assert!(verified_mount_uri(
+            "smb://CORP;alice@server/share",
+            "smb://OTHER;alice@server/share"
+        )
+        .is_err());
+        assert_eq!(
+            verified_mount_uri("nfs://server:2049/export", "nfs://server/export").unwrap(),
+            "nfs://server:2049/export"
+        );
+        assert_eq!(
+            verified_mount_uri("afp://server:548/vol", "afp://server/vol").unwrap(),
+            "afp://server:548/vol"
         );
     }
 }

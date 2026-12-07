@@ -171,6 +171,30 @@ impl TreeSnapshot {
         self.remove_recorded_with_check(root, || Ok(()))
     }
 
+    #[cfg(unix)]
+    fn ensure_owner_writable_dir(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o700 != 0o700 {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn clear_windows_readonly(path: &Path) {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() && meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+
     pub(crate) fn remove_recorded_with_check(
         &self,
         root: &Path,
@@ -184,6 +208,21 @@ impl TreeSnapshot {
             super::copy_test_hooks::Phase::CopyUndoVerified,
             0,
         )?;
+        // Make verified recorded directories writable before removing children so
+        // read-only subdirectories (e.g. 0o555) do not abort removal partway.
+        #[cfg(unix)]
+        for (relative, entry) in &self.0 {
+            if let TreeEntry::Directory(identity) = entry {
+                let path = if relative.as_os_str().is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(relative)
+                };
+                if identity.matches(&path) {
+                    Self::ensure_owner_writable_dir(&path);
+                }
+            }
+        }
         for (relative, entry) in self.0.iter().rev() {
             // Joining an empty path appends a separator on Unix, which would
             // turn a regular-file root into an invalid directory lookup.
@@ -219,7 +258,11 @@ impl TreeSnapshot {
             check()?;
             match entry {
                 TreeEntry::Directory(_) => fs::remove_dir(&path)?,
-                TreeEntry::File(_) => fs::remove_file(&path)?,
+                TreeEntry::File(_) => {
+                    #[cfg(windows)]
+                    Self::clear_windows_readonly(&path);
+                    fs::remove_file(&path)?;
+                }
             }
         }
         Ok(())

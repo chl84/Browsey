@@ -172,6 +172,7 @@ impl RcloneCloudProvider {
             self.cli
                 .run_capture_text_with_cancel(
                     RcloneCommandSpec::new(RcloneSubcommand::Backend)
+                        .arg("--")
                         .arg("query")
                         .arg(format!("{}:", path.remote()))
                         .arg(format!("'{id}' in parents and trashed = false")),
@@ -288,6 +289,103 @@ impl RcloneCloudProvider {
         })
     }
 
+    fn drive_has_non_trashed_children(
+        &self,
+        path: &CloudPath,
+        id: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> CloudCommandResult<bool> {
+        cancelled(cancel)?;
+        self.is_drive_remote(path)?;
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(error(
+                CloudCommandErrorCode::InvalidPath,
+                "Invalid Google Drive folder identity",
+            ));
+        }
+        let auth = self.drive_auth(path, cancel)?;
+        let http = HTTP
+            .get_or_init(|| {
+                Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .map_err(|_| "Cannot initialize Google Drive HTTP client".to_owned())
+            })
+            .as_ref()
+            .map_err(|s| error(CloudCommandErrorCode::TaskFailed, s))?;
+        #[cfg(test)]
+        let base_owned = API_BASE
+            .with(|v| v.borrow().clone())
+            .unwrap_or_else(|| "https://www.googleapis.com/drive/v3/files".into());
+        #[cfg(test)]
+        let base = base_owned.as_str();
+        #[cfg(not(test))]
+        let base = "https://www.googleapis.com/drive/v3/files";
+        let mut url = url::Url::parse(base).map_err(|_| {
+            error(
+                CloudCommandErrorCode::TaskFailed,
+                "Cannot construct Google Drive API URL",
+            )
+        })?;
+        url.query_pairs_mut().extend_pairs([
+            ("q", format!("'{id}' in parents and trashed = false")),
+            ("pageSize", "1".to_owned()),
+            ("includeItemsFromAllDrives", "true".to_owned()),
+            ("supportsAllDrives", "true".to_owned()),
+            ("fields", "files(id)".to_owned()),
+        ]);
+        let response = http
+            .request(Method::GET, url)
+            .bearer_auth(auth.token.as_str())
+            .send()
+            .map_err(|e| {
+                error(
+                    if e.is_timeout() {
+                        CloudCommandErrorCode::Timeout
+                    } else {
+                        CloudCommandErrorCode::NetworkError
+                    },
+                    "Google Drive metadata request failed",
+                )
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let code = match status.as_u16() {
+                401 => {
+                    reset_auth();
+                    CloudCommandErrorCode::AuthRequired
+                }
+                403 => CloudCommandErrorCode::PermissionDenied,
+                404 => CloudCommandErrorCode::NotFound,
+                429 => CloudCommandErrorCode::RateLimited,
+                _ => CloudCommandErrorCode::TaskFailed,
+            };
+            return Err(error(
+                code,
+                "Google Drive refused folder emptiness verification; refresh before retrying",
+            ));
+        }
+        let body: Value = response.json().map_err(|_| {
+            error(
+                CloudCommandErrorCode::TaskFailed,
+                "Google Drive folder verification response could not be parsed",
+            )
+        })?;
+        let files = body.get("files").and_then(Value::as_array).ok_or_else(|| {
+            error(
+                CloudCommandErrorCode::TaskFailed,
+                "Google Drive folder verification response was incomplete",
+            )
+        })?;
+        Ok(!files.is_empty())
+    }
+
     pub(super) fn drive_metadata(
         &self,
         path: &CloudPath,
@@ -312,7 +410,12 @@ impl RcloneCloudProvider {
             Err(e) if e.code() == CloudCommandErrorCode::Unsupported => {
                 // Service-account/ADC remotes keep ID-aware reading through
                 // rclone. Direct ID mutations need supported OAuth credentials.
-                let parent = path.parent_dir_path().expect("object parent");
+                let parent = path.parent_dir_path().ok_or_else(|| {
+                    error(
+                        CloudCommandErrorCode::InvalidPath,
+                        "Missing Google Drive parent folder",
+                    )
+                })?;
                 return self
                     .list_dir_impl(
                         &parent,
@@ -334,7 +437,12 @@ impl RcloneCloudProvider {
             return Ok(None);
         };
         if path.drive_id().is_some_and(|s| s.contains(':')) {
-            let target = path.drive_target_id().expect("ID");
+            let target = path.drive_target_id().ok_or_else(|| {
+                error(
+                    CloudCommandErrorCode::InvalidPath,
+                    "Missing Google Drive shortcut target ID",
+                )
+            })?;
             let Some(target_metadata) =
                 self.drive_request(path, target, Method::GET, None, &[], cancel)?
             else {
@@ -384,23 +492,18 @@ impl RcloneCloudProvider {
                 "Selected Google Drive object no longer exists",
             ));
         }
-        if empty_only
-            && !self
-                .list_dir_impl(
-                    path,
-                    RcloneReadOptions {
-                        cancel,
-                        ..Default::default()
-                    },
-                )?
-                .is_empty()
-        {
+        let id = path.drive_object_id().ok_or_else(|| {
+            error(
+                CloudCommandErrorCode::InvalidPath,
+                "Missing Google Drive object identity",
+            )
+        })?;
+        if empty_only && self.drive_has_non_trashed_children(path, id, cancel)? {
             return Err(error(
                 CloudCommandErrorCode::DestinationExists,
                 "Google Drive folder is not empty",
             ));
         }
-        let id = path.drive_object_id().expect("checked ID");
         self.drive_request(
             path,
             id,
@@ -423,7 +526,12 @@ impl RcloneCloudProvider {
         if path.is_root() || path.drive_id().is_some() {
             return Ok(Some(path.clone()));
         }
-        let parent = path.parent_dir_path().expect("non-root");
+        let parent = path.parent_dir_path().ok_or_else(|| {
+            error(
+                CloudCommandErrorCode::InvalidPath,
+                "Missing Google Drive parent folder",
+            )
+        })?;
         let Some(parent) = self.resolve_drive_path(&parent, false, cancel)? else {
             return Ok(None);
         };
@@ -460,6 +568,7 @@ impl RcloneCloudProvider {
         &self,
         path: &CloudPath,
         dest: &Path,
+        refuse_replace: bool,
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()> {
         let id = path.drive_target_id().ok_or_else(|| {
@@ -468,17 +577,25 @@ impl RcloneCloudProvider {
                 "Missing Google Drive source ID",
             )
         })?;
+        let mut spec = RcloneCommandSpec::new(RcloneSubcommand::BackendTransfer);
+        if refuse_replace {
+            spec = spec
+                .arg("--immutable")
+                .arg("--checksum")
+                .arg("--ignore-existing")
+                .arg("--error-on-no-transfer");
+        } else {
+            spec = spec.arg("--ignore-times");
+        }
+        spec = spec
+            .local_destination_options(dest)
+            .arg("--")
+            .arg("copyid")
+            .arg(format!("{}:", path.remote()))
+            .arg(id)
+            .arg(dest.as_os_str());
         self.cli
-            .run_capture_text_with_cancel(
-                RcloneCommandSpec::new(RcloneSubcommand::BackendTransfer)
-                    .arg("copyid")
-                    .arg(format!("{}:", path.remote()))
-                    .arg(id)
-                    .arg(dest.as_os_str())
-                    .arg("--ignore-times")
-                    .local_destination_options(dest),
-                cancel,
-            )
+            .run_capture_text_with_cancel(spec, cancel)
             .map_err(|e| super::error::map_rclone_error_for_remote(path.remote(), e))?;
         Ok(())
     }
@@ -609,11 +726,13 @@ impl RcloneCloudProvider {
             } else {
                 dst.to_rclone_remote_spec()
             };
+            let id = src.drive_object_id().ok_or_else(|| {
+                error(
+                    CloudCommandErrorCode::InvalidPath,
+                    "Missing Google Drive source identity",
+                )
+            })?;
             let mut spec = RcloneCommandSpec::new(RcloneSubcommand::BackendTransfer)
-                .arg(if moving { "moveid" } else { "copyid" })
-                .arg(format!("{}:", src.remote()))
-                .arg(src.drive_object_id().expect("file identity"))
-                .arg(destination)
                 .arg("--drive-server-side-across-configs")
                 .arg("--ignore-times");
             if !overwrite {
@@ -627,6 +746,12 @@ impl RcloneCloudProvider {
                 // server-side rename. Override this flag, including its env default.
                 spec = spec.arg("--error-on-no-transfer=false");
             }
+            spec = spec
+                .arg("--")
+                .arg(if moving { "moveid" } else { "copyid" })
+                .arg(format!("{}:", src.remote()))
+                .arg(id)
+                .arg(destination);
             self.cli
                 .run_capture_text_with_cancel(spec, cancel)
                 .map_err(|e| super::error::map_rclone_error_for_paths(&[&src, &dst], e))?;
@@ -897,9 +1022,15 @@ impl RcloneCloudProvider {
             }
             default_drive_name(name)
         };
+        let src_id = src.drive_object_id().ok_or_else(|| {
+            error(
+                CloudCommandErrorCode::InvalidPath,
+                "Missing Google Drive source identity",
+            )
+        })?;
         self.drive_request(
             src,
-            src.drive_object_id().expect("source ID"),
+            src_id,
             Method::PATCH,
             Some(json!({"name": name})),
             &query,

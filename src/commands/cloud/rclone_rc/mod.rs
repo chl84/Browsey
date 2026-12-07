@@ -320,12 +320,12 @@ impl RcloneRcClient {
                 return Ok(response.clone());
             }
         }
-        let socket_path = self.ensure_daemon_ready()?;
         let timeout = timeout_override.unwrap_or_else(|| method_timeout(method));
         let retry_safe = method_is_retry_safe(method);
         let mut attempt = 0usize;
         loop {
             attempt += 1;
+            let socket_path = self.ensure_daemon_ready()?;
             let started = Instant::now();
             let result = run_rc_command_via_socket(
                 &socket_path,

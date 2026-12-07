@@ -46,7 +46,19 @@ fn file_uris(envelope: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-fn rewrite_file_data(data: &gtk::SelectionData, transfer: &RefCell<Option<portal::Transfer>>) {
+enum PortalTransferState {
+    Uninitialized,
+    Active(portal::Transfer),
+    Failed,
+}
+
+impl PortalTransferState {
+    fn reset(&mut self) {
+        *self = Self::Uninitialized;
+    }
+}
+
+fn rewrite_file_data(data: &gtk::SelectionData, transfer: &RefCell<PortalTransferState>) {
     let uris = data.uris();
     // Cloud offers contain only an opaque Browsey reference, never filesystem
     // URIs or downloadable credentials. File portals cannot export them.
@@ -65,18 +77,26 @@ fn rewrite_file_data(data: &gtk::SelectionData, transfer: &RefCell<Option<portal
     if let Some(files) = file_uris(&uris[0]) {
         if portal::is_target(data.target().name().as_str()) {
             let mut slot = transfer.borrow_mut();
-            if slot.is_none() {
-                match portal::Transfer::register(&files) {
-                    Ok(active) => *slot = Some(active),
+            match &*slot {
+                PortalTransferState::Active(active) => {
+                    data.set(&data.target(), 8, active.key().as_bytes());
+                }
+                PortalTransferState::Failed => {
+                    // Latch failure for this drag session so a missing or hung
+                    // document portal does not stall the GTK main thread on every motion event.
+                    data.set(&data.target(), 8, &[]);
+                }
+                PortalTransferState::Uninitialized => match portal::Transfer::register(&files) {
+                    Ok(active) => {
+                        data.set(&data.target(), 8, active.key().as_bytes());
+                        *slot = PortalTransferState::Active(active);
+                    }
                     Err(err) => {
+                        *slot = PortalTransferState::Failed;
                         data.set(&data.target(), 8, &[]);
                         tracing::warn!("Could not export native drag through file portal: {err}");
-                        return;
                     }
-                }
-            }
-            if let Some(active) = slot.as_ref() {
-                data.set(&data.target(), 8, active.key().as_bytes());
+                },
             }
             return;
         }
@@ -93,18 +113,18 @@ fn rewrite_file_data(data: &gtk::SelectionData, transfer: &RefCell<Option<portal
 
 pub fn install<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
     window.with_webview(|platform| {
-        let transfer = Rc::new(RefCell::new(None::<portal::Transfer>));
+        let transfer = Rc::new(RefCell::new(PortalTransferState::Uninitialized));
         let begin_transfer = transfer.clone();
         platform.inner().connect_drag_begin(move |_, _| {
-            begin_transfer.borrow_mut().take();
+            begin_transfer.borrow_mut().reset();
         });
         let end_transfer = transfer.clone();
         platform.inner().connect_drag_end(move |_, _| {
-            end_transfer.borrow_mut().take();
+            end_transfer.borrow_mut().reset();
         });
         let destroy_transfer = transfer.clone();
         platform.inner().connect_destroy(move |_| {
-            destroy_transfer.borrow_mut().take();
+            destroy_transfer.borrow_mut().reset();
         });
         // Callback destruction also drops state; no Tauri handles are involved.
         // Run AFTER WebKit's handlers, including ones it installs lazily. Rewrite

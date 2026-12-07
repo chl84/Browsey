@@ -92,6 +92,24 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                             "A file or folder with the same name already exists",
                         ));
                     }
+                    if options.overwrite
+                        && mixed_target_exists(
+                            cli,
+                            &LocalOrCloudArg::Cloud(target.clone()),
+                            Some(dest_dir.remote()),
+                            cancel.as_deref(),
+                        )?
+                        && transfer_source_is_directory(
+                            cli,
+                            &LocalOrCloudArg::Cloud(target.clone()),
+                            cancel.as_deref(),
+                        )?
+                    {
+                        return Err(transfer_err(
+                            TransferErrorCode::Unsupported,
+                            "Cannot overwrite a file with a folder or a folder with a file on this route; use Auto-rename or Skip",
+                        ));
+                    }
                     progress::execute_local_to_cloud_file_transfer_with_aggregate_progress(
                         cli,
                         op,
@@ -156,12 +174,13 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                 }
                 let target = cloud_to_local_target_path(&dest_dir, &src)?;
                 if let Some(plan) = progress_plan.as_ref() {
+                    let effective_src = plan.resolved_sources.get(index).unwrap_or(&src);
                     if !options.overwrite
                         && !options.prechecked
                         && mixed_target_exists(
                             cli,
                             &LocalOrCloudArg::Local(target.clone()),
-                            Some(src.remote()),
+                            Some(effective_src.remote()),
                             cancel.as_deref(),
                         )?
                     {
@@ -170,10 +189,18 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                             "A file or folder with the same name already exists",
                         ));
                     }
+                    if options.overwrite
+                        && fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir())
+                    {
+                        return Err(transfer_err(
+                            TransferErrorCode::Unsupported,
+                            "Cannot overwrite a file with a folder or a folder with a file on this route; use Auto-rename or Skip",
+                        ));
+                    }
                     progress::execute_cloud_to_local_file_transfer_with_aggregate_progress(
                         cli,
                         op,
-                        &src,
+                        effective_src,
                         &target,
                         progress::AggregateTransferProgress {
                             cancel: cancel.as_deref(),
@@ -182,6 +209,7 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                             total_bytes: plan.total_bytes,
                             file_size: plan.file_sizes[index],
                         },
+                        options,
                     )?;
                     completed_bytes = completed_bytes.saturating_add(plan.file_sizes[index]);
                 } else {

@@ -1,7 +1,9 @@
 use super::error::{DuplicatesError, DuplicatesResult};
+use crate::fs_utils::FileIdentity;
 use std::{
+    collections::HashSet,
     fs::{self, File},
-    io::{BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -151,9 +153,10 @@ pub(super) fn find_identical_files_with_progress(
         if is_cancelled(cancel_token) {
             return ScanResult::Cancelled;
         }
-        match files_equal(target, &candidate) {
-            Ok(true) => identical.push(candidate),
-            Ok(false) => {}
+        match files_equal(target, &candidate, cancel_token) {
+            Ok(CompareOutcome::Equal) => identical.push(candidate),
+            Ok(CompareOutcome::NotEqual) => {}
+            Ok(CompareOutcome::Cancelled) => return ScanResult::Cancelled,
             Err(err) => {
                 debug!(
                     left = %target.display(),
@@ -219,6 +222,11 @@ fn collect_same_size_files_with_limits(
     max_scanned_files: u64,
     max_candidate_files: u64,
 ) -> Result<(Vec<PathBuf>, u64), CollectAbort> {
+    let target_identity = FileIdentity::capture(target);
+    let mut visited_dirs: HashSet<FileIdentity> = HashSet::new();
+    if let Some(root_id) = FileIdentity::capture(start) {
+        visited_dirs.insert(root_id);
+    }
     let mut stack = vec![start.to_path_buf()];
     let mut out = Vec::new();
     let mut scanned_files = 0u64;
@@ -274,6 +282,12 @@ fn collect_same_size_files_with_limits(
 
             let path = item.path();
             if file_type.is_dir() {
+                // Prevent infinite traversal on bind-mount directory cycles.
+                if let Some(dir_id) = FileIdentity::capture(&path) {
+                    if !visited_dirs.insert(dir_id) {
+                        continue;
+                    }
+                }
                 stack.push(path);
                 continue;
             }
@@ -288,6 +302,18 @@ fn collect_same_size_files_with_limits(
                     continue;
                 }
             };
+
+            // Never report the target file itself (or a hardlink / case-alias / bind-mount
+            // pointing to the exact same inode) as a duplicate.
+            if let Some(ref target_id) = target_identity {
+                #[cfg(unix)]
+                let same_file = FileIdentity::from_metadata(&meta).as_ref() == Some(target_id);
+                #[cfg(not(unix))]
+                let same_file = FileIdentity::capture(&path).as_ref() == Some(target_id);
+                if same_file {
+                    continue;
+                }
+            }
 
             scanned_files = scanned_files.saturating_add(1);
             if scanned_files > max_scanned_files {
@@ -335,23 +361,63 @@ fn collect_same_size_files_with_limits(
     Ok((out, scanned_files))
 }
 
-fn files_equal(left: &Path, right: &Path) -> std::io::Result<bool> {
-    let mut lf = BufReader::with_capacity(COMPARE_BUF_SIZE, File::open(left)?);
-    let mut rf = BufReader::with_capacity(COMPARE_BUF_SIZE, File::open(right)?);
+enum CompareOutcome {
+    Equal,
+    NotEqual,
+    Cancelled,
+}
+
+fn read_chunk_or_eof(
+    file: &mut File,
+    buf: &mut [u8],
+    cancel_token: Option<&AtomicBool>,
+) -> std::io::Result<Option<usize>> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        if is_cancelled(cancel_token) {
+            return Ok(None);
+        }
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Some(filled))
+}
+
+fn files_equal(
+    left: &Path,
+    right: &Path,
+    cancel_token: Option<&AtomicBool>,
+) -> std::io::Result<CompareOutcome> {
+    let mut lf = File::open(left)?;
+    let mut rf = File::open(right)?;
+    // Belt-and-suspenders guard against self-match/hardlinks/bind mounts.
+    if let (Some(lid), Some(rid)) = (FileIdentity::from_file(&lf), FileIdentity::from_file(&rf)) {
+        if lid == rid {
+            return Ok(CompareOutcome::NotEqual);
+        }
+    }
     let mut lb = [0u8; COMPARE_BUF_SIZE];
     let mut rb = [0u8; COMPARE_BUF_SIZE];
 
     loop {
-        let ln = lf.read(&mut lb)?;
-        let rn = rf.read(&mut rb)?;
+        let Some(ln) = read_chunk_or_eof(&mut lf, &mut lb, cancel_token)? else {
+            return Ok(CompareOutcome::Cancelled);
+        };
+        let Some(rn) = read_chunk_or_eof(&mut rf, &mut rb, cancel_token)? else {
+            return Ok(CompareOutcome::Cancelled);
+        };
         if ln != rn {
-            return Ok(false);
+            return Ok(CompareOutcome::NotEqual);
         }
         if ln == 0 {
-            return Ok(true);
+            return Ok(CompareOutcome::Equal);
         }
         if lb[..ln] != rb[..rn] {
-            return Ok(false);
+            return Ok(CompareOutcome::NotEqual);
         }
     }
 }

@@ -11,7 +11,10 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tracing::debug;
@@ -41,29 +44,55 @@ pub struct RcloneRcHealth {
     pub socket_exists: bool,
 }
 
+static RCLONE_RC_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_ASYNC_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn is_shutting_down() -> bool {
+    RCLONE_RC_SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
+pub(super) struct ActiveAsyncJobGuard;
+
+impl ActiveAsyncJobGuard {
+    pub(super) fn enter() -> Self {
+        ACTIVE_ASYNC_JOBS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveAsyncJobGuard {
+    fn drop(&mut self) {
+        ACTIVE_ASYNC_JOBS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) fn should_recycle_daemon_after_error(
     _method: super::RcloneRcMethod,
     error: &RcloneCliError,
 ) -> bool {
+    let has_active_jobs = ACTIVE_ASYNC_JOBS.load(Ordering::Acquire) > 0;
     match error {
-        RcloneCliError::Timeout { .. } => true,
-        RcloneCliError::Io(io) => matches!(
-            io.kind(),
-            io::ErrorKind::TimedOut
-                | io::ErrorKind::WouldBlock
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::ConnectionRefused
-                | io::ErrorKind::Interrupted
-                | io::ErrorKind::BrokenPipe
-                | io::ErrorKind::NotConnected
-                | io::ErrorKind::NotFound
-        ),
+        // Never kill the shared daemon on a slow read/request timeout while another
+        // unrelated async upload/download job is actively running inside it.
+        RcloneCliError::Timeout { .. } => !has_active_jobs,
+        RcloneCliError::Io(io) => match io.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => {
+                !has_active_jobs
+            }
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::NotFound => true,
+            _ => false,
+        },
         _ => false,
     }
 }
 
 pub fn begin_shutdown_and_kill_daemon() -> io::Result<()> {
+    RCLONE_RC_SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let mut state = match rclone_rc_state().lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -93,6 +122,8 @@ pub fn reset_backend_state() -> io::Result<()> {
 
 #[cfg(test)]
 pub(crate) fn reset_state_for_tests() {
+    RCLONE_RC_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+    ACTIVE_ASYNC_JOBS.store(0, Ordering::SeqCst);
     let mut state = match rclone_rc_state().lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -180,14 +211,38 @@ pub(super) fn rclone_rc_state() -> &'static Mutex<RcloneRcState> {
     STATE.get_or_init(|| Mutex::new(RcloneRcState::default()))
 }
 
+struct StartupChildGuard<'a> {
+    child: Option<Child>,
+    socket_path: &'a Path,
+}
+
+impl Drop for StartupChildGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait_timeout(Duration::from_secs(1));
+            let _ = child.wait();
+            if self.socket_path.exists() {
+                let _ = fs::remove_file(self.socket_path);
+            }
+        }
+    }
+}
+
 pub(super) fn spawn_daemon(binary: &OsString) -> Result<RcloneRcDaemon, RcloneCliError> {
+    if is_shutting_down() {
+        return Err(RcloneCliError::Shutdown {
+            subcommand: RcloneSubcommand::Rc,
+        });
+    }
     let startup_started = Instant::now();
     let state_dir = rc_state_dir_path()?;
     prepare_state_dir(&state_dir).map_err(RcloneCliError::Io)?;
     let socket_path = state_dir.join(format!("rcd-{}.sock", std::process::id()));
     cleanup_stale_socket(&socket_path).map_err(RcloneCliError::Io)?;
 
-    let mut child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .arg("rcd")
         .arg("--rc-no-auth")
         .arg("--rc-addr")
@@ -198,13 +253,41 @@ pub(super) fn spawn_daemon(binary: &OsString) -> Result<RcloneRcDaemon, RcloneCl
         .arg("5m")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(RcloneCliError::Io)?;
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent_pid = unsafe { libc::getpid() };
+        // Ensure the unauthenticated local rcd daemon terminates automatically if
+        // Browsey exits abnormally (crash / SIGKILL).
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    let child = command.spawn().map_err(RcloneCliError::Io)?;
+    let mut guard = StartupChildGuard {
+        child: Some(child),
+        socket_path: &socket_path,
+    };
 
     let ready_deadline = Instant::now() + RCLONE_RC_STARTUP_TIMEOUT;
     loop {
+        if is_shutting_down() {
+            return Err(RcloneCliError::Shutdown {
+                subcommand: RcloneSubcommand::Rc,
+            });
+        }
+        let child = guard.child.as_mut().expect("startup child present");
         if let Some(status) = child.try_wait().map_err(RcloneCliError::Io)? {
+            guard.child = None;
             return Err(RcloneCliError::NonZero {
                 status,
                 stdout: String::new(),
@@ -234,8 +317,6 @@ pub(super) fn spawn_daemon(binary: &OsString) -> Result<RcloneRcDaemon, RcloneCl
             }
         }
         if Instant::now() >= ready_deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(RcloneCliError::Timeout {
                 subcommand: RcloneSubcommand::Rc,
                 timeout: RCLONE_RC_STARTUP_TIMEOUT,
@@ -246,6 +327,8 @@ pub(super) fn spawn_daemon(binary: &OsString) -> Result<RcloneRcDaemon, RcloneCl
         std::thread::sleep(RCLONE_RC_STARTUP_POLL_SLICE);
     }
 
+    let child = guard.child.take().expect("startup child ready");
+    drop(guard);
     Ok(RcloneRcDaemon {
         socket_path,
         binary: binary.clone(),
@@ -418,6 +501,31 @@ mod tests {
                 subcommand: RcloneSubcommand::Rc,
             }
         ));
+        // While an unrelated async transfer job is active, slow read timeouts must not
+        // kill the shared daemon, whereas dead-socket errors still trigger recycling.
+        {
+            let _guard = super::ActiveAsyncJobGuard::enter();
+            assert!(!should_recycle_daemon_after_error(
+                RcloneRcMethod::OperationsList,
+                &RcloneCliError::Timeout {
+                    subcommand: RcloneSubcommand::Rc,
+                    timeout: RCLONE_RC_READ_TIMEOUT,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            ));
+            assert!(!should_recycle_daemon_after_error(
+                RcloneRcMethod::OperationsList,
+                &RcloneCliError::Io(io::Error::new(io::ErrorKind::TimedOut, "read timed out"))
+            ));
+            assert!(should_recycle_daemon_after_error(
+                RcloneRcMethod::OperationsList,
+                &RcloneCliError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "connect refused",
+                ))
+            ));
+        }
         let _ = RCLONE_RC_WRITE_TIMEOUT;
     }
 

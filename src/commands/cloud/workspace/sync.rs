@@ -239,7 +239,7 @@ fn save_inner(
     }
     let mut save_completed = false;
     if let Some(pending) = copy.pending_save.clone() {
-        pending_path(base, copy, &pending)?;
+        let pending_file = pending_path(base, copy, &pending)?;
         let current = provider.cloud_write_version(&source, Some(&pending.version), Some(&stop))?;
         if current != pending.version {
             // A lost response or crash after commit is resolved by checking the
@@ -249,6 +249,18 @@ fn save_inner(
             }
             commit(base, copy, &pending, current)?;
             save_completed = true;
+        } else {
+            let local_hash = hash_file(Path::new(&copy.local_path))?;
+            if local_hash != pending.hash {
+                // Remote is still at `pending.version`, so the prior upload never
+                // committed. The user edited the local copy further since then:
+                // drop the stale uncommitted snapshot so we freeze and upload the
+                // latest local edits instead of overwriting them with old bytes.
+                copy.pending_save = None;
+                copy.dirty = local_hash != copy.original_hash;
+                persist(base, copy)?;
+                let _ = fs::remove_file(pending_file);
+            }
         }
     }
     if !copy.dirty && copy.pending_save.is_none() {
@@ -310,7 +322,7 @@ fn save_inner(
         }
     }
     commit(base, copy, &pending, version)?;
-    on_status(copy, 0, 0, true);
+    on_status(copy, 0, 0, !copy.dirty);
     Ok(())
 }
 
@@ -522,12 +534,14 @@ mod tests {
         let f = CloudWriteFixture::new(CloudProviderKind::Gdrive);
         let original = copy(&f);
         let local = original.local_path.clone();
+        let (events, capture) = capture_status();
         let saved = save_original_at(
             &f.base.join("workspaces"),
             &original.id,
             &f.provider,
             Arc::new(AtomicBool::new(false)),
-            Arc::new(move |copy, bytes, _, _| {
+            Arc::new(move |copy, bytes, total, completed| {
+                capture(copy, bytes, total, completed);
                 if copy.save_status == CloudSaveStatus::Uploading && bytes > 0 {
                     fs::write(&local, b"newer editor save").unwrap();
                 }
@@ -536,6 +550,14 @@ mod tests {
         .unwrap();
         assert_eq!(saved.save_status, CloudSaveStatus::Pending);
         assert!(saved.dirty);
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, completed)| !completed),
+            "must not emit save_completed when newer local edits are still pending"
+        );
         assert_eq!(
             fs::read(f.base.join("fileA.bytes")).unwrap(),
             b"local edited"
@@ -545,6 +567,31 @@ mod tests {
         assert_eq!(
             fs::read(f.base.join("fileA.bytes")).unwrap(),
             b"newer editor save"
+        );
+    }
+
+    #[test]
+    fn stale_uncommitted_pending_save_is_replaced_when_user_edits_again() {
+        let f = CloudWriteFixture::new(CloudProviderKind::Gdrive);
+        let original = copy(&f);
+        let base = f.base.join("workspaces");
+        // Simulate a failed upload that left a pending snapshot without changing remote.
+        let mut with_pending = original.clone();
+        let pending = freeze(&base, &with_pending, f.version()).unwrap();
+        let stale_snapshot = pending_path(&base, &with_pending, &pending).unwrap();
+        with_pending.pending_save = Some(pending);
+        persist(&base, &with_pending).unwrap();
+
+        // User edits the working copy again before retrying.
+        fs::write(&with_pending.local_path, b"latest user edit").unwrap();
+        let saved = save(&f, &with_pending).unwrap();
+        assert_eq!(saved.save_status, CloudSaveStatus::Saved);
+        assert!(!saved.dirty);
+        assert!(saved.pending_save.is_none());
+        assert!(!stale_snapshot.exists());
+        assert_eq!(
+            fs::read(f.base.join("fileA.bytes")).unwrap(),
+            b"latest user edit"
         );
     }
     #[test]

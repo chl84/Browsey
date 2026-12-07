@@ -426,6 +426,11 @@ fn list_from_ssdp() -> NetworkResult<Vec<MountInfo>> {
                 let Some((scheme, normalized)) = canonicalize_uri(&location) else {
                     continue;
                 };
+                // SSDP is unauthenticated LAN UDP discovery: only allow HTTP/HTTPS
+                // device pages, never mountable file-sharing schemes.
+                if !matches!(scheme.as_str(), "http" | "https") {
+                    continue;
+                }
                 let Some(key) = ssdp_dedupe_key(&normalized, usn.as_deref()) else {
                     continue;
                 };

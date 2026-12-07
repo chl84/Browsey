@@ -42,6 +42,7 @@ type E2eMockControl = {
   cloudUploadChanged?: boolean
   windowControlPolicy?: { minimize: boolean; maximize: boolean }
   bookmarks?: Array<{ label: string; path: string }>
+  removeBookmarkHold?: boolean
   thumbnailFixture?: boolean
   performanceFixture?: { entries: number; thumbnailDelayMs?: number }
   defaultView?: 'list' | 'grid'
@@ -410,6 +411,14 @@ export const invoke = async <T>(cmd: string, args?: Record<string, unknown>): Pr
     }
     case 'get_bookmarks':
       return (control?.bookmarks ?? []) as T
+    case 'remove_bookmark': {
+      while (control?.removeBookmarkHold) await new Promise((resolve) => setTimeout(resolve, 20))
+      const targetPath = typeof args?.path === 'string' ? args.path : ''
+      if (control?.bookmarks) {
+        control.bookmarks = control.bookmarks.filter((entry) => entry.path !== targetPath)
+      }
+      return undefined as T
+    }
     case 'load_saved_column_widths':
       return (control?.columnWidths ?? null) as T
     case 'load_shortcuts':

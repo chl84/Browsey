@@ -137,6 +137,7 @@ impl RcloneRcClient {
                 )
             })?;
 
+        let _active_job = super::daemon::ActiveAsyncJobGuard::enter();
         let timeout_limit = super::async_method_timeout_limit(method);
         let started = Instant::now();
         let mut activity = TransferActivity::new(started);

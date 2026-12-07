@@ -223,7 +223,17 @@ fn validate_clipboard_input(paths: Vec<String>, mode: String) -> ClipboardResult
     let mut entries = Vec::new();
     for p in paths {
         reject_cloud_clipboard_path(&p, "set")?;
-        let meta = fs::symlink_metadata(&p).map_err(|e| {
+        // Strip trailing path separators before lstat so POSIX does not dereference
+        // a symlinked directory (e.g. "/path/to/dir_symlink/").
+        let raw_trimmed = {
+            let trimmed = p.trim_end_matches(['/', '\\']);
+            if trimmed.is_empty() {
+                p.as_str()
+            } else {
+                trimmed
+            }
+        };
+        let meta = fs::symlink_metadata(raw_trimmed).map_err(|e| {
             ClipboardError::from_io_error(
                 ClipboardErrorCode::IoError,
                 &format!("Path is unavailable: {p}"),
@@ -236,7 +246,7 @@ fn validate_clipboard_input(paths: Vec<String>, mode: String) -> ClipboardResult
                 "Symlinks are not supported in clipboard",
             ));
         }
-        let clean = map_clipboard_result(sanitize_path_follow(&p, true))?;
+        let clean = map_clipboard_result(sanitize_path_follow(raw_trimmed, true))?;
         entries.push(clean);
     }
 
@@ -447,7 +457,14 @@ fn paste_entries_core(
                 )
             })?;
             let target_base = dest.join(name);
-            let mut rename_attempt = 0usize;
+            let mut rename_attempt = if matches!(policy, ConflictPolicy::Rename)
+                && matches!(state.mode, ClipboardMode::Copy)
+                && target_base == *src
+            {
+                1usize
+            } else {
+                0usize
+            };
             let mut target = match policy {
                 ConflictPolicy::Rename => rename_candidate(&target_base, rename_attempt),
                 ConflictPolicy::Overwrite => target_base.clone(),

@@ -18,6 +18,7 @@ type Deps = {
   getCurrentPath: () => string
   loadPath: (path: string, opts?: { recordHistory?: boolean; silent?: boolean }) => Promise<void>
   parentPath: (path: string) => string
+  isDeletionBusy?: () => boolean
   checkDuplicatesModal?: ReturnType<typeof createCheckDuplicatesModal>
   computeDirStats: (
     paths: string[],
@@ -33,6 +34,7 @@ export const useModalsController = ({
   getCurrentPath,
   loadPath,
   parentPath,
+  isDeletionBusy,
   checkDuplicatesModal: providedCheckDuplicatesModal,
   computeDirStats,
 }: Deps) => {
@@ -40,6 +42,7 @@ export const useModalsController = ({
     activityApi,
     reloadCurrent,
     getCurrentPath,
+    isDeletionBusy,
     showToast,
   })
   const deleteState = deleteModal.state

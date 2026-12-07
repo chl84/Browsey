@@ -1,7 +1,17 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{
+    env,
+    io::{Read, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 use once_cell::sync::Lazy;
 use url::Url;
+use wait_timeout::ChildExt;
+
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CLIPBOARD_READ_BYTES: u64 = 4 * 1024 * 1024;
 
 use crate::binary_resolver::{BinaryResolverErrorCode, BinaryResolverResult};
 use crate::errors::api_error::ApiResult;
@@ -63,37 +73,84 @@ fn file_uri(path: &str) -> SystemClipboardResult<String> {
         .map(|u| u.to_string())
 }
 
+fn run_clipboard_write(
+    bin: &PathBuf,
+    args: &[&str],
+    payload: Option<&str>,
+    label: &str,
+) -> SystemClipboardResult<()> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+    if payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        SystemClipboardError::new(
+            SystemClipboardErrorCode::ClipboardWriteFailed,
+            format!("{label} failed: {e}"),
+        )
+    })?;
+
+    let write_handle = if let Some(text) = payload {
+        let bytes = text.as_bytes().to_vec();
+        child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            })
+        })
+    } else {
+        None
+    };
+
+    let status = match child.wait_timeout(CLIPBOARD_CMD_TIMEOUT) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = write_handle {
+                let _ = handle.join();
+            }
+            return Err(SystemClipboardError::new(
+                SystemClipboardErrorCode::ClipboardWriteFailed,
+                format!("{label} timed out"),
+            ));
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = write_handle {
+                let _ = handle.join();
+            }
+            return Err(SystemClipboardError::new(
+                SystemClipboardErrorCode::ClipboardWriteFailed,
+                format!("{label} failed: {e}"),
+            ));
+        }
+    };
+
+    if let Some(handle) = write_handle {
+        let _ = handle.join();
+    }
+
+    if !status.success() {
+        return Err(SystemClipboardError::new(
+            SystemClipboardErrorCode::ClipboardWriteFailed,
+            format!("{label} exited with status {status}"),
+        ));
+    }
+    Ok(())
+}
+
 fn run_wl_copy(mime: &str, payload: &str) -> SystemClipboardResult<()> {
     let bin = resolve_clipboard_bin(
         &WL_COPY_BIN,
         "wl-copy not found",
         SystemClipboardErrorCode::ClipboardWriteFailed,
     )?;
-    let status = Command::new(bin)
-        .arg("--type")
-        .arg(mime)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            use std::io::Write;
-            if let Some(stdin) = child.stdin.as_mut() {
-                stdin.write_all(payload.as_bytes())?;
-            }
-            child.wait()
-        })
-        .map_err(|e| {
-            SystemClipboardError::new(
-                SystemClipboardErrorCode::ClipboardWriteFailed,
-                format!("wl-copy failed: {e}"),
-            )
-        })?;
-    if !status.success() {
-        return Err(SystemClipboardError::new(
-            SystemClipboardErrorCode::ClipboardWriteFailed,
-            format!("wl-copy exited with status {status}"),
-        ));
-    }
-    Ok(())
+    run_clipboard_write(bin, &["--type", mime], Some(payload), "wl-copy")
 }
 
 fn run_xclip(mime: &str, payload: &str) -> SystemClipboardResult<()> {
@@ -102,38 +159,31 @@ fn run_xclip(mime: &str, payload: &str) -> SystemClipboardResult<()> {
         "xclip not found",
         SystemClipboardErrorCode::ClipboardWriteFailed,
     )?;
-    let status = Command::new(bin)
-        .arg("-selection")
-        .arg("clipboard")
-        .arg("-t")
-        .arg(mime)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            use std::io::Write;
-            if let Some(stdin) = child.stdin.as_mut() {
-                stdin.write_all(payload.as_bytes())?;
-            }
-            child.wait()
-        })
-        .map_err(|e| {
-            SystemClipboardError::new(
-                SystemClipboardErrorCode::ClipboardWriteFailed,
-                format!("xclip failed: {e}"),
-            )
-        })?;
-    if !status.success() {
-        return Err(SystemClipboardError::new(
-            SystemClipboardErrorCode::ClipboardWriteFailed,
-            format!("xclip exited with status {status}"),
-        ));
-    }
-    Ok(())
+    run_clipboard_write(
+        bin,
+        &["-selection", "clipboard", "-t", mime],
+        Some(payload),
+        "xclip",
+    )
 }
 
 #[tauri::command]
-pub fn copy_paths_to_system_clipboard(paths: Vec<String>, mode: Option<String>) -> ApiResult<()> {
-    map_api_result(copy_paths_to_system_clipboard_impl(paths, mode))
+pub async fn copy_paths_to_system_clipboard(
+    paths: Vec<String>,
+    mode: Option<String>,
+) -> ApiResult<()> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        copy_paths_to_system_clipboard_impl(paths, mode)
+    })
+    .await
+    .map_err(|e| {
+        SystemClipboardError::new(
+            SystemClipboardErrorCode::ClipboardWriteFailed,
+            format!("Clipboard write task failed: {e}"),
+        )
+    })
+    .and_then(|inner| inner);
+    map_api_result(result)
 }
 
 fn copy_paths_to_system_clipboard_impl(
@@ -155,46 +205,20 @@ fn copy_paths_to_system_clipboard_impl(
         "cut" => "cut",
         _ => "copy",
     };
-    let uri_list = {
-        let mut lines = Vec::with_capacity(uris.len() + 1);
-        if action == "cut" {
-            // Hint consumers that this is a move when x-special payload is unavailable.
-            lines.push("#cut".to_string());
-        }
-        lines.extend(uris.iter().cloned());
-        lines.join("\r\n")
-    };
-    let gnome_payload = {
-        let mut s = String::from(action);
-        s.push('\n');
-        for uri in &uris {
-            s.push_str(uri);
-            s.push('\n');
-        }
-        s
-    };
+    let (mime, payload) = clipboard_write_target(action, &uris);
 
+    // wl-copy and xclip each take sole ownership of the clipboard selection,
+    // so only emit one authoritative payload (never overwrite a cut payload
+    // with a second invocation).
     if should_avoid_wl_clipboard() {
         // wl-clipboard may briefly steal focus on GNOME Wayland due compositor
         // clipboard access limitations. Prefer xclip when available; otherwise
         // degrade to a no-op (Browsey keeps its own internal clipboard state).
-        if run_xclip("x-special/gnome-copied-files", &gnome_payload).is_ok() {
-            let _ = run_xclip("text/uri-list", &uri_list);
-        }
+        let _ = run_xclip(mime, &payload);
         return Ok(());
     }
 
-    // Write both payloads: gnome for cut/copy semantics, uri-list for compatibility.
-    let mut wrote = false;
-    if run_wl_copy("x-special/gnome-copied-files", &gnome_payload).is_ok() {
-        let _ = run_wl_copy("text/uri-list", &uri_list);
-        wrote = true;
-    } else if run_xclip("x-special/gnome-copied-files", &gnome_payload).is_ok() {
-        let _ = run_xclip("text/uri-list", &uri_list);
-        wrote = true;
-    }
-
-    if wrote {
+    if run_wl_copy(mime, &payload).is_ok() || run_xclip(mime, &payload).is_ok() {
         return Ok(());
     }
 
@@ -204,17 +228,68 @@ fn copy_paths_to_system_clipboard_impl(
     ))
 }
 
+fn clipboard_write_target(action: &str, uris: &[String]) -> (&'static str, String) {
+    if action == "cut" {
+        let mut gnome_payload = String::from("cut\n");
+        for uri in uris {
+            gnome_payload.push_str(uri);
+            gnome_payload.push('\n');
+        }
+        ("x-special/gnome-copied-files", gnome_payload)
+    } else {
+        ("text/uri-list", uris.join("\r\n"))
+    }
+}
+
 fn read_command_output(cmd: &mut Command) -> SystemClipboardResult<Option<String>> {
-    let output = cmd.output().map_err(|e| {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| {
         SystemClipboardError::new(
             SystemClipboardErrorCode::ClipboardReadFailed,
             format!("Clipboard read failed: {e}"),
         )
     })?;
-    if !output.status.success() {
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = stdout_pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .take(MAX_CLIPBOARD_READ_BYTES.saturating_add(1))
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+    let status = match child.wait_timeout(CLIPBOARD_CMD_TIMEOUT) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = reader_handle {
+                let _ = handle.join();
+            }
+            return Ok(None);
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = reader_handle {
+                let _ = handle.join();
+            }
+            return Err(SystemClipboardError::new(
+                SystemClipboardErrorCode::ClipboardReadFailed,
+                format!("Clipboard read failed: {e}"),
+            ));
+        }
+    };
+    let stdout = reader_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if !status.success() || stdout.len() as u64 > MAX_CLIPBOARD_READ_BYTES {
         return Ok(None);
     }
-    let text = String::from_utf8(output.stdout).map_err(|e| {
+    let text = String::from_utf8(stdout).map_err(|e| {
         SystemClipboardError::new(
             SystemClipboardErrorCode::ClipboardReadFailed,
             format!("Clipboard text decode failed: {e}"),
@@ -317,14 +392,25 @@ fn parse_gnome_payload(payload: &str) -> Option<SystemClipboardContent> {
 }
 
 #[tauri::command]
-pub fn system_clipboard_paths() -> ApiResult<SystemClipboardContent> {
-    let result = system_clipboard_paths_impl();
-    #[cfg(feature = "native-test")]
-    let result = result.and_then(|content| {
-        crate::native_test::check_desktop_clipboard_paths(&content.paths)
-            .map_err(SystemClipboardError::invalid_input)?;
-        Ok(content)
-    });
+pub async fn system_clipboard_paths() -> ApiResult<SystemClipboardContent> {
+    let result = tauri::async_runtime::spawn_blocking(|| {
+        let result = system_clipboard_paths_impl();
+        #[cfg(feature = "native-test")]
+        let result = result.and_then(|content| {
+            crate::native_test::check_desktop_clipboard_paths(&content.paths)
+                .map_err(SystemClipboardError::invalid_input)?;
+            Ok(content)
+        });
+        result
+    })
+    .await
+    .map_err(|e| {
+        SystemClipboardError::new(
+            SystemClipboardErrorCode::ClipboardReadFailed,
+            format!("Clipboard read task failed: {e}"),
+        )
+    })
+    .and_then(|inner| inner);
     map_api_result(result)
 }
 
@@ -387,19 +473,7 @@ fn clear_with_wl_copy() -> SystemClipboardResult<()> {
         "wl-copy not found",
         SystemClipboardErrorCode::ClipboardWriteFailed,
     )?;
-    let status = Command::new(bin).arg("--clear").status().map_err(|e| {
-        SystemClipboardError::new(
-            SystemClipboardErrorCode::ClipboardWriteFailed,
-            format!("wl-copy --clear failed: {e}"),
-        )
-    })?;
-    if !status.success() {
-        return Err(SystemClipboardError::new(
-            SystemClipboardErrorCode::ClipboardWriteFailed,
-            format!("wl-copy --clear exited with status {status}"),
-        ));
-    }
-    Ok(())
+    run_clipboard_write(bin, &["--clear"], None, "wl-copy --clear")
 }
 
 fn clear_with_xclip() -> SystemClipboardResult<()> {
@@ -408,30 +482,21 @@ fn clear_with_xclip() -> SystemClipboardResult<()> {
         "xclip not found",
         SystemClipboardErrorCode::ClipboardWriteFailed,
     )?;
-    let status = Command::new(bin)
-        .arg("-selection")
-        .arg("clipboard")
-        .arg("-i")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .map_err(|e| {
-            SystemClipboardError::new(
-                SystemClipboardErrorCode::ClipboardWriteFailed,
-                format!("xclip clear failed: {e}"),
-            )
-        })?;
-    if !status.success() {
-        return Err(SystemClipboardError::new(
-            SystemClipboardErrorCode::ClipboardWriteFailed,
-            format!("xclip clear exited with status {status}"),
-        ));
-    }
-    Ok(())
+    run_clipboard_write(bin, &["-selection", "clipboard", "-i"], None, "xclip clear")
 }
 
 #[tauri::command]
-pub fn clear_system_clipboard() -> ApiResult<()> {
-    map_api_result(clear_system_clipboard_impl())
+pub async fn clear_system_clipboard() -> ApiResult<()> {
+    let result = tauri::async_runtime::spawn_blocking(clear_system_clipboard_impl)
+        .await
+        .map_err(|e| {
+            SystemClipboardError::new(
+                SystemClipboardErrorCode::ClipboardWriteFailed,
+                format!("Clipboard clear task failed: {e}"),
+            )
+        })
+        .and_then(|inner| inner);
+    map_api_result(result)
 }
 
 fn clear_system_clipboard_impl() -> SystemClipboardResult<()> {
@@ -456,13 +521,34 @@ fn clear_system_clipboard_impl() -> SystemClipboardResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_gnome_payload, parse_uri_list, should_avoid_wl_clipboard};
+    use super::{
+        clipboard_write_target, parse_gnome_payload, parse_uri_list, should_avoid_wl_clipboard,
+    };
     use std::env;
     use std::sync::{Mutex, OnceLock};
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn cut_uses_gnome_payload_and_copy_uses_uri_list_without_overwriting() {
+        let uris = vec![
+            "file:///tmp/first%20file".to_string(),
+            "file:///tmp/second".to_string(),
+        ];
+        let (cut_mime, cut_payload) = clipboard_write_target("cut", &uris);
+        assert_eq!(cut_mime, "x-special/gnome-copied-files");
+        let parsed = parse_gnome_payload(&cut_payload).unwrap();
+        assert_eq!(parsed.mode, "cut");
+        assert_eq!(parsed.paths, ["/tmp/first file", "/tmp/second"]);
+
+        let (copy_mime, copy_payload) = clipboard_write_target("copy", &uris);
+        assert_eq!(copy_mime, "text/uri-list");
+        let (paths, mode) = parse_uri_list(&copy_payload);
+        assert_eq!(mode, "copy");
+        assert_eq!(paths, ["/tmp/first file", "/tmp/second"]);
     }
 
     #[test]

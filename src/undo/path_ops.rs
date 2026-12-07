@@ -7,6 +7,7 @@ use crate::undo::error::UndoErrorCode;
 use crate::undo::{UndoError, UndoResult};
 
 #[cfg(test)]
+#[cfg(test)]
 use super::nofollow::delete_entry_nofollow_io;
 use super::nofollow::rename_nofollow_io;
 use super::path_checks::{

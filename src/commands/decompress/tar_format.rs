@@ -1,7 +1,9 @@
 use std::{
+    cell::Cell,
     fs::File,
-    io::{BufReader, BufWriter, Read},
+    io::{self, BufReader, BufWriter, Read},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::atomic::AtomicBool,
 };
 
@@ -20,13 +22,114 @@ use super::util::{
 };
 use super::ArchiveKind;
 
+/// Maximum TAR header/extension metadata bytes permitted between consecutive yielded
+/// entries (blocks multi-gigabyte GNU LongName / PAX extension header OOM bombs).
+const MAX_TAR_GAP_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+const TAR_HEADER_OVERHEAD_PER_ENTRY: u64 = 1024;
+
+#[derive(Clone)]
+struct TarStreamBudget {
+    total_read: Rc<Cell<u64>>,
+    gap_read: Rc<Cell<u64>>,
+    gap_allowed: Rc<Cell<u64>>,
+    total_cap: u64,
+}
+
+impl TarStreamBudget {
+    fn new(max_payload_bytes: u64) -> Self {
+        let total_cap = max_payload_bytes
+            .saturating_add(EXTRACT_TOTAL_ENTRIES_CAP.saturating_mul(TAR_HEADER_OVERHEAD_PER_ENTRY))
+            .saturating_add(MAX_TAR_GAP_METADATA_BYTES);
+        Self {
+            total_read: Rc::new(Cell::new(0)),
+            gap_read: Rc::new(Cell::new(0)),
+            gap_allowed: Rc::new(Cell::new(MAX_TAR_GAP_METADATA_BYTES)),
+            total_cap,
+        }
+    }
+
+    /// Call after an entry is yielded to permit reading its padded body plus the next header.
+    fn allow_next_entry_gap(&self, entry_payload_bytes: u64) {
+        let padded = round_up_tar_block(entry_payload_bytes);
+        self.gap_read.set(0);
+        self.gap_allowed
+            .set(padded.saturating_add(MAX_TAR_GAP_METADATA_BYTES));
+    }
+}
+
+fn round_up_tar_block(bytes: u64) -> u64 {
+    let rem = bytes % 512;
+    if rem == 0 {
+        bytes
+    } else {
+        bytes.saturating_add(512 - rem)
+    }
+}
+
+struct TarGuardReader<'a, R> {
+    inner: R,
+    cancel: Option<&'a AtomicBool>,
+    state: TarStreamBudget,
+    cap_error: &'static str,
+}
+
+impl<'a, R: Read> TarGuardReader<'a, R> {
+    fn new(
+        inner: R,
+        cancel: Option<&'a AtomicBool>,
+        state: TarStreamBudget,
+        cap_error: &'static str,
+    ) -> Self {
+        Self {
+            inner,
+            cancel,
+            state,
+            cap_error,
+        }
+    }
+}
+
+impl<R: Read> Read for TarGuardReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Use a non-Interrupted error so `read_exact` / `io::copy` inside the `tar`
+        // crate cannot retry cancellation indefinitely.
+        check_cancel(self.cancel).map_err(|_| io::Error::other("Extraction cancelled"))?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let total_read = self.state.total_read.get();
+        let total_remaining = self.state.total_cap.saturating_sub(total_read);
+        let gap_read = self.state.gap_read.get();
+        let gap_remaining = self.state.gap_allowed.get().saturating_sub(gap_read);
+        let remaining = total_remaining.min(gap_remaining);
+        let limit = remaining.saturating_add(1).min(buf.len() as u64) as usize;
+
+        let n = self.inner.read(&mut buf[..limit])?;
+        let new_total = total_read.saturating_add(n as u64);
+        let new_gap = gap_read.saturating_add(n as u64);
+        self.state.total_read.set(new_total);
+        self.state.gap_read.set(new_gap);
+
+        if new_gap > self.state.gap_allowed.get() {
+            return Err(io::Error::other(
+                "Archive header or extension exceeds size cap",
+            ));
+        }
+        if new_total > self.state.total_cap {
+            return Err(io::Error::other(self.cap_error));
+        }
+        check_cancel(self.cancel).map_err(|_| io::Error::other("Extraction cancelled"))?;
+        Ok(n)
+    }
+}
+
 pub(super) fn single_root_in_tar(
     path: &Path,
     kind: ArchiveKind,
     control: ScanControl<'_>,
 ) -> DecompressResult<Option<PathBuf>> {
     control.check()?;
-    let file = File::open(path).map_err(|e| {
+    let file = crate::fs_utils::open_regular_file_nofollow(path).map_err(|e| {
         DecompressError::from_external_message(format!("Failed to open tar for root: {e}"))
     })?;
     let reader = BufReader::with_capacity(CHUNK, file);
@@ -40,7 +143,14 @@ pub(super) fn single_root_in_tar(
         })?),
         _ => return Ok(None),
     };
-    let mut archive = Archive::new(control.reader(reader));
+    let stream_budget = TarStreamBudget::new(control.max_bytes);
+    let guarded = TarGuardReader::new(
+        reader,
+        control.cancel,
+        stream_budget.clone(),
+        "Archive preflight exceeds extraction size cap",
+    );
+    let mut archive = Archive::new(guarded);
     let mut root: Option<PathBuf> = None;
     let mut entries_seen = 0u64;
     let mut scanned_bytes = 0u64;
@@ -51,10 +161,12 @@ pub(super) fn single_root_in_tar(
             DecompressError::from_external_message(format!("Failed to read tar entry: {e}"))
         })?;
         control.check()?;
-        scanned_bytes = scanned_bytes.saturating_add(entry.size());
+        let entry_size = entry.size();
+        scanned_bytes = scanned_bytes.saturating_add(entry_size);
         if scanned_bytes > control.max_bytes {
             return Err("Archive preflight exceeds extraction size cap".into());
         }
+        stream_budget.allow_next_entry_gap(entry_size);
         entries_seen = entries_seen.saturating_add(1);
         if entries_seen > EXTRACT_TOTAL_ENTRIES_CAP {
             return Err(DecompressError::from_external_message(format!(
@@ -134,7 +246,14 @@ pub(super) fn extract_tar<R: Read>(
     cancel: Option<&AtomicBool>,
     budget: &ExtractBudget,
 ) -> DecompressResult<()> {
-    let mut archive = Archive::new(reader);
+    let stream_budget = TarStreamBudget::new(budget.max_total_bytes());
+    let guarded = TarGuardReader::new(
+        reader,
+        cancel,
+        stream_budget.clone(),
+        "Archive exceeds extraction size cap",
+    );
+    let mut archive = Archive::new(guarded);
     let mut buf = vec![0u8; CHUNK];
     for entry_result in archive.entries().map_err(|e| {
         DecompressError::from_external_message(format!("Failed to iterate tar: {e}"))
@@ -148,6 +267,8 @@ pub(super) fn extract_tar<R: Read>(
         budget.reserve_entry(1).map_err(|e| {
             DecompressError::from_external_message(map_copy_err("Extraction entry cap exceeded", e))
         })?;
+        let entry_size = entry.size();
+        stream_budget.allow_next_entry_gap(entry_size);
         let entry_type = entry.header().entry_type();
         let raw_path = entry
             .path()
@@ -158,10 +279,26 @@ pub(super) fn extract_tar<R: Read>(
         let raw_str = raw_path.to_string_lossy().to_string();
 
         if entry_type.is_symlink() || entry_type.is_hard_link() {
+            if entry_size > 0 {
+                budget.reserve_bytes(entry_size).map_err(|e| {
+                    DecompressError::from_external_message(map_copy_err(
+                        "Archive exceeds extraction size cap",
+                        e,
+                    ))
+                })?;
+            }
             stats.skip_symlink(&raw_str);
             continue;
         }
         if !(entry_type.is_dir() || entry_type.is_file()) {
+            if entry_size > 0 {
+                budget.reserve_bytes(entry_size).map_err(|e| {
+                    DecompressError::from_external_message(map_copy_err(
+                        "Archive exceeds extraction size cap",
+                        e,
+                    ))
+                })?;
+            }
             stats.skip_unsupported(&raw_str, "unsupported type");
             continue;
         }
@@ -172,6 +309,14 @@ pub(super) fn extract_tar<R: Read>(
         let clean_rel = match clean_relative_path(&raw_path) {
             Ok(p) => p,
             Err(err) => {
+                if entry_size > 0 {
+                    budget.reserve_bytes(entry_size).map_err(|e| {
+                        DecompressError::from_external_message(map_copy_err(
+                            "Archive exceeds extraction size cap",
+                            e,
+                        ))
+                    })?;
+                }
                 stats.skip_unsupported(&raw_str, &err.to_string());
                 continue;
             }
@@ -179,6 +324,13 @@ pub(super) fn extract_tar<R: Read>(
         if clean_rel.as_os_str().is_empty() {
             if entry_type.is_dir() {
                 created.defer_directory_mode(dest_dir.to_path_buf(), Some(mode));
+            } else if entry_size > 0 {
+                budget.reserve_bytes(entry_size).map_err(|e| {
+                    DecompressError::from_external_message(map_copy_err(
+                        "Archive exceeds extraction size cap",
+                        e,
+                    ))
+                })?;
             }
             continue;
         }
@@ -195,6 +347,13 @@ pub(super) fn extract_tar<R: Read>(
         if clean_rel.as_os_str().is_empty() {
             if entry_type.is_dir() {
                 created.defer_directory_mode(dest_dir.to_path_buf(), Some(mode));
+            } else if entry_size > 0 {
+                budget.reserve_bytes(entry_size).map_err(|e| {
+                    DecompressError::from_external_message(map_copy_err(
+                        "Archive exceeds extraction size cap",
+                        e,
+                    ))
+                })?;
             }
             continue;
         }
@@ -216,14 +375,29 @@ pub(super) fn extract_tar<R: Read>(
         }
         match path_exists_nofollow(&dest_path) {
             Ok(true) => {
+                if entry_size > 0 {
+                    budget.reserve_bytes(entry_size).map_err(|e| {
+                        DecompressError::from_external_message(map_copy_err(
+                            "Archive exceeds extraction size cap",
+                            e,
+                        ))
+                    })?;
+                }
                 if let Some(p) = progress {
-                    let sz = entry.size();
-                    p.add(sz);
+                    p.add(entry_size);
                 }
                 continue;
             }
             Ok(false) => {}
             Err(e) => {
+                if entry_size > 0 {
+                    budget.reserve_bytes(entry_size).map_err(|e| {
+                        DecompressError::from_external_message(map_copy_err(
+                            "Archive exceeds extraction size cap",
+                            e,
+                        ))
+                    })?;
+                }
                 stats.skip_unsupported(&raw_str, &format!("stat destination failed: {e}"));
                 continue;
             }
@@ -237,6 +411,14 @@ pub(super) fn extract_tar<R: Read>(
                     }
                 }
                 Err(e) => {
+                    if entry_size > 0 {
+                        budget.reserve_bytes(entry_size).map_err(|e| {
+                            DecompressError::from_external_message(map_copy_err(
+                                "Archive exceeds extraction size cap",
+                                e,
+                            ))
+                        })?;
+                    }
                     stats.skip_unsupported(&raw_str, &format!("create parent failed: {e}"));
                     continue;
                 }
@@ -258,11 +440,18 @@ pub(super) fn tar_uncompressed_total(
     control: ScanControl<'_>,
 ) -> DecompressResult<u64> {
     control.check()?;
-    let file = File::open(path).map_err(|e| {
+    let file = crate::fs_utils::open_regular_file_nofollow(path).map_err(|e| {
         DecompressError::from_external_message(format!("Failed to open tar for total: {e}"))
     })?;
     let reader = BufReader::with_capacity(CHUNK, file);
-    let mut archive = Archive::new(control.reader(reader));
+    let stream_budget = TarStreamBudget::new(control.max_bytes);
+    let guarded = TarGuardReader::new(
+        reader,
+        control.cancel,
+        stream_budget.clone(),
+        "Archive preflight exceeds extraction size cap",
+    );
+    let mut archive = Archive::new(guarded);
     let mut total = 0u64;
     let entries = archive.entries().map_err(|e| {
         DecompressError::from_external_message(format!("Failed to iterate tar for total: {e}"))
@@ -276,10 +465,12 @@ pub(super) fn tar_uncompressed_total(
             ))
         })?;
         control.check()?;
-        scanned_bytes = scanned_bytes.saturating_add(entry.size());
+        let entry_size = entry.size();
+        scanned_bytes = scanned_bytes.saturating_add(entry_size);
         if scanned_bytes > control.max_bytes {
             return Err("Archive preflight exceeds extraction size cap".into());
         }
+        stream_budget.allow_next_entry_gap(entry_size);
         entries_seen = entries_seen.saturating_add(1);
         if entries_seen > EXTRACT_TOTAL_ENTRIES_CAP {
             return Err(DecompressError::from_external_message(format!(
@@ -302,7 +493,10 @@ pub(super) fn tar_uncompressed_total(
 #[cfg(test)]
 mod tests {
     use super::ScanControl;
-    use super::{extract_tar_with_reader, single_root_in_tar, tar_uncompressed_total};
+    use super::{
+        extract_tar, extract_tar_with_reader, single_root_in_tar, tar_uncompressed_total,
+        MAX_TAR_GAP_METADATA_BYTES,
+    };
     use crate::commands::decompress::{
         error::is_cancelled_error,
         util::{
@@ -312,6 +506,7 @@ mod tests {
     };
     use std::{
         fs::{self, File},
+        io::{self, Read, Write},
         path::{Path, PathBuf},
         sync::{atomic::AtomicBool, Arc},
         time::{SystemTime, UNIX_EPOCH},
@@ -393,6 +588,79 @@ mod tests {
             "partial destination tree should be rolled back after cancellation"
         );
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tar_rejects_oversized_pax_extension_without_oom() {
+        let root = unique_temp_dir("pax-oom");
+        let tar_gz_path = root.join("pax-bomb.tar.gz");
+        let oversized_len = MAX_TAR_GAP_METADATA_BYTES + 1024 * 1024;
+        let mut header = tar::Header::new_gnu();
+        header.set_path("PaxHeader").unwrap();
+        header.set_entry_type(tar::EntryType::XHeader);
+        header.set_mode(0o644);
+        header.set_size(oversized_len);
+        header.set_cksum();
+
+        let mut encoder = flate2::write::GzEncoder::new(
+            File::create(&tar_gz_path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        encoder.write_all(header.as_bytes()).unwrap();
+        let chunk = vec![b'0'; 64 * 1024];
+        let mut remaining = oversized_len as usize;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            encoder.write_all(&chunk[..n]).unwrap();
+            remaining -= n;
+        }
+        encoder.finish().unwrap();
+
+        let err = single_root_in_tar(&tar_gz_path, ArchiveKind::TarGz, ScanControl::default())
+            .expect_err("oversized PAX extension must be rejected");
+        assert!(
+            err.to_string().contains("header or extension exceeds"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tar_extract_enforces_budget_on_skipped_entries() {
+        let root = unique_temp_dir("skip-budget");
+        let dest_dir = root.join("out");
+        fs::create_dir_all(&dest_dir).unwrap();
+        // Pre-seed an existing destination file so extraction skips the entry.
+        fs::write(dest_dir.join("existing.bin"), b"keep").unwrap();
+        let mut raw = Vec::new();
+        {
+            let mut builder = Builder::new(&mut raw);
+            let mut header = tar::Header::new_gnu();
+            header.set_path("existing.bin").unwrap();
+            header.set_size(4096);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append(&header, io::repeat(b'x').take(4096))
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let stats = SkipStats::default();
+        let mut created = CreatedPaths::default();
+        let budget = ExtractBudget::new(1024, 100);
+        let err = extract_tar(
+            raw.as_slice(),
+            &dest_dir,
+            None,
+            &stats,
+            None,
+            &mut created,
+            None,
+            &budget,
+        )
+        .expect_err("skipped entry exceeding budget must fail");
+        assert!(err.to_string().contains("size cap"), "unexpected: {err}");
         let _ = fs::remove_dir_all(root);
     }
 }

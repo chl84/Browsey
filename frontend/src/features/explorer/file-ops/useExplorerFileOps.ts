@@ -638,6 +638,7 @@ export const useExplorerFileOps = (deps: Deps) => {
       deps.showToast('Cannot paste here')
       return false
     }
+    const targetDest = deps.getCurrentPath()
 
     const internalClipboard = get(clipboardState)
     const preferInternalClipboard = internalClipboard.paths.size > 0
@@ -654,7 +655,7 @@ export const useExplorerFileOps = (deps: Deps) => {
       markSystemClipboardSeen(sys)
     }
 
-    if (!isCloudPath(deps.getCurrentPath())) {
+    if (!isCloudPath(targetDest)) {
       if (get(pasteBusy) || conflictOperation) {
         deps.showToast('Finish or cancel the current transfer first')
         return false
@@ -695,7 +696,11 @@ export const useExplorerFileOps = (deps: Deps) => {
       }
     }
 
-    const ok = await handlePasteOrMove(deps.getCurrentPath())
+    if (deps.currentView() !== 'dir' || normalizePath(deps.getCurrentPath()) !== normalizePath(targetDest)) {
+      return false
+    }
+
+    const ok = await handlePasteOrMove(targetDest)
     return ok
   }
 

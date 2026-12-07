@@ -60,7 +60,7 @@ export const createExplorerFileActions = (deps: Deps) => {
     cut: () => deps.selectionActions.cut(selectedPaths()),
     paste: () => deps.currentView() === 'dir' ? deps.pasteIntoCurrent() : false,
     rename: () => {
-      if (deps.currentView() === 'network' || deps.getSelected().size !== 1) return false
+      if (deps.currentView() === 'network' || deps.currentView() === 'trash' || deps.getSelected().size !== 1) return false
       const entry = deps.getEntries().find(item => item.path === selectedPaths()[0])
       if (!entry) return false
       deps.startRename(entry)

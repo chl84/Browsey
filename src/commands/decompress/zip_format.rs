@@ -1,5 +1,4 @@
 use std::{
-    fs::File,
     io::BufWriter,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -32,8 +31,10 @@ pub(super) fn single_root_in_zip(
     control: ScanControl<'_>,
 ) -> DecompressResult<Option<PathBuf>> {
     control.check()?;
-    let mut archive = ZipArchive::new(File::open(path).map_err(map_io("open zip for root"))?)
-        .map_err(|e| format!("Failed to read zip: {e}"))?;
+    let mut archive = ZipArchive::new(
+        crate::fs_utils::open_regular_file_nofollow(path).map_err(map_io("open zip for root"))?,
+    )
+    .map_err(|e| format!("Failed to read zip: {e}"))?;
     let mut root: Option<PathBuf> = None;
     let mut entries_seen = 0u64;
     for i in 0..archive.len() {
@@ -95,8 +96,10 @@ pub(super) fn extract_zip(
     budget: &ExtractBudget,
     password: Option<&str>,
 ) -> DecompressResult<()> {
-    let mut archive = ZipArchive::new(File::open(path).map_err(map_io("open zip"))?)
-        .map_err(|e| format!("Failed to read zip: {e}"))?;
+    let mut archive = ZipArchive::new(
+        crate::fs_utils::open_regular_file_nofollow(path).map_err(map_io("open zip"))?,
+    )
+    .map_err(|e| format!("Failed to read zip: {e}"))?;
     let mut buf = vec![0u8; CHUNK];
 
     for i in 0..archive.len() {
@@ -222,8 +225,10 @@ pub(super) fn zip_uncompressed_total(
     control: ScanControl<'_>,
 ) -> DecompressResult<u64> {
     control.check()?;
-    let mut archive = ZipArchive::new(File::open(path).map_err(map_io("open zip for total"))?)
-        .map_err(|e| format!("Failed to read zip: {e}"))?;
+    let mut archive = ZipArchive::new(
+        crate::fs_utils::open_regular_file_nofollow(path).map_err(map_io("open zip for total"))?,
+    )
+    .map_err(|e| format!("Failed to read zip: {e}"))?;
     let mut total = 0u64;
     let mut entries_seen = 0u64;
     for i in 0..archive.len() {

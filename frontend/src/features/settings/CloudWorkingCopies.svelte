@@ -28,6 +28,8 @@
   let cleanupSkipped: Array<{ id: string; sourcePath: string; reason: string }> = []
   const removed = new Set<string>()
   let uploading = false
+  let cancelling = false
+  let activeEvent: string | null = null
   let message = ''
   let refreshId = 0
   const latest = new Map<string, CloudWritebackStatus>()
@@ -110,17 +112,24 @@
     finally { uploading = false; cleanupIds = [] }
   }
 
+  const cancelActiveUpload = () => {
+    if (!uploading || cancelling || !activeEvent) return
+    cancelling = true
+    void activityApi?.requestCancel(activeEvent)
+  }
+
   const saveOriginal = async (copy: CloudWorkingCopy) => {
     if (uploading) return
-    uploading = true; error = ''; message = ''
+    uploading = true; cancelling = false; error = ''; message = ''
     const event = `cloud-edit-save-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    activeEvent = event
     try {
-      await activityApi?.start('Saving edited cloud file…', event, () => void activityApi?.requestCancel(event), { completeOnReply: true })
+      await activityApi?.start('Saving edited cloud file…', event, () => cancelActiveUpload(), { completeOnReply: true })
       const saved = await saveCloudWorkingCopy(copy.id, event)
       message = saved.dirty ? 'Saved to the original cloud file. Newer local edits are waiting to save.' : 'Saved to the original cloud file.'
       await refresh()
     } catch (err) { error = getErrorMessage(err); await refresh() }
-    finally { uploading = false; activityApi?.clearNow(event); await activityApi?.cleanup(false, event) }
+    finally { uploading = false; cancelling = false; activeEvent = null; activityApi?.clearNow(event); await activityApi?.cleanup(false, event) }
   }
   const toggleAutomatic = async (copy: CloudWorkingCopy) => {
     if (uploading) return
@@ -133,16 +142,18 @@
   const upload = async (copy: CloudWorkingCopy) => {
     if (uploading) return
     uploading = true
+    cancelling = false
     error = ''
     message = ''
     const event = `cloud-edit-upload-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    activeEvent = event
     try {
-      await activityApi?.start('Checking and uploading edited file…', event, () => void activityApi?.requestCancel(event), { completeOnReply: true })
+      await activityApi?.start('Checking and uploading edited file…', event, () => cancelActiveUpload(), { completeOnReply: true })
       const result = await uploadCloudWorkingCopy(copy.id, event)
       message = `${result.sourceChanged ? 'The cloud original changed. ' : ''}Saved as a new file: ${result.path}. The original and working copy were kept.`
       await refresh()
     } catch (err) { error = getErrorMessage(err) }
-    finally { uploading = false; activityApi?.clearNow(event); await activityApi?.cleanup(false, event) }
+    finally { uploading = false; cancelling = false; activeEvent = null; activityApi?.clearNow(event); await activityApi?.cleanup(false, event) }
   }
 
   const showStorage = async () => {
@@ -221,7 +232,11 @@
         resetOnSelect fixedDropdown disabled={loading || uploading || cleanupIds.length > 0}
         on:change={event => runStorageAction(event.detail)} />
     </div>
-    <button type="button" class="secondary" disabled={uploading || cleanupIds.length > 0} on:click={() => { open = false }}>Close</button>
+    {#if uploading && activeEvent}
+      <button type="button" class="secondary" disabled={cancelling} on:click={cancelActiveUpload}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
+    {:else}
+      <button type="button" class="secondary" disabled={uploading || cleanupIds.length > 0} on:click={() => { open = false }}>Close</button>
+    {/if}
   </div>
 </ModalShell>
 <ConfirmActionModal open={cleanupIds.length > 0} title="Remove local working copies?"

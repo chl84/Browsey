@@ -102,7 +102,44 @@ impl RcloneCloudProvider {
     where
         F: FnMut(u64, u64),
     {
-        self.download_file_with_progress_impl(src, local_dest, progress_group, cancel, on_progress)
+        self.download_file_with_progress_impl(
+            src,
+            local_dest,
+            progress_group,
+            cancel,
+            on_progress,
+            false,
+        )
+    }
+
+    pub(crate) fn download_new_file_with_progress<F>(
+        &self,
+        src: &CloudPath,
+        local_dest: &Path,
+        progress_group: &str,
+        cancel: Option<&AtomicBool>,
+        on_progress: F,
+    ) -> CloudCommandResult<()>
+    where
+        F: FnMut(u64, u64),
+    {
+        self.download_file_with_progress_impl(
+            src,
+            local_dest,
+            progress_group,
+            cancel,
+            on_progress,
+            true,
+        )
+    }
+
+    pub(crate) fn download_new_file(
+        &self,
+        src: &CloudPath,
+        local_dest: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> CloudCommandResult<()> {
+        self.download_file_impl(src, local_dest, cancel, true)
     }
 
     pub(crate) fn upload_file_with_progress<F>(
@@ -214,7 +251,7 @@ impl CloudProvider for RcloneCloudProvider {
         local_dest: &Path,
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()> {
-        self.download_file_impl(src, local_dest, cancel)
+        self.download_file_impl(src, local_dest, cancel, false)
     }
 }
 

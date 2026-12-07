@@ -27,6 +27,7 @@ pub(crate) struct CloudWriteVersion {
 }
 
 static HTTP: OnceLock<Result<Client, String>> = OnceLock::new();
+static DOWNLOAD_HTTP: OnceLock<Result<Client, String>> = OnceLock::new();
 #[cfg(test)]
 thread_local! { pub(super) static API_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
 
@@ -60,6 +61,33 @@ fn http() -> CloudCommandResult<&'static Client> {
     })
     .as_ref()
     .map_err(|s| fail(CloudCommandErrorCode::TaskFailed, s))
+}
+fn download_http() -> CloudCommandResult<&'static Client> {
+    DOWNLOAD_HTTP
+        .get_or_init(|| {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(600))
+                .build()
+                .map_err(|_| "Cannot initialize cloud download client".into())
+        })
+        .as_ref()
+        .map_err(|s| fail(CloudCommandErrorCode::TaskFailed, s))
+}
+fn evict_drive_auth_on_unauthorized(
+    kind: CloudProviderKind,
+    result: CloudCommandResult<Response>,
+) -> CloudCommandResult<Response> {
+    if kind == CloudProviderKind::Gdrive
+        && result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.code() == CloudCommandErrorCode::AuthRequired)
+    {
+        super::drive::reset_auth();
+    }
+    result
 }
 fn response(request: RequestBuilder, cancel: Option<&AtomicBool>) -> CloudCommandResult<Response> {
     cancelled(cancel)?;
@@ -189,7 +217,7 @@ fn follow_download_redirects(
         redirects += 1;
         drop(response);
         // Each hop is a fresh unauthenticated request, including cross-host hops.
-        response = fetch(http()?.get(next))?;
+        response = fetch(download_http()?.get(next))?;
     }
 }
 fn json(response: Response) -> CloudCommandResult<Value> {
@@ -512,7 +540,7 @@ impl RcloneCloudProvider {
             },
             request_url,
         ));
-        let result = response(request, cancel)?;
+        let result = evict_drive_auth_on_unauthorized(kind, response(request, cancel))?;
         let (tag, mime, identity) = if kind == CloudProviderKind::Nextcloud {
             let tag = result
                 .headers()
@@ -614,7 +642,7 @@ impl RcloneCloudProvider {
         }
         let (_, url, credentials) = self.version_request(&path, Some(version), cancel)?;
         let first = send_download_request(
-            credentials.apply(http()?.get(format!("{url}/content"))),
+            credentials.apply(download_http()?.get(format!("{url}/content"))),
             cancel,
         )?;
         let mut download = follow_download_redirects(first, cancel, |request| {
@@ -709,7 +737,8 @@ impl RcloneCloudProvider {
             .header(reqwest::header::IF_MATCH, &expected.etag)
             .header(reqwest::header::CONTENT_TYPE, &expected.mime_type)
             .body(body);
-        let result = response(request, Some(&stop))?;
+        let result =
+            evict_drive_auth_on_unauthorized(current.provider, response(request, Some(&stop)))?;
         let next = if current.provider == CloudProviderKind::Nextcloud {
             let next = result
                 .headers()

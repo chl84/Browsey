@@ -301,7 +301,7 @@ fn move_single_to_trash_uses_backend_and_rewrites_original_path() {
         move_single_to_trash_with_backend(&src.to_string_lossy(), &backend).expect("success");
 
     match action {
-        Action::Move { from, to: _ } => assert_eq!(from, src),
+        Action::Trash { from, .. } => assert_eq!(from, src),
         other => panic!("expected move action, got {other:?}"),
     }
     assert_eq!(
@@ -374,9 +374,16 @@ fn trash_batch_preserves_file_and_folder_contents_through_undo_redo() {
         fs::read(folder.join("nested.txt")).unwrap(),
         b"nested contents"
     );
-    undo.redo().unwrap();
+    // All trash metadata files must be removed on Undo (no orphaned .trashinfo).
+    for item in backend.items.borrow().iter() {
+        assert!(!PathBuf::from(&item.id).exists());
+    }
+    let (file_id, _) = super::move_ops::retrash_for_redo_with_backend(&file, &backend).unwrap();
+    let (folder_id, _) = super::move_ops::retrash_for_redo_with_backend(&folder, &backend).unwrap();
     assert!(!file.exists() && !folder.exists());
-    undo.undo().unwrap();
+    assert!(PathBuf::from(&file_id).exists() && PathBuf::from(&folder_id).exists());
+    super::move_ops::restore_trashed_for_undo_with_backend(&folder, &folder_id, &backend).unwrap();
+    super::move_ops::restore_trashed_for_undo_with_backend(&file, &file_id, &backend).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"document contents");
     assert_eq!(
         fs::read(folder.join("nested.txt")).unwrap(),
@@ -438,6 +445,7 @@ fn cleanup_stale_trash_staging_recovers_staged_item_and_clears_journal() {
     let entries = vec![TrashStageJournalEntry {
         staged: staged.clone(),
         original: original.clone(),
+        owner_pid: None,
     }];
     store_trash_stage_journal_entries_at(&journal, &entries).expect("store journal");
 
@@ -671,7 +679,7 @@ fn trash_preserves_symlink_descendants_unreadable_files_and_fifo_without_precopy
         .unwrap();
     let backend = FakeTrashBackend::default();
     let action = move_single_to_trash_with_backend(folder.to_str().unwrap(), &backend).unwrap();
-    let Action::Move { to, .. } = action else {
+    let Action::Trash { payload: to, .. } = action else {
         panic!("expected retained trash payload")
     };
     assert!(!folder.exists());
@@ -784,19 +792,14 @@ fn delayed_trash_catalog_is_resolved_without_a_backup_copy() {
     assert!(
         super::move_ops::resolve_pending_trash_with_backend(&from, &staged, &backend, &[]).is_err()
     );
-    let payload =
+    let (item_id, _payload) =
         super::move_ops::resolve_pending_trash_with_backend(&from, &staged, &backend, &[]).unwrap();
-    let undo = UndoState::default();
-    undo.record_applied(Action::Move {
-        from: from.clone(),
-        to: payload,
-    })
-    .unwrap();
-    undo.undo().unwrap();
+    super::move_ops::restore_trashed_for_undo_with_backend(&from, &item_id, &backend).unwrap();
     assert_eq!(fs::read(&source).unwrap(), b"original");
-    undo.redo().unwrap();
+    let (item_id, _payload) =
+        super::move_ops::retrash_for_redo_with_backend(&from, &backend).unwrap();
     assert!(!source.exists());
-    undo.undo().unwrap();
+    super::move_ops::restore_trashed_for_undo_with_backend(&from, &item_id, &backend).unwrap();
     assert_eq!(fs::read(&source).unwrap(), b"original");
     fs::remove_dir_all(root).unwrap();
 }
@@ -820,6 +823,7 @@ fn startup_rewrites_delayed_trash_metadata_using_retained_journal() {
         &[TrashStageJournalEntry {
             staged,
             original: from.clone(),
+            owner_pid: None,
         }],
     )
     .unwrap();
@@ -951,7 +955,7 @@ fn deferred_trash_never_resolves_an_older_item_with_the_same_original_path() {
         super::move_ops::resolve_pending_trash_with_backend(&source, &source, &backend, &[])
             .is_err()
     );
-    let newer = super::move_ops::resolve_pending_trash_with_backend(
+    let (_newer_id, newer) = super::move_ops::resolve_pending_trash_with_backend(
         &source,
         &source,
         &backend,

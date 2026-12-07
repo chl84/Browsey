@@ -145,9 +145,18 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
     return selected.has(entry.path) ? Array.from(selected) : [entry.path]
   }
 
+  let contextMenuSeq = 0
+
   const loadAndOpenContextMenu = async (entry: Entry, event: MouseEvent) => {
     event.preventDefault()
     event.stopPropagation()
+    const requestSeq = ++contextMenuSeq
+    const requestView = deps.currentView()
+    const requestPath = deps.getCurrentPath()
+    const isStale = () =>
+      requestSeq !== contextMenuSeq ||
+      deps.currentView() !== requestView ||
+      deps.getCurrentPath() !== requestPath
     try {
       const selectionPaths = selectedPathsForEntry(entry)
       const selectionCount = selectionPaths.length
@@ -161,16 +170,18 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
         count: selectionCount,
         kind: entry.kind,
         starred: Boolean(entry.starred),
-        view: deps.currentView(),
+        view: requestView,
         clipboardHasItems: deps.getClipboardPathCount() > 0,
         selectionPaths,
       })
+      if (isStale()) return
       actions = actions.filter((action) => action.id !== 'new-folder')
       while (actions.length > 0 && actions[0].id.startsWith('divider')) {
         actions.shift()
       }
-      if (deps.currentView() === 'network') {
+      if (requestView === 'network') {
         const networkActions = await buildNetworkEntryContextActions(entry.path, selectionCount)
+        if (isStale()) return
         if (networkActions) {
           actions = networkActions
         }
@@ -192,6 +203,7 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
         actions = actions.map((action) => action.id === 'move-trash' ? { ...action, label: 'Move to cloud trash' } : action)
       }
       actions = applyContextMenuShortcuts(actions)
+      if (isStale()) return
       if (actions.length > 0) {
         deps.openContextMenu(entry, actions, event.clientX, event.clientY)
       }
@@ -210,6 +222,7 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
   }
 
   const handleBlankContextMenu = (event: MouseEvent) => {
+    contextMenuSeq += 1
     event.preventDefault()
     event.stopPropagation()
     if (deps.currentView() === 'network') {

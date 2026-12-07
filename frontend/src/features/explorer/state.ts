@@ -407,7 +407,11 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
   const navigateTo = async (loc: Location, recordHistory = false) => {
     switch (loc.type) {
       case 'dir':
-        await load(loc.path, { recordHistory })
+        if (callbacks.onNavigateDir) {
+          await callbacks.onNavigateDir(loc.path, { recordHistory })
+        } else {
+          await load(loc.path, { recordHistory })
+        }
         break
       case 'recent':
         await loadRecent(recordHistory)
@@ -638,7 +642,11 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
           const networkEntries = await listNetworkEntries(forceNetworkRefresh)
           if (request !== mountsRequest || get(current) !== 'Network') return
           entries.set(sortExplorerEntriesInMemory(networkEntries, sortPayload()))
-          await refreshNetworkNotice(networkEntries)
+          await refreshNetworkNotice(
+            networkEntries,
+            () => request === mountsRequest && get(current) === 'Network',
+          )
+          if (request !== mountsRequest || get(current) !== 'Network') return
           callbacks.onEntriesChanged?.()
         } catch (err) {
           console.error('Failed to list network entries', err)

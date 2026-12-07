@@ -10,6 +10,7 @@ pub(crate) struct RcCopyFileToLocalProgressSpec<'a> {
     pub dst_remote: &'a str,
     pub group: &'a str,
     pub cancel_token: Option<&'a AtomicBool>,
+    pub refuse_replace: bool,
 }
 
 pub(crate) struct RcCopyFileFromLocalProgressSpec<'a> {
@@ -43,6 +44,7 @@ fn local_download_payload(
     src_remote: &str,
     dst_dir: &str,
     dst_remote: &str,
+    refuse_replace: bool,
 ) -> Value {
     let mut destination = json!({"type":"local", "_root":dst_dir});
     if crate::fs_utils::is_mtp_destination(std::path::Path::new(dst_dir)) {
@@ -50,10 +52,34 @@ fn local_download_payload(
         // Never modify the daemon's global flags or replay a failed write.
         destination["no_set_modtime"] = json!("true");
     }
+    let config = if refuse_replace {
+        json!({"Immutable": true, "CheckSum": true, "IgnoreExisting": true})
+    } else {
+        json!({"IgnoreTimes": true})
+    };
     json!({"srcFs": src_fs, "srcRemote": src_remote, "dstFs": destination, "dstRemote":dst_remote,
-        "_config": {"IgnoreTimes": true}})
+        "_config": config})
 }
 
+fn cloud_transfer_payload(
+    src_fs: &str,
+    src_remote: &str,
+    dst_fs: &str,
+    dst_remote: &str,
+    overwrite: bool,
+    refuse_replace: bool,
+) -> Value {
+    let mut payload =
+        json!({"srcFs": src_fs, "srcRemote": src_remote, "dstFs": dst_fs, "dstRemote": dst_remote});
+    if overwrite {
+        payload["_config"] = json!({"IgnoreTimes": true});
+    } else if refuse_replace {
+        payload["_config"] = json!({"Immutable": true, "CheckSum": true});
+    }
+    payload
+}
+
+#[cfg(test)]
 fn cloud_copy_payload(
     src_fs: &str,
     src_remote: &str,
@@ -61,12 +87,9 @@ fn cloud_copy_payload(
     dst_remote: &str,
     overwrite: bool,
 ) -> Value {
-    let mut payload =
-        json!({"srcFs": src_fs, "srcRemote": src_remote, "dstFs": dst_fs, "dstRemote": dst_remote});
-    if overwrite {
-        payload["_config"] = json!({"IgnoreTimes": true});
-    }
-    payload
+    cloud_transfer_payload(
+        src_fs, src_remote, dst_fs, dst_remote, overwrite, !overwrite,
+    )
 }
 
 impl RcloneRcClient {
@@ -198,7 +221,9 @@ impl RcloneRcClient {
         overwrite: bool,
         cancel_token: Option<&AtomicBool>,
     ) -> Result<Value, RcloneCliError> {
-        let payload = cloud_copy_payload(src_fs, src_remote, dst_fs, dst_remote, overwrite);
+        let payload = cloud_transfer_payload(
+            src_fs, src_remote, dst_fs, dst_remote, overwrite, !overwrite,
+        );
         self.run_method_async_if_cancelable(
             RcloneRcMethod::OperationsCopyFile,
             payload,
@@ -206,22 +231,29 @@ impl RcloneRcClient {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn drive_copy_id_with_progress<F>(
         &self,
         fs: &str,
         id: &str,
         destination: &str,
         group: &str,
+        refuse_replace: bool,
         cancel: Option<&AtomicBool>,
         on_progress: F,
     ) -> Result<Value, RcloneCliError>
     where
         F: FnMut(Value),
     {
+        let config = if refuse_replace {
+            json!({"Immutable": true, "CheckSum": true, "IgnoreExisting": true})
+        } else {
+            json!({"IgnoreTimes": true})
+        };
         self.run_method_async_with_job_control_and_progress(
             RcloneRcMethod::OperationsBackendCopyId,
             json!({"fs": fs, "command": "copyid", "arg": [id, destination], "opt": {},
-                "_config": {"IgnoreTimes": true}}),
+                "_config": config}),
             Some(group),
             cancel,
             on_progress,
@@ -243,8 +275,10 @@ impl RcloneRcClient {
             dst_remote,
             group,
             cancel_token,
+            refuse_replace,
         } = spec;
-        let payload = local_download_payload(src_fs, src_remote, dst_dir, dst_remote);
+        let payload =
+            local_download_payload(src_fs, src_remote, dst_dir, dst_remote, refuse_replace);
         self.run_method_async_with_job_control_and_progress(
             RcloneRcMethod::OperationsCopyFile,
             payload,
@@ -283,17 +317,18 @@ impl RcloneRcClient {
         src_remote: &str,
         dst_fs: &str,
         dst_remote: &str,
+        overwrite: bool,
+        refuse_replace: bool,
     ) -> Result<Value, RcloneCliError> {
-        self.run_method_async_if_cancelable(
-            RcloneRcMethod::OperationsMoveFile,
-            json!({
-                "srcFs": src_fs,
-                "srcRemote": src_remote,
-                "dstFs": dst_fs,
-                "dstRemote": dst_remote,
-            }),
-            None,
-        )
+        let payload = cloud_transfer_payload(
+            src_fs,
+            src_remote,
+            dst_fs,
+            dst_remote,
+            overwrite,
+            refuse_replace,
+        );
+        self.run_method_async_if_cancelable(RcloneRcMethod::OperationsMoveFile, payload, None)
     }
 
     pub(super) fn job_status(&self, job_id: u64) -> Result<Value, RcloneCliError> {
@@ -334,12 +369,16 @@ mod tests {
 
     #[test]
     fn cloud_copy_force_is_per_call_and_only_for_explicit_overwrite() {
-        assert!(cloud_copy_payload("work:", "src", "work:", "dst", false)
-            .get("_config")
-            .is_none());
+        let non_overwrite = cloud_copy_payload("work:", "src", "work:", "dst", false);
+        assert_eq!(
+            non_overwrite["_config"],
+            json!({"Immutable": true, "CheckSum": true})
+        );
         let overwrite = cloud_copy_payload("work:", "src", "work:", "dst", true);
         assert_eq!(overwrite["_config"], json!({"IgnoreTimes": true}));
         assert_eq!(overwrite["dstRemote"], "dst");
+        let case_only_move = cloud_transfer_payload("work:", "a", "work:", "A", false, false);
+        assert!(case_only_move.get("_config").is_none());
     }
 }
 
@@ -351,10 +390,16 @@ fn mtp_destination_rc_options_are_strings_scoped_to_the_destination_filesystem()
         "file",
         "/run/user/123/gvfs/mtp:host=test/folder",
         "output",
+        false,
     );
     assert_eq!(mtp["dstFs"]["no_set_modtime"], "true");
     assert_eq!(mtp["srcFs"], "work:");
     assert_eq!(mtp["_config"], json!({"IgnoreTimes": true}));
-    let normal = local_download_payload("work:", "file", "/tmp/generated", "output");
+    let normal = local_download_payload("work:", "file", "/tmp/generated", "output", false);
     assert!(normal["dstFs"].get("no_set_modtime").is_none());
+    let no_replace = local_download_payload("work:", "file", "/tmp/generated", "output", true);
+    assert_eq!(
+        no_replace["_config"],
+        json!({"Immutable": true, "CheckSum": true, "IgnoreExisting": true})
+    );
 }

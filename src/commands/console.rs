@@ -91,8 +91,20 @@ fn open_console_impl(path: String) -> ConsoleResult<()> {
 fn launch_terminal(dir: &Path) -> ConsoleResult<()> {
     #[cfg(target_os = "windows")]
     {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "cmd"]).current_dir(dir);
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let cmd_path = system_root.join("System32").join("cmd.exe");
+        let program = if cmd_path.is_file() {
+            cmd_path
+        } else {
+            std::path::PathBuf::from("cmd.exe")
+        };
+        let mut command = Command::new(program);
+        command.current_dir(dir).creation_flags(CREATE_NEW_CONSOLE);
         spawn_detached(command).map_err(|error| {
             ConsoleError::from_io_error(
                 ConsoleErrorCode::LaunchFailed,

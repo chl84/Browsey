@@ -47,6 +47,17 @@ fn sftp_label(uri: &str, display_label: Option<&str>) -> String {
 }
 
 #[cfg(not(target_os = "windows"))]
+fn sanitize_bookmark_sftp_uri(raw: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(raw).ok()?;
+    if parsed.password().is_some() {
+        parsed.set_password(None).ok()?;
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn parse_gtk_bookmarks(contents: &str) -> Vec<(String, String)> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
@@ -56,21 +67,26 @@ fn parse_gtk_bookmarks(contents: &str) -> Vec<(String, String)> {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let Some(uri) = parts.next() else { continue };
-        if !is_sftp_uri(uri) {
+        let Some(raw_uri) = parts.next() else {
+            continue;
+        };
+        if !is_sftp_uri(raw_uri) {
             continue;
         }
+        let Some(uri) = sanitize_bookmark_sftp_uri(raw_uri) else {
+            continue;
+        };
         let key = uri.trim_end_matches('/').to_ascii_lowercase();
         if key.is_empty() || !seen.insert(key) {
             continue;
         }
         let label_raw = parts.collect::<Vec<_>>().join(" ");
         let label = if label_raw.is_empty() {
-            sftp_label(uri, None)
+            sftp_label(&uri, None)
         } else {
-            sftp_label(uri, Some(&label_raw))
+            sftp_label(&uri, Some(&label_raw))
         };
-        entries.push((label, uri.to_string()));
+        entries.push((label, uri));
     }
     entries
 }
@@ -152,5 +168,17 @@ sftp://alice@example.com/
             sftp_host("sftp://[2001:db8::1]:2222/path").as_deref(),
             Some("2001:db8::1")
         );
+    }
+
+    #[test]
+    fn parse_gtk_bookmarks_strips_embedded_passwords_queries_and_fragments() {
+        let parsed = parse_gtk_bookmarks(
+            "sftp://alice:super-secret@example.com/docs?token=abc#frag Secret server\n",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "Secret server");
+        assert_eq!(parsed[0].1, "sftp://alice@example.com/docs");
+        assert!(!parsed[0].1.contains("super-secret"));
+        assert!(!parsed[0].1.contains("token="));
     }
 }

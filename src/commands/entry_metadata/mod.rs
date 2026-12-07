@@ -44,8 +44,17 @@ fn entry_kind_cmd_impl(path: String) -> EntryMetadataResult<String> {
 }
 
 #[tauri::command]
-pub fn entry_extra_metadata_cmd(path: String) -> ApiResult<ExtraMetadataResult> {
-    map_api_result(entry_extra_metadata_cmd_impl(path))
+pub async fn entry_extra_metadata_cmd(path: String) -> ApiResult<ExtraMetadataResult> {
+    let result = tauri::async_runtime::spawn_blocking(move || entry_extra_metadata_cmd_impl(path))
+        .await
+        .map_err(|error| {
+            EntryMetadataError::new(
+                EntryMetadataErrorCode::UnknownError,
+                format!("Metadata task failed: {error}"),
+            )
+        })
+        .and_then(|inner| inner);
+    map_api_result(result)
 }
 
 fn entry_extra_metadata_cmd_impl(path: String) -> EntryMetadataResult<ExtraMetadataResult> {

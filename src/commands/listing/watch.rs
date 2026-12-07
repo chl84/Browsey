@@ -37,6 +37,12 @@ fn watch_allowed_roots() -> Vec<PathBuf> {
         if mount_point.as_os_str().is_empty() || !mount_point.exists() {
             continue;
         }
+        // Never allow `/` as an implicit watch root on Unix, or `starts_with("/")`
+        // would allow watching every path on the system.
+        #[cfg(unix)]
+        if mount_point == std::path::Path::new("/") {
+            continue;
+        }
         roots.push(mount_point);
     }
     if let Some(extra) = std::env::var_os("FILEY_WATCH_EXTRA_ROOTS") {

@@ -11,13 +11,15 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     CreateWellKnownSid, EqualSid, GetAce, GetSecurityDescriptorDacl, MapGenericMask, WinWorldSid,
-    ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
-    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+    NO_INHERITANCE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_LIST_DIRECTORY, FILE_READ_DATA, FILE_TRAVERSE, FILE_WRITE_DATA,
+    DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_DATA, FILE_TRAVERSE,
+    FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
 };
 
 const ACE_TYPE_ALLOWED: u8 = 0;
@@ -67,15 +69,12 @@ fn to_wide(path: &Path) -> Vec<u16> {
 
 fn fetch_security(
     path: &Path,
-) -> PermissionsResult<
-    (
-        SecurityDescriptor,
-        *mut ACL,
-        *mut core::ffi::c_void,
-        *mut core::ffi::c_void,
-    ),
-    String,
-> {
+) -> PermissionsResult<(
+    SecurityDescriptor,
+    *mut ACL,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+)> {
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut owner: *mut core::ffi::c_void = ptr::null_mut();
@@ -176,6 +175,7 @@ fn mask_for_sid(
     }
 
     let mut allow = 0u32;
+    let mut denied = 0u32;
     let mut mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
         GenericWrite: FILE_GENERIC_WRITE,
@@ -194,6 +194,9 @@ fn mask_for_sid(
             ));
         }
         let header = unsafe { *(ace_ptr as *const ACE_HEADER) };
+        if (header.AceFlags as u32) & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
         match header.AceType {
             t if t == ACE_TYPE_ALLOWED => {
                 let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
@@ -203,7 +206,8 @@ fn mask_for_sid(
                     unsafe {
                         MapGenericMask(&mut mask, &mut mapping);
                     }
-                    allow |= mask;
+                    // Leading DENY ACEs take precedence over subsequent ALLOW ACEs.
+                    allow |= mask & !denied;
                 }
             }
             t if t == ACE_TYPE_DENIED => {
@@ -214,6 +218,7 @@ fn mask_for_sid(
                     unsafe {
                         MapGenericMask(&mut mask, &mut mapping);
                     }
+                    denied |= mask;
                     allow &= !mask;
                 }
             }
@@ -251,58 +256,83 @@ fn trustee_for_sid(sid: *mut core::ffi::c_void, ttype: TRUSTEE_TYPE) -> TRUSTEE_
     }
 }
 
-pub fn apply_bits(path: &Path, _is_dir: bool, bits: &PrincipalBits) -> PermissionsResult<()> {
+pub fn apply_bits(path: &Path, is_dir: bool, bits: &PrincipalBits) -> PermissionsResult<()> {
     let (_sd, dacl, owner_sid, group_sid) = fetch_security(path)?;
+    if owner_sid.is_null() {
+        return Err(PermissionsError::new(
+            PermissionsErrorCode::PermissionsUpdateFailed,
+            "Target security descriptor has no owner SID",
+        ));
+    }
     let everyone_sid = everyone_sid()?;
     let everyone_sid_ptr = everyone_sid.as_ptr() as *mut core::ffi::c_void;
 
-    let owner_mask = mask_from_bits(&bits.owner);
+    // Preserve owner control/delete rights so updating permissions cannot
+    // irreversibly lock the owner out of modifying ACLs or deleting entries.
+    let mut owner_mask = mask_from_bits(&bits.owner) | WRITE_DAC | WRITE_OWNER;
+    if bits.owner.write {
+        owner_mask |= DELETE;
+        if is_dir {
+            owner_mask |= FILE_DELETE_CHILD;
+        }
+    }
     let group_mask = bits.group.as_ref().map(mask_from_bits);
     let everyone_mask = mask_from_bits(&bits.everyone);
+    let inheritance = if is_dir {
+        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    } else {
+        NO_INHERITANCE
+    };
 
     let mut entries: Vec<EXPLICIT_ACCESS_W> = Vec::with_capacity(6);
     entries.push(EXPLICIT_ACCESS_W {
         grfAccessPermissions: 0,
         grfAccessMode: REVOKE_ACCESS,
-        grfInheritance: NO_INHERITANCE,
+        grfInheritance: inheritance,
         Trustee: trustee_for_sid(owner_sid, TRUSTEE_IS_USER),
     });
-    entries.push(EXPLICIT_ACCESS_W {
-        grfAccessPermissions: owner_mask,
-        grfAccessMode: SET_ACCESS,
-        grfInheritance: NO_INHERITANCE,
-        Trustee: trustee_for_sid(owner_sid, TRUSTEE_IS_USER),
-    });
+    if owner_mask != 0 {
+        entries.push(EXPLICIT_ACCESS_W {
+            grfAccessPermissions: owner_mask,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: trustee_for_sid(owner_sid, TRUSTEE_IS_USER),
+        });
+    }
 
     if let Some(mask) = group_mask {
         if !group_sid.is_null() {
             entries.push(EXPLICIT_ACCESS_W {
                 grfAccessPermissions: 0,
                 grfAccessMode: REVOKE_ACCESS,
-                grfInheritance: NO_INHERITANCE,
+                grfInheritance: inheritance,
                 Trustee: trustee_for_sid(group_sid, TRUSTEE_IS_GROUP),
             });
-            entries.push(EXPLICIT_ACCESS_W {
-                grfAccessPermissions: mask,
-                grfAccessMode: SET_ACCESS,
-                grfInheritance: NO_INHERITANCE,
-                Trustee: trustee_for_sid(group_sid, TRUSTEE_IS_GROUP),
-            });
+            if mask != 0 {
+                entries.push(EXPLICIT_ACCESS_W {
+                    grfAccessPermissions: mask,
+                    grfAccessMode: SET_ACCESS,
+                    grfInheritance: inheritance,
+                    Trustee: trustee_for_sid(group_sid, TRUSTEE_IS_GROUP),
+                });
+            }
         }
     }
 
     entries.push(EXPLICIT_ACCESS_W {
         grfAccessPermissions: 0,
         grfAccessMode: REVOKE_ACCESS,
-        grfInheritance: NO_INHERITANCE,
+        grfInheritance: inheritance,
         Trustee: trustee_for_sid(everyone_sid_ptr, TRUSTEE_IS_WELL_KNOWN_GROUP),
     });
-    entries.push(EXPLICIT_ACCESS_W {
-        grfAccessPermissions: everyone_mask,
-        grfAccessMode: SET_ACCESS,
-        grfInheritance: NO_INHERITANCE,
-        Trustee: trustee_for_sid(everyone_sid_ptr, TRUSTEE_IS_WELL_KNOWN_GROUP),
-    });
+    if everyone_mask != 0 {
+        entries.push(EXPLICIT_ACCESS_W {
+            grfAccessPermissions: everyone_mask,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: trustee_for_sid(everyone_sid_ptr, TRUSTEE_IS_WELL_KNOWN_GROUP),
+        });
+    }
 
     let mut new_acl: *mut ACL = ptr::null_mut();
     let set_status =
@@ -320,7 +350,7 @@ pub fn apply_bits(path: &Path, _is_dir: bool, bits: &PrincipalBits) -> Permissio
         SetNamedSecurityInfoW(
             wide.as_mut_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
             new_acl,

@@ -340,6 +340,51 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unique_path_and_open_unique_file_do_not_spin_on_dangling_symlink_or_read_only_existing_file()
+    {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = unique_temp_dir("unique-dangling-and-ro");
+
+        let dangling = root.join("dangling.txt");
+        symlink(root.join("missing-target.txt"), &dangling).expect("create dangling symlink");
+        assert_eq!(
+            crate::fs_utils::unique_path(&dangling),
+            root.join("dangling-1.txt")
+        );
+        let (file, chosen) = open_unique_file(&dangling).expect("open unique past dangling");
+        drop(file);
+        assert_eq!(chosen, root.join("dangling-1.txt"));
+
+        let locked_dir = root.join("locked-existing");
+        fs::create_dir_all(&locked_dir).expect("create locked dir");
+        let existing = locked_dir.join("seed.txt");
+        fs::write(&existing, b"data").expect("write existing");
+        let mut perms = fs::metadata(&locked_dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&locked_dir, perms).unwrap();
+
+        // Must return immediately instead of spinning forever on EACCES.
+        assert_eq!(
+            crate::fs_utils::unique_path(&existing),
+            locked_dir.join("seed-1.txt")
+        );
+        let err = open_unique_file(&existing)
+            .expect_err("existing file in read-only dir must return permission_denied");
+        assert_eq!(err.code_str(), "permission_denied");
+
+        let mut restore = fs::metadata(&locked_dir).unwrap().permissions();
+        restore.set_mode(0o755);
+        fs::set_permissions(&locked_dir, restore).unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn copy_with_progress_stops_when_cancel_is_triggered_during_large_copy() {
         let cancel = Arc::new(AtomicBool::new(false));

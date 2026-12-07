@@ -8,6 +8,8 @@
   export let paths: string[] = []
   export let activityApi: Pick<ReturnType<typeof createActivity>, 'start' | 'requestCancel' | 'clearNow' | 'cleanup'>
   let busy = false
+  let cancelling = false
+  let activeEvent: string | null = null
   let error = ''
   let prepared: string[] = []
   let previous: string[] | null = null
@@ -19,16 +21,24 @@
     error = ''
   }
 
+  const cancelPrepare = () => {
+    if (!busy || cancelling || !activeEvent) return
+    cancelling = true
+    void activityApi.requestCancel(activeEvent)
+  }
+
   const prepare = async () => {
     if (busy || paths.length === 0) return
     busy = true
+    cancelling = false
     error = ''
     const event = `cloud-export-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    activeEvent = event
     try {
-      await activityApi.start('Downloading for external copy…', event, () => void activityApi.requestCancel(event), { completeOnReply: true })
+      await activityApi.start('Downloading for external copy…', event, () => cancelPrepare(), { completeOnReply: true })
       prepared = await invoke<string[]>('prepare_cloud_external_copy', { paths, progressEvent: event })
     } catch (err) { error = getErrorMessage(err) }
-    finally { busy = false; activityApi.clearNow(event); await activityApi.cleanup(false, event) }
+    finally { busy = false; cancelling = false; activeEvent = null; activityApi.clearNow(event); await activityApi.cleanup(false, event) }
   }
 
   const start = (event: DragEvent) => {
@@ -47,7 +57,11 @@
     <button type="button" disabled={busy} on:click={() => void prepare()}>{busy ? 'Downloading…' : prepared.length ? 'Download again' : 'Prepare copies'}</button>
     <button type="button" disabled={!prepared.length || busy} draggable={prepared.length > 0 && !busy}
       on:dragstart={start} on:dragend={() => drag.end()}>Drag {prepared.length} prepared {prepared.length === 1 ? 'item' : 'items'}</button>
-    <button type="button" disabled={busy} on:click={() => { paths = [] }}>Close</button>
+    {#if busy}
+      <button type="button" class="secondary" disabled={cancelling} on:click={cancelPrepare}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
+    {:else}
+      <button type="button" class="secondary" on:click={() => { paths = [] }}>Close</button>
+    {/if}
   </div>
 </ModalShell>
 

@@ -154,6 +154,7 @@ export const createExplorerModalsControllerDeps = (
   getCurrentPath: deps.getCurrentPath,
   loadPath: deps.loadPath,
   parentPath: deps.parentPath,
+  isDeletionBusy: deps.isDeletionBusy,
   checkDuplicatesModal: deps.checkDuplicatesModal,
   computeDirStats: deps.computeDirStats,
 })

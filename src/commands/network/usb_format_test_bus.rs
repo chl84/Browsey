@@ -116,12 +116,12 @@ fn waits_beyond_old_timeout_and_reports_real_job_progress() {
         connection,
     };
     missing_ntfs.store(true, Ordering::SeqCst);
-    let unavailable = client.format_disk("ntfs", None, &|_| {}).unwrap_err();
+    let unavailable = client.format_disk("ntfs", None, None, &|_| {}).unwrap_err();
     assert_eq!(unavailable.code_str(), "format_not_allowed");
     assert!(unavailable.to_string().contains("mkntfs"));
     assert_eq!(destructive_calls.load(Ordering::SeqCst), 0);
     let unsupported = client
-        .format_disk("unsupported", None, &|_| {})
+        .format_disk("unsupported", None, None, &|_| {})
         .unwrap_err();
     assert_eq!(unsupported.code_str(), "format_not_allowed");
     assert_eq!(destructive_calls.load(Ordering::SeqCst), 0);
@@ -130,19 +130,19 @@ fn waits_beyond_old_timeout_and_reports_real_job_progress() {
     let observed = AtomicBool::new(false);
     let busy_rejected = AtomicBool::new(false);
     let started = std::time::Instant::now();
-    let result = client.format_disk("ext4", Some("TEST"), &|progress| {
+    let result = client.format_disk("ext4", Some("TEST"), None, &|progress| {
         if progress.percent == Some(42.0) {
             observed.store(true, Ordering::SeqCst);
             busy_rejected.store(client.ensure_idle().is_err(), Ordering::SeqCst);
         }
     });
-    let failed = client.format_disk("ext4", Some("FAIL"), &|_| {});
+    let failed = client.format_disk("ext4", Some("FAIL"), None, &|_| {});
     let other_filesystems: Vec<_> = ["btrfs", "exfat", "vfat"]
         .iter()
-        .map(|filesystem| client.format_disk(filesystem, None, &|_| {}))
+        .map(|filesystem| client.format_disk(filesystem, None, None, &|_| {}))
         .collect();
-    let ntfs = client.format_disk("ntfs", Some("Windows_backup_2026"), &|_| {});
-    let ntfs_without_label = client.format_disk("ntfs", None, &|_| {});
+    let ntfs = client.format_disk("ntfs", Some("Windows_backup_2026"), None, &|_| {});
+    let ntfs_without_label = client.format_disk("ntfs", None, None, &|_| {});
     loop_.quit();
     server.join().unwrap();
     assert_eq!(result.unwrap(), "/dev/browsey-test-only");

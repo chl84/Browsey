@@ -186,6 +186,9 @@ pub async fn compress_cloud_entries(
             result?;
             Ok(target.to_string())
         })();
+        if result.is_ok() {
+            let _ = fs::remove_dir_all(&stage);
+        }
         result.map_err(|error| retained(error, &stage))
     })
     .await;
@@ -257,6 +260,9 @@ pub async fn extract_cloud_archive(
             extracted.destination = target.to_string();
             Ok(extracted)
         })();
+        if result.is_ok() {
+            let _ = fs::remove_dir_all(&stage);
+        }
         result.map_err(|error| retained(error, &stage))
     })
     .await;

@@ -18,6 +18,50 @@ pub(crate) use file_state::{FileState, TreeSnapshot};
 
 pub use error::{FsUtilsError, FsUtilsErrorCode, FsUtilsResult};
 
+/// True when `path` lives inside a real Linux/Unix GVFS mount root (not an
+/// ordinary local folder that happens to be named `gvfs`).
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn is_gvfs_mount_path(path: &Path) -> bool {
+    if let Some(runtime_gvfs) = dirs_next::runtime_dir().map(|dir| dir.join("gvfs")) {
+        if path.starts_with(&runtime_gvfs) && path != runtime_gvfs {
+            return true;
+        }
+    }
+    if let Some(home_gvfs) = dirs_next::home_dir().map(|dir| dir.join(".gvfs")) {
+        if path.starts_with(&home_gvfs) && path != home_gvfs {
+            return true;
+        }
+    }
+    // Match `/run/user/<uid>/gvfs/<mount>...` even when XDG_RUNTIME_DIR differs or is unset.
+    let mut components = path.components();
+    matches!(
+        (
+            components.next(),
+            components.next(),
+            components.next(),
+            components.next(),
+            components.next(),
+            components.next(),
+        ),
+        (
+            Some(Component::RootDir),
+            Some(Component::Normal(run)),
+            Some(Component::Normal(user)),
+            Some(Component::Normal(uid)),
+            Some(Component::Normal(gvfs)),
+            Some(Component::Normal(_)),
+        ) if run == "run"
+            && user == "user"
+            && uid.to_str().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            && gvfs == "gvfs"
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_gvfs_mount_path(_path: &Path) -> bool {
+    false
+}
+
 /// GVFS MTP mounts cannot reliably set file/directory modification times.
 /// This selects transfer options before writing; it never probes by mutation.
 pub(crate) fn is_mtp_destination(path: &Path) -> bool {
@@ -146,9 +190,55 @@ pub fn sanitize_path_follow(raw: &str, forbid_root: bool) -> FsUtilsResult<PathB
     Ok(normalize_verbatim(&canon))
 }
 
+/// Verify `name` is a single safe filename component without separators, NULs,
+/// relative `.` / `..`, or Windows drive-relative prefixes such as `C:foo`.
+pub fn is_single_normal_filename(name: &str) -> bool {
+    if name.trim().is_empty() || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    if matches!(name.trim(), "." | "..") {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn normalize_lexical_absolute_path(pb: &Path) -> FsUtilsResult<PathBuf> {
+    if !pb.is_absolute() {
+        return Err(FsUtilsError::new(
+            FsUtilsErrorCode::InvalidPath,
+            "Path must be absolute",
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in pb.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                return Err(FsUtilsError::new(
+                    FsUtilsErrorCode::InvalidPath,
+                    "Parent directory components are not allowed",
+                ));
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    Ok(normalized)
+}
+
 pub fn sanitize_path_nofollow(raw: &str, forbid_root: bool) -> FsUtilsResult<PathBuf> {
     let raw = normalize_drive_root(raw);
-    let pb = PathBuf::from(&raw);
+    let raw_pb = PathBuf::from(&raw);
+    let pb = normalize_lexical_absolute_path(&raw_pb)?;
     let is_net = is_network_path(&pb);
     debug!(
         raw = %raw,
@@ -178,46 +268,31 @@ pub fn sanitize_path_nofollow(raw: &str, forbid_root: bool) -> FsUtilsResult<Pat
     Ok(normalize_verbatim(&pb))
 }
 
+const MAX_UNIQUE_PATH_ATTEMPTS: usize = 10_000;
+
 #[allow(dead_code)]
 pub fn unique_path(dest: &Path) -> PathBuf {
-    if !dest.exists() {
-        return dest.to_path_buf();
+    match std::fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return dest.to_path_buf(),
+        // Do not spin when the parent is unreadable or inaccessible; let the
+        // caller's actual create/rename surface the OS error directly.
+        Err(_) => return dest.to_path_buf(),
+        Ok(_) => {}
     }
-    let mut idx = 1;
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy())
         .unwrap_or_else(|| "item".into());
     let (stem, ext) = split_filename_extension(&name);
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    loop {
+    for idx in 1..=MAX_UNIQUE_PATH_ATTEMPTS {
         let candidate = parent.join(format!("{stem}-{idx}{ext}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                drop(file);
-                let _ = std::fs::remove_file(&candidate);
-                return candidate;
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                idx += 1;
-                continue;
-            }
-            Err(_) if candidate.exists() => {
-                idx += 1;
-                continue;
-            }
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
             Err(_) => return candidate,
         }
     }
+    parent.join(format!("{stem}-{}{ext}", MAX_UNIQUE_PATH_ATTEMPTS + 1))
 }
 
 /// Keep hidden-file names and supported compound archive suffixes intact.
@@ -321,8 +396,10 @@ pub fn check_no_symlink_components(path: &Path) -> FsUtilsResult<()> {
             }
             Component::CurDir => continue,
             Component::ParentDir => {
-                acc.pop();
-                continue;
+                return Err(FsUtilsError::new(
+                    FsUtilsErrorCode::InvalidPath,
+                    "Parent directory components are not allowed",
+                ));
             }
             Component::Normal(seg) => acc.push(seg),
         }

@@ -73,6 +73,7 @@ impl UndoError {
         Self::new(UndoErrorCode::NotFound, message)
     }
 
+    #[cfg(test)]
     pub fn permission_denied(message: impl Into<String>) -> Self {
         Self::new(UndoErrorCode::PermissionDenied, message)
     }

@@ -28,7 +28,7 @@ export const listNetworkDevices = () =>
   invoke<Partition[]>('list_network_devices')
 
 export const listNetworkEntries = (forceRefresh = false) =>
-  invoke<Entry[]>('list_network_entries', { force_refresh: forceRefresh })
+  invoke<Entry[]>('list_network_entries', { forceRefresh })
 
 export const openNetworkUri = (uri: string) =>
   invoke<void>('open_network_uri', { uri })

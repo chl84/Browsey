@@ -50,8 +50,10 @@ pub(crate) fn ensure_no_symlink_components_existing_prefix(path: &Path) -> PathG
             }
             std::path::Component::CurDir => continue,
             std::path::Component::ParentDir => {
-                acc.pop();
-                continue;
+                return Err(PathGuardError::from(crate::fs_utils::FsUtilsError::new(
+                    crate::fs_utils::FsUtilsErrorCode::InvalidPath,
+                    "Parent directory components are not allowed",
+                )));
             }
             std::path::Component::Normal(seg) => acc.push(seg),
         }

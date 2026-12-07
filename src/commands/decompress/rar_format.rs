@@ -25,12 +25,32 @@ use super::util::{
     SkipStats, CHUNK, EXTRACT_TOTAL_ENTRIES_CAP,
 };
 
+const FSREDIR_NONE: u32 = 0;
+const FSREDIR_UNIXSYMLINK: u32 = 1;
+const FSREDIR_WINSYMLINK: u32 = 2;
+const FSREDIR_JUNCTION: u32 = 3;
+
 #[derive(Clone, Debug)]
 pub(super) struct RarEntry {
     name: PathBuf,
     length: u64,
     is_dir: bool,
     mode: Option<u32>,
+    redir_type: u32,
+    is_split_before: bool,
+}
+
+impl RarEntry {
+    fn is_symlink(&self) -> bool {
+        matches!(
+            self.redir_type,
+            FSREDIR_UNIXSYMLINK | FSREDIR_WINSYMLINK | FSREDIR_JUNCTION
+        ) || self.mode.is_some_and(|m| (m & 0o170000) == 0o120000)
+    }
+
+    fn is_other_redirect(&self) -> bool {
+        self.redir_type != FSREDIR_NONE && !self.is_symlink()
+    }
 }
 
 struct RarPassword {
@@ -150,6 +170,11 @@ impl RarArchive {
         cancel: Option<&AtomicBool>,
     ) -> DecompressResult<Self> {
         let guard = acquire_decoder(cancel)?;
+        // Verify the archive is a regular file before invoking native UnRAR so
+        // FIFOs or replaced symlinks cannot hang or redirect the native handle.
+        let _regular = crate::fs_utils::open_regular_file_nofollow(path).map_err(|error| {
+            DecompressError::from_external_message(format!("Failed to open RAR archive: {error}"))
+        })?;
         let password = Box::new(RarPassword::new(password)?);
         let password_ptr = &*password as *const RarPassword as unrar::LPARAM;
         #[cfg(windows)]
@@ -225,6 +250,8 @@ impl RarArchive {
                 length: unpack_size(header.unp_size, header.unp_size_high),
                 is_dir: header.flags & unrar::RHDF_DIRECTORY != 0,
                 mode: (header.host_os == 3).then_some(header.file_attr),
+                redir_type: header.redir_type,
+                is_split_before: header.flags & unrar::RHDF_SPLITBEFORE != 0,
             })),
             unrar::ERAR_END_ARCHIVE => Ok(None),
             code => Err(self.password.decoder_error("read RAR header", code)),
@@ -276,18 +303,44 @@ impl RarArchive {
         if result != unrar::ERAR_SUCCESS {
             return Err(self.password.decoder_error("extract RAR entry", result));
         }
-        state.writer.flush().map_err(|error| {
-            DecompressError::from_external_message(format!(
-                "Failed to flush extracted RAR entry {}: {error}",
-                state.raw_name
-            ))
+        if let Some(writer) = state.writer.as_mut() {
+            writer.flush().map_err(|error| {
+                DecompressError::from_external_message(format!(
+                    "Failed to flush extracted RAR entry {}: {error}",
+                    state.raw_name
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn skip_entry_checked(
+        &self,
+        entry: &RarEntry,
+        raw_name: &str,
+        cancel: Option<&AtomicBool>,
+        budget: &ExtractBudget,
+    ) -> DecompressResult<()> {
+        if entry.is_dir || entry.redir_type != FSREDIR_NONE || entry.length == 0 {
+            return self.skip_entry();
+        }
+        // Stream skipped solid/regular entries through `RAR_TEST` with no output
+        // writer so cancellation and size caps are still enforced during skips.
+        self.stream_entry(&mut StreamState {
+            password: &self.password,
+            writer: None,
+            raw_name,
+            progress: None,
+            cancel,
+            budget,
+            failure: None,
         })
     }
 }
 
 struct StreamState<'a> {
     password: &'a RarPassword,
-    writer: &'a mut BufWriter<File>,
+    writer: Option<&'a mut BufWriter<File>>,
     raw_name: &'a str,
     progress: Option<&'a ProgressEmitter>,
     cancel: Option<&'a AtomicBool>,
@@ -323,6 +376,12 @@ extern "C" fn stream_callback(
                 "RAR decoder returned an invalid data block",
             ));
         }
+        if p2 == 0 {
+            check_cancel(state.cancel).map_err(|error| {
+                DecompressError::from_external_message(format!("Extraction cancelled: {error}"))
+            })?;
+            return Ok(());
+        }
         let bytes = unsafe { std::slice::from_raw_parts(p1 as *const u8, p2 as usize) };
         check_cancel(state.cancel).map_err(|error| {
             DecompressError::from_external_message(format!("Extraction cancelled: {error}"))
@@ -336,12 +395,14 @@ extern "C" fn stream_callback(
                     state.raw_name
                 ))
             })?;
-        state.writer.write_all(bytes).map_err(|error| {
-            DecompressError::from_external_message(format!(
-                "Failed to write RAR entry {}: {error}",
-                state.raw_name
-            ))
-        })?;
+        if let Some(writer) = state.writer.as_mut() {
+            writer.write_all(bytes).map_err(|error| {
+                DecompressError::from_external_message(format!(
+                    "Failed to write RAR entry {}: {error}",
+                    state.raw_name
+                ))
+            })?;
+        }
         if let Some(progress) = state.progress {
             progress.add(bytes.len() as u64);
         }
@@ -415,11 +476,26 @@ pub(super) fn extract_rar(
             ))
         })?;
         let raw_name = entry.name.to_string_lossy().into_owned();
+        if entry.is_split_before {
+            return Err(DecompressError::from_external_message(
+                "Failed to extract RAR archive: archive starts in the middle of a split volume",
+            ));
+        }
+        if entry.is_symlink() {
+            stats.skip_symlink(&raw_name);
+            archive.skip_entry()?;
+            continue;
+        }
+        if entry.is_other_redirect() {
+            stats.skip_unsupported(&raw_name, "redirected RAR entry");
+            archive.skip_entry()?;
+            continue;
+        }
         let clean = match clean_relative_path(&entry.name) {
             Ok(path) => path,
             Err(error) => {
                 stats.skip_unsupported(&raw_name, &error.to_string());
-                archive.skip_entry()?;
+                archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
                 continue;
             }
         };
@@ -430,7 +506,7 @@ pub(super) fn extract_rar(
             if entry.is_dir {
                 created.defer_directory_mode(dest_dir.to_path_buf(), entry.mode);
             }
-            archive.skip_entry()?;
+            archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
             continue;
         }
         let dest_path = dest_dir.join(clean);
@@ -450,13 +526,13 @@ pub(super) fn extract_rar(
                 if let Some(progress) = progress {
                     progress.add(entry.length.max(1));
                 }
-                archive.skip_entry()?;
+                archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
                 continue;
             }
             Ok(false) => {}
             Err(error) => {
                 stats.skip_unsupported(&raw_name, &format!("stat destination failed: {error}"));
-                archive.skip_entry()?;
+                archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
                 continue;
             }
         }
@@ -465,7 +541,7 @@ pub(super) fn extract_rar(
                 Ok(dirs) => dirs.into_iter().for_each(|dir| created.record_dir(dir)),
                 Err(error) => {
                     stats.skip_unsupported(&raw_name, &format!("create parent failed: {error}"));
-                    archive.skip_entry()?;
+                    archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
                     continue;
                 }
             }
@@ -475,7 +551,7 @@ pub(super) fn extract_rar(
         let mut writer = BufWriter::with_capacity(CHUNK, file);
         archive.stream_entry(&mut StreamState {
             password: &archive.password,
-            writer: &mut writer,
+            writer: Some(&mut writer),
             raw_name: &raw_name,
             progress,
             cancel,

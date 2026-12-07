@@ -217,8 +217,30 @@ impl MountUriStatus {
 }
 
 #[cfg(not(target_os = "windows"))]
+fn redact_uri_for_log(uri: &str) -> String {
+    match url::Url::parse(uri) {
+        Ok(mut parsed) => {
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(None);
+            }
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => uri
+            .split_once("://")
+            .map(|(scheme, _)| format!("{scheme}://<redacted>"))
+            .unwrap_or_else(|| "<redacted>".to_string()),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn mount_uri_status(uri: &str) -> MountUriStatus {
+    if super::uri::classify_uri(uri).kind != super::uri::NetworkUriKind::Mountable {
+        return MountUriStatus::Failed;
+    }
     ensure_gvfsd_fuse_running();
+    let safe_uri = redact_uri_for_log(uri);
     let raw_prefix = uri.split(':').next().unwrap_or_default();
     let prefix = canonical_scheme_or_raw(raw_prefix);
     let before_entries = list_gvfs_entry_names();
@@ -228,6 +250,7 @@ pub fn mount_uri_status(uri: &str) -> MountUriStatus {
 
     let mut cmd = Command::new("gio");
     cmd.arg("mount")
+        .arg("--")
         .arg(uri)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -247,6 +270,7 @@ pub fn mount_uri_status(uri: &str) -> MountUriStatus {
             let mut retry = Command::new("gio");
             retry
                 .arg("mount")
+                .arg("--")
                 .arg(uri)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -267,11 +291,11 @@ pub fn mount_uri_status(uri: &str) -> MountUriStatus {
                 let now = Instant::now();
                 if now.duration_since(*ts) >= Duration::from_secs(300) {
                     let normalized_uri =
-                        normalize_uri_for_compare(uri).unwrap_or_else(|| uri.into());
+                        normalize_uri_for_compare(&safe_uri).unwrap_or_else(|| safe_uri.clone());
                     let gio_match = list_gio_default_location_uris().contains(&normalized_uri);
                     let visible_entries = list_gvfs_entry_names().len();
                     debug_log(&format!(
-                        "mount_uri: gio mount {uri} reported success but mount not visible (normalized={normalized_uri}, prefix={prefix}, gio_default_location_match={gio_match}, gvfs_entries={visible_entries})"
+                        "mount_uri: gio mount {safe_uri} reported success but mount not visible (normalized={normalized_uri}, prefix={prefix}, gio_default_location_match={gio_match}, gvfs_entries={visible_entries})"
                     ));
                     *ts = now;
                 }
@@ -290,13 +314,15 @@ pub fn mount_uri_status(uri: &str) -> MountUriStatus {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             debug_log(&format!(
-                "mount_uri: gio mount {uri} failed: status {:?}, stderr='{}', stdout='{}'",
+                "mount_uri: gio mount {safe_uri} failed: status {:?}, stderr='{}', stdout='{}'",
                 output.status, stderr, stdout
             ));
             MountUriStatus::Failed
         }
         Err(e) => {
-            debug_log(&format!("mount_uri: spawn failed for gio mount {uri}: {e}"));
+            debug_log(&format!(
+                "mount_uri: spawn failed for gio mount {safe_uri}: {e}"
+            ));
             MountUriStatus::Failed
         }
     }

@@ -37,6 +37,7 @@ fn embedded_undo_error(error: &std::io::Error) -> Option<UndoError> {
     None
 }
 
+#[cfg(test)]
 fn map_delete_nofollow_error(path: &Path, error: std::io::Error) -> UndoError {
     if let Some(undo_error) = embedded_undo_error(&error) {
         return undo_error;
@@ -315,7 +316,7 @@ fn unlinkat_nofollow(
     }
 }
 
-#[cfg(all(unix, target_os = "linux"))]
+#[cfg(all(test, unix, target_os = "linux"))]
 fn delete_dir_recursive_at(parent_fd: libc::c_int, name: &CString) -> Result<(), std::io::Error> {
     let child_raw = unsafe {
         libc::openat(
@@ -356,7 +357,7 @@ fn delete_dir_recursive_at(parent_fd: libc::c_int, name: &CString) -> Result<(),
     unlinkat_nofollow(parent_fd, name, libc::AT_REMOVEDIR)
 }
 
-#[cfg(all(unix, target_os = "linux"))]
+#[cfg(all(test, unix, target_os = "linux"))]
 fn delete_nofollow_io(path: &Path) -> Result<(), std::io::Error> {
     let (parent_fd, name) = parent_fd_and_name(path)?;
     let stat = fstatat_nofollow(parent_fd.as_raw_fd(), &name)?;
@@ -371,7 +372,7 @@ fn delete_nofollow_io(path: &Path) -> Result<(), std::io::Error> {
     }
 }
 
-#[cfg(not(all(unix, target_os = "linux")))]
+#[cfg(all(test, not(all(unix, target_os = "linux"))))]
 fn metadata_nofollow_path(path: &Path) -> Result<fs::Metadata, std::io::Error> {
     check_no_symlink_components(path).map_err(std::io::Error::other)?;
     let meta = fs::symlink_metadata(path)?;
@@ -381,7 +382,7 @@ fn metadata_nofollow_path(path: &Path) -> Result<fs::Metadata, std::io::Error> {
     Ok(meta)
 }
 
-#[cfg(not(all(unix, target_os = "linux")))]
+#[cfg(all(test, not(all(unix, target_os = "linux"))))]
 fn delete_dir_recursive_nofollow_path(path: &Path) -> Result<(), std::io::Error> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -396,7 +397,7 @@ fn delete_dir_recursive_nofollow_path(path: &Path) -> Result<(), std::io::Error>
     fs::remove_dir(path)
 }
 
-#[cfg(not(all(unix, target_os = "linux")))]
+#[cfg(all(test, not(all(unix, target_os = "linux"))))]
 fn delete_nofollow_io(path: &Path) -> Result<(), std::io::Error> {
     let meta = metadata_nofollow_path(path)?;
     if meta.is_dir() {
@@ -406,6 +407,7 @@ fn delete_nofollow_io(path: &Path) -> Result<(), std::io::Error> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn delete_entry_nofollow_io(path: &Path) -> UndoResult<()> {
     let _backup_use = super::write_backups(&[path])?;
     delete_nofollow_io(path).map_err(|error| map_delete_nofollow_error(path, error))
@@ -461,11 +463,18 @@ pub(super) fn delete_backup_tree_nofollow(path: &Path) -> Result<(), std::io::Er
         if unsafe { libc::fstat(dir_fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        let stat = unsafe { stat.assume_init() };
         // The opened directory, not the earlier lookup, decides the boundary.
-        if unsafe { stat.assume_init() }.st_dev != dev {
+        if stat.st_dev != dev {
             return Err(std::io::Error::other(
                 "Backup contains another filesystem; retained",
             ));
+        }
+        let mode = stat.st_mode & 0o777;
+        if mode & 0o700 != 0o700 {
+            unsafe {
+                libc::fchmod(dir_fd.as_raw_fd(), mode | 0o700);
+            }
         }
         remove_children(&dir_fd, dev)?;
         unlinkat_nofollow(parent_fd, name, libc::AT_REMOVEDIR)

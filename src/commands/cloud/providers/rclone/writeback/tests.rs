@@ -54,7 +54,7 @@ if 'listremotes' in args:print('Generated:');sys.exit()
 if 'config' in args and 'dump' in args:print((base/'config.json').read_text());sys.exit()
 if 'lsjson' in args:print(json.dumps({'ID':'drive#fileA','Name':'same.txt','Path':'same.txt','Size':8,'IsDir':False}));sys.exit()
 if 'backend' in args:
- i=args.index('backend')
+ i=args.index('--') if '--' in args else args.index('backend')
  if args[i+1]=='copyid':shutil.copyfile(base/(args[i+3]+'.bytes'),args[i+4]);sys.exit()
 if 'copyto' in args:
  i=args.index('copyto');shutil.copyfile(base/'fileA.bytes',args[i+2]);sys.exit()

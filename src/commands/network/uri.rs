@@ -183,29 +183,50 @@ pub(crate) fn resolve_mounted_path_for_uri_in_mounts(
     }
 
     if let Some(uri_host_value) = uri_host(uri) {
-        let strict: Vec<Candidate> = candidates
-            .iter()
-            .filter(|candidate| candidate.host.as_deref() == Some(uri_host_value.as_str()))
-            .cloned()
-            .collect();
-        if !strict.is_empty() {
-            candidates = strict;
+        candidates.retain(|candidate| candidate.host.as_deref() == Some(uri_host_value.as_str()));
+        if candidates.is_empty() {
+            return None;
+        }
+    }
+
+    if let Some(uri_user_value) = uri_username(uri) {
+        candidates.retain(|candidate| {
+            candidate
+                .params
+                .get("user")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref()
+                == Some(uri_user_value.as_str())
+        });
+        if candidates.is_empty() {
+            return None;
+        }
+    }
+
+    if let Some(uri_port_value) = uri_port(uri) {
+        let default_port = default_port_for_scheme(scheme);
+        candidates.retain(|candidate| {
+            let candidate_port = candidate
+                .params
+                .get("port")
+                .and_then(|value| value.trim().parse::<u16>().ok())
+                .or(default_port);
+            candidate_port == Some(uri_port_value)
+        });
+        if candidates.is_empty() {
+            return None;
         }
     }
 
     if let Some(first_segment) = uri_first_segment(uri) {
         if scheme == "smb" || scheme == "afp" {
             let key = if scheme == "smb" { "share" } else { "volume" };
-            let by_segment: Vec<Candidate> = candidates
-                .iter()
-                .filter(|candidate| {
-                    normalize_segment(candidate.params.get(key).map(String::as_str).unwrap_or(""))
-                        == first_segment
-                })
-                .cloned()
-                .collect();
-            if !by_segment.is_empty() {
-                candidates = by_segment;
+            candidates.retain(|candidate| {
+                normalize_segment(candidate.params.get(key).map(String::as_str).unwrap_or(""))
+                    == first_segment
+            });
+            if candidates.is_empty() {
+                return None;
             }
         }
     }
@@ -213,17 +234,12 @@ pub(crate) fn resolve_mounted_path_for_uri_in_mounts(
     if scheme == "nfs" || scheme == "dav" || scheme == "davs" {
         let target_path = normalize_path_for_compare(&uri_path(uri));
         let key = if scheme == "nfs" { "share" } else { "prefix" };
-        let by_path: Vec<Candidate> = candidates
-            .iter()
-            .filter(|candidate| {
-                normalize_path_for_compare(
-                    candidate.params.get(key).map(String::as_str).unwrap_or(""),
-                ) == target_path
-            })
-            .cloned()
-            .collect();
-        if !by_path.is_empty() {
-            candidates = by_path;
+        candidates.retain(|candidate| {
+            normalize_path_for_compare(candidate.params.get(key).map(String::as_str).unwrap_or(""))
+                == target_path
+        });
+        if candidates.is_empty() {
+            return None;
         }
     }
 
@@ -239,8 +255,8 @@ pub fn classify_network_uri(uri: String) -> NetworkUriClassification {
 }
 
 #[tauri::command]
-pub fn resolve_mounted_path_for_uri(uri: String) -> ApiResult<Option<String>> {
-    map_api_result((|| -> NetworkResult<Option<String>> {
+pub async fn resolve_mounted_path_for_uri(uri: String) -> ApiResult<Option<String>> {
+    let result = tauri::async_runtime::spawn_blocking(move || -> NetworkResult<Option<String>> {
         #[cfg(target_os = "linux")]
         if classify_uri(&uri).kind == NetworkUriKind::Mountable
             && classify_uri(&uri).scheme.as_deref() != Some("mtp")
@@ -253,7 +269,16 @@ pub fn resolve_mounted_path_for_uri(uri: String) -> ApiResult<Option<String>> {
         }
         let mounts = mounts::list_mounts_sync()?;
         Ok(resolve_mounted_path_for_uri_in_mounts(&uri, &mounts))
-    })())
+    })
+    .await
+    .map_err(|error| {
+        super::error::NetworkError::new(
+            super::error::NetworkErrorCode::TaskFailed,
+            format!("mount resolution task failed: {error}"),
+        )
+    })
+    .and_then(|inner| inner);
+    map_api_result(result)
 }
 
 fn is_uri_like(value: &str) -> bool {
@@ -336,6 +361,53 @@ fn normalize_host(value: &str) -> String {
             .unwrap_or_default();
     }
     trimmed.to_ascii_lowercase()
+}
+
+fn default_port_for_scheme(scheme: &str) -> Option<u16> {
+    match scheme {
+        "sftp" => Some(22),
+        "ftp" => Some(21),
+        "ftps" => Some(990),
+        "smb" => Some(445),
+        "nfs" => Some(2049),
+        "dav" => Some(80),
+        "davs" => Some(443),
+        "afp" => Some(548),
+        _ => None,
+    }
+}
+
+fn uri_username(value: &str) -> Option<String> {
+    let (_, remainder) = value.split_once("://")?;
+    let authority = remainder.split('/').next()?.trim();
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    let raw_user = userinfo.split_once(':').map(|(u, _)| u).unwrap_or(userinfo);
+    let user = safe_percent_decode(raw_user).trim().to_ascii_lowercase();
+    if user.is_empty() {
+        None
+    } else {
+        Some(user)
+    }
+}
+
+fn uri_port(value: &str) -> Option<u16> {
+    let (_, remainder) = value.split_once("://")?;
+    let authority = remainder.split('/').next()?.trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority)
+        .trim();
+    if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        let port = host_port[(end + 1)..].trim().strip_prefix(':')?;
+        return port.trim().parse::<u16>().ok();
+    }
+    if host_port.matches(':').count() == 1 {
+        let (_, port) = host_port.split_once(':')?;
+        return port.trim().parse::<u16>().ok();
+    }
+    None
 }
 
 fn uri_host(value: &str) -> Option<String> {
@@ -580,6 +652,24 @@ mod tests {
         assert_eq!(
             resolved.as_deref(),
             Some("/run/user/1000/gvfs/smb-share:server=nas-b.local,share=files")
+        );
+
+        // Must never silently resolve to an unrelated host, share, user, or port.
+        assert_eq!(
+            resolve_mounted_path_for_uri_in_mounts("smb://nas-c.local/files", &mounts),
+            None
+        );
+        assert_eq!(
+            resolve_mounted_path_for_uri_in_mounts("smb://nas-b.local/other", &mounts),
+            None
+        );
+        assert_eq!(
+            resolve_mounted_path_for_uri_in_mounts("smb://alice@nas-b.local/files", &mounts),
+            None
+        );
+        assert_eq!(
+            resolve_mounted_path_for_uri_in_mounts("smb://nas-b.local:4445/files", &mounts),
+            None
         );
     }
 }

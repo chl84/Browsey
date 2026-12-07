@@ -24,15 +24,40 @@ pub use monitor::cloud_writeback_statuses;
 pub(crate) use monitor::{start_cloud_writeback, stop_cloud_writeback};
 pub(super) use sync::enable_for_open;
 pub use sync::{save_cloud_working_copy, set_cloud_working_copy_auto_save};
+pub(super) struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(super) fn register_open_copy(
     app: &tauri::AppHandle,
     copy: &mut CloudWorkingCopy,
 ) -> CloudCommandResult<()> {
     if let Err(error) = monitor::register(app, copy) {
-        copy.auto_save = false;
-        copy.save_status = CloudSaveStatus::Error;
-        copy.save_message = Some(error.message().into());
-        sync::persist(&root()?, copy)?;
+        let message = error.message().to_owned();
+        let base = root()?;
+        let updated = sync::with_copy_lock(&copy.id, || {
+            let mut latest = load_manifest_at(&base, &copy.id, false)?;
+            latest.auto_save = false;
+            latest.save_status = CloudSaveStatus::Error;
+            latest.save_message = Some(message.clone());
+            sync::persist(&base, &latest)?;
+            Ok(latest)
+        })?;
+        *copy = updated;
         monitor::callback(app)(copy, 0, 0, false);
     }
     Ok(())
@@ -456,24 +481,45 @@ fn upload_at_with_phase(
         entry.size != copy.original_size || entry.modified != copy.original_modified
     });
     if !source_changed {
-        let check_dir = operation_dir_at(base, "source-check")?;
-        let check_file = check_dir.join("source");
+        let check_dir = TempDirGuard::new(operation_dir_at(base, "source-check")?);
+        let check_file = check_dir.path().join("source");
         provider.download_file(&source, &check_file, token)?;
         private_permissions(&check_file, false)?;
         source_changed = hash_file(&check_file)? != copy.original_hash;
     }
     // Stop other writers before invoking: upload a frozen private snapshot,
-    // never the live file held open by an editor.
-    let snapshot = create_at(
-        base,
-        &source,
-        Path::new(&copy.local_path),
-        copy.original_size,
-        copy.original_modified.clone(),
-    )?;
-    let destination = save_as_new_path(&source, &snapshot.id)?;
+    // never the live file held open by an editor. Stage in a temporary
+    // operation dir instead of creating a duplicate working-copy session.
+    static UPLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let upload_id = format!("{:x}-{stamp:x}-{seq:x}", std::process::id());
+    let snapshot_dir = TempDirGuard::new(operation_dir_at(base, "upload-snapshot")?);
+    let snapshot_file = snapshot_dir.path().join("payload");
+    let source_path = Path::new(&copy.local_path);
+    let source_hash = hash_file(source_path)?;
+    let mut input = crate::fs_utils::open_regular_file_nofollow(source_path).map_err(io_error)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&snapshot_file)
+        .map_err(io_error)?;
+    private_permissions(&snapshot_file, false)?;
+    io::copy(&mut input, &mut output).map_err(io_error)?;
+    output.sync_all().map_err(io_error)?;
+    let copied_hash = hash_file(&snapshot_file)?;
+    if copied_hash != source_hash || hash_file(source_path)? != source_hash {
+        return Err(CloudCommandError::new(
+            CloudCommandErrorCode::TaskFailed,
+            "The local source changed while preparing an upload snapshot. Close other writers and retry.",
+        ));
+    }
+    let destination = save_as_new_path(&source, &upload_id)?;
     uploading();
-    let result = provider.upload_new_file(Path::new(&snapshot.local_path), &destination, token);
+    let result = provider.upload_new_file(&snapshot_file, &destination, token);
     super::invalidate_cloud_write_paths(std::slice::from_ref(&destination));
     result?;
     copy.uploaded_path = Some(destination.to_string());
@@ -515,8 +561,8 @@ async fn create_cloud_file_impl(
     let token = guard.as_ref().map(|guard| guard.token());
     let result = tauri::async_runtime::spawn_blocking(move || {
         super::limits::with_cloud_remote_permits(vec![path.remote().to_owned()], || {
-            let stage = operation_dir("new-file")?;
-            let local = stage.join("empty");
+            let stage = TempDirGuard::new(operation_dir("new-file")?);
+            let local = stage.path().join("empty");
             let file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

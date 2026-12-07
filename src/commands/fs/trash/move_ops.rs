@@ -147,9 +147,10 @@ fn history_action<B: TrashBackend>(
         } else {
             finish_stage(staged, &prep.src);
         }
-        Action::Move {
+        Action::Trash {
             from: prep.src.clone(),
-            to: trash_item_path(item),
+            item_id: item.id.clone(),
+            payload: trash_item_path(item),
         }
     } else {
         Action::PendingTrash {
@@ -164,7 +165,7 @@ pub(crate) fn resolve_pending_trash(
     from: &std::path::Path,
     staged: &std::path::Path,
     excluded_ids: &[OsString],
-) -> crate::undo::UndoResult<PathBuf> {
+) -> crate::undo::UndoResult<(OsString, PathBuf)> {
     resolve_pending_trash_with_backend(from, staged, &SystemTrashBackend, excluded_ids)
 }
 
@@ -173,7 +174,7 @@ pub(super) fn resolve_pending_trash_with_backend<B: TrashBackend>(
     staged: &std::path::Path,
     backend: &B,
     excluded_ids: &[OsString],
-) -> crate::undo::UndoResult<PathBuf> {
+) -> crate::undo::UndoResult<(OsString, PathBuf)> {
     let items = catalog(backend.list_items().map_err(|error| {
         crate::undo::UndoError::new(crate::undo::UndoErrorCode::IoError, error.message())
     })?);
@@ -183,7 +184,98 @@ pub(super) fn resolve_pending_trash_with_backend<B: TrashBackend>(
         crate::undo::UndoError::new(crate::undo::UndoErrorCode::IoError, error.message())
     })?;
     finish_stage(staged, from);
-    Ok(trash_item_path(item))
+    Ok((item.id.clone(), trash_item_path(item)))
+}
+
+pub(crate) fn restore_trashed_for_undo(
+    from: &std::path::Path,
+    item_id: &std::ffi::OsStr,
+    payload: &std::path::Path,
+) -> crate::undo::UndoResult<()> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let info = PathBuf::from(item_id);
+        crate::fs_utils::check_no_symlink_components(&info)
+            .map_err(crate::undo::UndoError::from)?;
+        let identity = crate::fs_utils::FileIdentity::capture(&info).ok_or_else(|| {
+            crate::undo::UndoError::not_found(format!(
+                "Trash entry for {} is no longer in the Wastebasket",
+                from.display()
+            ))
+        })?;
+        crate::undo::move_with_fallback(payload, from)?;
+        if !identity.matches(&info) {
+            return Err(crate::undo::UndoError::new(
+                crate::undo::UndoErrorCode::IoError,
+                "Source restored, but trash metadata changed; refresh Wastebasket",
+            ));
+        }
+        std::fs::remove_file(&info).map_err(|error| {
+            crate::undo::UndoError::from_io_error(
+                "Source restored, but trash metadata cleanup failed",
+                error,
+            )
+        })?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = payload;
+        restore_trashed_for_undo_with_backend(from, item_id, &SystemTrashBackend)
+    }
+}
+
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+pub(super) fn restore_trashed_for_undo_with_backend<B: TrashBackend>(
+    from: &std::path::Path,
+    item_id: &std::ffi::OsStr,
+    backend: &B,
+) -> crate::undo::UndoResult<()> {
+    let items = backend.list_items().map_err(|error| {
+        crate::undo::UndoError::new(crate::undo::UndoErrorCode::IoError, error.message())
+    })?;
+    let item = items
+        .iter()
+        .find(|entry| entry.id == item_id)
+        .ok_or_else(|| {
+            crate::undo::UndoError::not_found(format!(
+                "Trash entry for {} is no longer in the Wastebasket",
+                from.display()
+            ))
+        })?;
+    backend.restore_item(item, from).map_err(|error| {
+        crate::undo::UndoError::new(crate::undo::UndoErrorCode::IoError, error.message())
+    })
+}
+
+pub(crate) fn retrash_for_redo(
+    from: &std::path::Path,
+) -> crate::undo::UndoResult<(OsString, PathBuf)> {
+    retrash_for_redo_with_backend(from, &SystemTrashBackend)
+}
+
+pub(super) fn retrash_for_redo_with_backend<B: TrashBackend>(
+    from: &std::path::Path,
+    backend: &B,
+) -> crate::undo::UndoResult<(OsString, PathBuf)> {
+    let existing = catalog(backend.list_items().unwrap_or_default());
+    let excluded_ids = previous_ids(&existing, from);
+    backend.delete_path(from).map_err(|error| {
+        crate::undo::UndoError::new(crate::undo::UndoErrorCode::IoError, error.message())
+    })?;
+    let items = catalog(backend.list_items().map_err(|error| {
+        crate::undo::UndoError::new(crate::undo::UndoErrorCode::IoError, error.message())
+    })?);
+    let item = find_item(&items, from, &excluded_ids).ok_or_else(|| {
+        crate::undo::UndoError::new(
+            crate::undo::UndoErrorCode::IoError,
+            format!(
+                "Moved {} to Wastebasket, but could not locate its new trash entry",
+                from.display()
+            ),
+        )
+    })?;
+    Ok((item.id.clone(), trash_item_path(item)))
 }
 
 fn rollback_prepared_trash<B: TrashBackend>(

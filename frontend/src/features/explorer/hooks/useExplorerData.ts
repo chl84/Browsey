@@ -26,10 +26,18 @@ type Options = {
 }
 
 export const useExplorerData = (options: Options = {}) => {
+  let loadDirForHistory: ((path: string, opts: { recordHistory: boolean }) => Promise<void>) | null = null
   const explorer = createExplorerState({
     onEntriesChanged: options.onEntriesChanged,
     onCurrentChange: options.onCurrentChange,
     onOpenEntry: options.onOpenEntry,
+    onNavigateDir: async (path, opts) => {
+      if (loadDirForHistory) {
+        await loadDirForHistory(path, opts)
+      } else {
+        await explorer.load(path, opts)
+      }
+    },
   })
 
   const {
@@ -456,6 +464,8 @@ export const useExplorerData = (options: Options = {}) => {
       }
     }
   }
+
+  loadDirForHistory = (path, opts) => loadUserNav(path, opts)
 
   return {
     ...explorer,

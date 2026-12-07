@@ -8,6 +8,7 @@ use crate::{
     commands::search::query::{matches_query, parse_query, simple_name_contains_needle_lc},
     db,
     entry::{normalize_key_for_db, FsEntry},
+    fs_utils::FileIdentity,
     runtime_lifecycle,
     tasks::CancelState,
 };
@@ -214,8 +215,11 @@ fn scan_search(
     mut cancelled: impl FnMut() -> bool,
     mut send: impl FnMut(Vec<FsEntry>, bool, Option<String>, Option<String>, Option<ListingFacets>),
 ) {
+    let mut visited_dirs: HashSet<FileIdentity> = HashSet::new();
+    if let Some(root_id) = FileIdentity::capture(&target) {
+        visited_dirs.insert(root_id);
+    }
     let mut stack = vec![target];
-    let mut seen: HashSet<String> = HashSet::new();
     let mut batch: Vec<FsEntry> = Vec::with_capacity(SEARCH_BATCH_SIZE);
     let mut facets = ListingFacetBuilder::default();
 
@@ -270,34 +274,41 @@ fn scan_search(
                 let name_lc = entry.file_name().to_string_lossy().to_lowercase();
                 if !name_lc.contains(needle_lc) {
                     if is_dir && !is_link {
-                        stack.push(path);
+                        let should_push = FileIdentity::capture(&path)
+                            .map(|id| visited_dirs.insert(id))
+                            .unwrap_or(true);
+                        if should_push {
+                            stack.push(path);
+                        }
                     }
                     continue;
                 }
             }
-            {
-                let meta = match std::fs::symlink_metadata(&path) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let key = path.to_string_lossy().to_string();
-                if seen.insert(key) {
-                    let mut item = crate::entry::build_entry(&path, &meta, is_link, false);
-                    if star_set.contains(&normalize_key_for_db(&path)) {
-                        item.starred = true;
-                    }
-                    if matches_query(&item, parsed_query) {
-                        facets.add(&item);
-                        batch.push(item);
-                        if batch.len() >= SEARCH_BATCH_SIZE {
-                            send(std::mem::take(&mut batch), false, None, None, None);
-                        }
-                    }
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let mut item = crate::entry::build_entry(&path, &meta, is_link, false);
+            if star_set.contains(&normalize_key_for_db(&path)) {
+                item.starred = true;
+            }
+            if matches_query(&item, parsed_query) {
+                facets.add(&item);
+                batch.push(item);
+                if batch.len() >= SEARCH_BATCH_SIZE {
+                    send(std::mem::take(&mut batch), false, None, None, None);
                 }
             }
 
             if is_dir && !is_link {
-                stack.push(path);
+                #[cfg(unix)]
+                let dir_id = FileIdentity::from_metadata(&meta);
+                #[cfg(not(unix))]
+                let dir_id = FileIdentity::capture(&path);
+                let should_push = dir_id.map(|id| visited_dirs.insert(id)).unwrap_or(true);
+                if should_push {
+                    stack.push(path);
+                }
             }
         }
     }

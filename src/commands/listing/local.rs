@@ -120,7 +120,12 @@ fn read_dir_resilient(target: &Path) -> Result<fs::ReadDir, std::io::Error> {
     fs::read_dir(target)
 }
 
-fn stub_entry(path: &Path, file_type: Option<fs::FileType>, starred: bool) -> FsEntry {
+fn stub_entry_with(
+    path: &Path,
+    file_type: Option<fs::FileType>,
+    starred: bool,
+    network: bool,
+) -> FsEntry {
     let is_link = file_type
         .as_ref()
         .map(|ft| ft.is_symlink())
@@ -169,11 +174,15 @@ fn stub_entry(path: &Path, file_type: Option<fs::FileType>, starred: bool) -> Fs
             .and_then(|n| n.to_str())
             .map(|n| n.starts_with('.'))
             .unwrap_or(false),
-        network: is_network_location(path),
+        network,
         read_only: false,
         read_denied: false,
         capabilities: None,
     }
+}
+
+fn stub_entry(path: &Path, file_type: Option<fs::FileType>, starred: bool) -> FsEntry {
+    stub_entry_with(path, file_type, starred, is_network_location(path))
 }
 
 fn spawn_meta_refresh(
@@ -259,6 +268,18 @@ fn collect_directory(
     star_set: &HashSet<String>,
     sort: Option<SortSpec>,
 ) -> ListingResult<(DirListing, PendingMetadata)> {
+    collect_directory_with(target, star_set, sort, is_network_location)
+}
+
+fn collect_directory_with<F>(
+    target: &Path,
+    star_set: &HashSet<String>,
+    sort: Option<SortSpec>,
+    is_network: F,
+) -> ListingResult<(DirListing, PendingMetadata)>
+where
+    F: Fn(&Path) -> bool,
+{
     let mut entries = Vec::new();
     let mut pending_meta = Vec::new();
     let mut pending_seen: HashSet<PathBuf> = HashSet::new();
@@ -298,7 +319,7 @@ fn collect_directory(
         let key = normalize_key_for_db(&path);
         let starred = star_set.contains(&key);
         let file_type = entry.file_type().ok();
-        if is_network_location(&path) {
+        if is_network(&path) {
             if let Some(cached) = get_cached_meta(&path, META_CACHE_TTL) {
                 entries.push(crate::commands::fs::entry_from_cached(
                     &path, &cached, starred,
@@ -308,7 +329,7 @@ fn collect_directory(
             if pending_seen.insert(path.clone()) {
                 pending_meta.push((path.clone(), file_type, starred));
             }
-            entries.push(stub_entry(&path, file_type, starred));
+            entries.push(stub_entry_with(&path, file_type, starred, true));
             continue;
         }
         let meta = match fs::symlink_metadata(&path) {

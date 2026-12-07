@@ -1,15 +1,23 @@
 use crate::entry::normalize_key_for_db;
+use crate::fs_utils::FileIdentity;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod error;
 
 pub use error::{DbError, DbErrorCode, DbResult};
 
 const MAX_RECENT: i64 = 50;
+const DB_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+fn initialized_db_paths() -> &'static Mutex<HashMap<PathBuf, Option<FileIdentity>>> {
+    static INITIALIZED: OnceLock<Mutex<HashMap<PathBuf, Option<FileIdentity>>>> = OnceLock::new();
+    INITIALIZED.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn map_db_io(
     fallback: DbErrorCode,
@@ -119,12 +127,35 @@ fn normalize_starred_paths(conn: &mut Connection) -> DbResult<()> {
 
 pub fn open() -> DbResult<Connection> {
     let path = db_path()?;
-    let mut conn = Connection::open(path)
+    let mut conn = Connection::open(&path)
         .map_err(map_db_sqlite(DbErrorCode::OpenFailed, || {
             "Failed to open db".to_string()
         }))?;
-    ensure_schema(&conn)?;
-    normalize_starred_paths(&mut conn)?;
+    conn.busy_timeout(DB_BUSY_TIMEOUT)
+        .map_err(map_db_sqlite(DbErrorCode::OpenFailed, || {
+            "Failed to configure db busy timeout".to_string()
+        }))?;
+    // Per-connection synchronous setting; ignore failures on read-only handles.
+    let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
+
+    let current_id = FileIdentity::capture(&path);
+    let already_initialized = initialized_db_paths()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&path).cloned())
+        .is_some_and(|recorded| recorded.is_some() && recorded == current_id);
+
+    if !already_initialized {
+        // WAL enables concurrent readers and writers across Browsey windows/tasks.
+        // Ignore failures when opening a read-only database.
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL;");
+        ensure_schema(&conn)?;
+        normalize_starred_paths(&mut conn)?;
+        if let Ok(mut guard) = initialized_db_paths().lock() {
+            let final_id = FileIdentity::capture(&path);
+            guard.insert(path, final_id);
+        }
+    }
     Ok(conn)
 }
 

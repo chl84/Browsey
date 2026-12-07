@@ -4,23 +4,59 @@ use super::{
 use blake3::Hasher;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 #[cfg(not(test))]
 const MATERIALIZE_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 #[cfg(test)]
 const MATERIALIZE_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
+const MATERIALIZE_CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
 
 type MaterializeWaiters = Vec<mpsc::Sender<CloudCommandResult<PathBuf>>>;
 static MATERIALIZE_INFLIGHT: once_cell::sync::Lazy<Mutex<HashMap<String, MaterializeWaiters>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
+struct InflightLeaderGuard<'a> {
+    key: &'a str,
+    completed: bool,
+}
+
+impl<'a> InflightLeaderGuard<'a> {
+    fn new(key: &'a str) -> Self {
+        Self {
+            key,
+            completed: false,
+        }
+    }
+
+    fn finish(mut self, result: CloudCommandResult<PathBuf>) {
+        self.completed = true;
+        notify_materialize_waiters(self.key, result);
+    }
+}
+
+impl Drop for InflightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            notify_materialize_waiters(
+                self.key,
+                Err(CloudCommandError::new(
+                    CloudCommandErrorCode::TaskFailed,
+                    "Cloud file materialization task aborted unexpectedly",
+                )),
+            );
+        }
+    }
+}
+
 pub(super) fn materialize_with_inflight_dedupe<F>(
     path: &crate::commands::cloud::path::CloudPath,
     snapshot: &CloudMaterializeSnapshot,
+    cancel: Option<&AtomicBool>,
     do_materialize: F,
 ) -> CloudCommandResult<PathBuf>
 where
@@ -28,10 +64,11 @@ where
 {
     let key = materialize_inflight_key(path, snapshot.size, snapshot.modified.as_deref());
     if let Some(rx) = register_materialize_waiter(&key) {
-        return wait_for_materialize_result(path, &key, rx);
+        return wait_for_materialize_result(path, &key, rx, cancel);
     }
+    let guard = InflightLeaderGuard::new(&key);
     let result = do_materialize();
-    notify_materialize_waiters(&key, result.clone());
+    guard.finish(result.clone());
     result
 }
 
@@ -68,7 +105,7 @@ pub(super) fn register_materialize_waiter(
 ) -> Option<mpsc::Receiver<CloudCommandResult<PathBuf>>> {
     let mut inflight = MATERIALIZE_INFLIGHT
         .lock()
-        .expect("materialize inflight mutex poisoned");
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(waiters) = inflight.get_mut(key) {
         let (tx, rx) = mpsc::channel();
         waiters.push(tx);
@@ -82,10 +119,18 @@ pub(super) fn wait_for_materialize_result(
     path: &crate::commands::cloud::path::CloudPath,
     key: &str,
     rx: mpsc::Receiver<CloudCommandResult<PathBuf>>,
+    cancel: Option<&AtomicBool>,
 ) -> CloudCommandResult<PathBuf> {
-    match rx.recv_timeout(MATERIALIZE_WAIT_TIMEOUT) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
+    let deadline = Instant::now() + MATERIALIZE_WAIT_TIMEOUT;
+    loop {
+        if cancel.is_some_and(|token| token.load(Ordering::Relaxed)) {
+            return Err(CloudCommandError::new(
+                CloudCommandErrorCode::Cancelled,
+                "Cloud file materialization cancelled",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             debug!(
                 op = "cloud_materialize_wait",
                 key,
@@ -93,15 +138,22 @@ pub(super) fn wait_for_materialize_result(
                 timeout_ms = MATERIALIZE_WAIT_TIMEOUT.as_millis() as u64,
                 "cloud materialization waiter timed out"
             );
-            Err(CloudCommandError::new(
+            return Err(CloudCommandError::new(
                 CloudCommandErrorCode::Timeout,
                 "Cloud materialization wait timed out",
-            ))
+            ));
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(CloudCommandError::new(
-            CloudCommandErrorCode::TaskFailed,
-            "Cloud file materialization task was cancelled",
-        )),
+        let slice = remaining.min(MATERIALIZE_CANCEL_POLL_SLICE);
+        match rx.recv_timeout(slice) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(CloudCommandError::new(
+                    CloudCommandErrorCode::TaskFailed,
+                    "Cloud file materialization task was cancelled",
+                ))
+            }
+        }
     }
 }
 
@@ -109,7 +161,7 @@ pub(super) fn notify_materialize_waiters(key: &str, result: CloudCommandResult<P
     let waiters = {
         let mut inflight = MATERIALIZE_INFLIGHT
             .lock()
-            .expect("materialize inflight mutex poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         inflight.remove(key)
     };
     if let Some(waiters) = waiters {

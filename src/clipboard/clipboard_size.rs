@@ -14,7 +14,7 @@ pub(super) fn estimate_total_size(
             return Err(ClipboardError::cancelled());
         }
         #[cfg(not(target_os = "windows"))]
-        if root.to_string_lossy().contains("/gvfs/") {
+        if crate::fs_utils::is_gvfs_mount_path(root) {
             match super::gio_copy::estimate_size(root, &abort) {
                 Ok(Some(size)) => {
                     let Some(sum) = total.checked_add(size) else {

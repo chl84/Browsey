@@ -37,6 +37,8 @@ pub fn render_video_thumbnail(
         .arg("-v")
         .arg("error")
         .arg("-hide_banner")
+        .arg("-protocol_whitelist")
+        .arg("file")
         .arg("-ss")
         .arg("1.5")
         .arg("-i")

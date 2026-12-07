@@ -15,6 +15,7 @@ type Deps = {
   getCurrentPath: () => string
   confirmDeleteEnabled: () => boolean
   confirmDelete: (entries: Entry[], mode?: DeleteConfirmMode) => void
+  isDeletionBusy?: () => boolean
   reloadCurrent: () => Promise<void>
   showToast: (message: string, durationMs?: number) => void
   isWindows?: () => boolean
@@ -47,14 +48,15 @@ export const createSelectionActions = (deps: Deps) => {
   }
 
   const remove = async (entries: Entry[], permanent: boolean, alwaysConfirm = false, trashOnly = false) => {
-    if ((!trashOnly && currentView() === 'network') || entries.length === 0 || deleting) return false
+    if ((!trashOnly && currentView() === 'network') || entries.length === 0 || deleting || deps.isDeletionBusy?.()) return false
     // Drop sources carry real storage paths, independent of the view currently
     // open. A drop while browsing Wastebasket must never become a purge.
     const inTrash = !trashOnly && currentView() === 'trash'
+    const effectivePermanent = permanent || inTrash
     const windows = deps.isWindows?.() ??
       (typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('windows'))
-    if ((!trashOnly && !permanent && mustUsePermanentDelete(entries, false, inTrash, windows)) ||
-      (permanent && (alwaysConfirm || confirmDeleteEnabled()))) {
+    if ((!trashOnly && !effectivePermanent && mustUsePermanentDelete(entries, false, inTrash, windows)) ||
+      (effectivePermanent && (alwaysConfirm || confirmDeleteEnabled()))) {
       confirmDelete(entries, inTrash ? 'trash' : 'default')
       return true
     }
@@ -80,8 +82,8 @@ export const createSelectionActions = (deps: Deps) => {
         await moveToTrashMany(paths, event)
       }
       completed = true
-      if (cloud && !permanent) showToast('Moved to cloud trash. Restore items from the provider website.')
-      else if (permanent) showToast('Deleted')
+      if (cloud && !effectivePermanent) showToast('Moved to cloud trash. Restore items from the provider website.')
+      else if (effectivePermanent) showToast('Deleted')
       const refresh = async () => {
         if (!isSameLocation()) return
         try {
@@ -131,6 +133,7 @@ export const createSelectionActions = (deps: Deps) => {
     // This action can never purge the Wastebasket or offer permanent deletion.
     trashDropped: (paths: string[]) => remove(paths.map(path => ({ path, name: path, kind: 'file', iconId: 0 })), false, false, true),
     deletePermanently: (entries: Entry[], alwaysConfirm = false) => remove(entries, true, alwaysConfirm),
+    isDeleting: () => deleting,
   }
 }
 
