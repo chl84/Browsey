@@ -917,7 +917,7 @@ capabilities/default.json`,
           "Add `/usr/bin/folio` (Omarchy Files) support alongside Nautilus as the external file-manager drop target in the isolated native drag test harness.",
           "Offer a password retry when a wrong password passes the one-byte ZipCrypto check of a legacy encrypted ZIP entry and the decompressor then rejects the data. Report it as an incorrect password or damaged archive instead of a generic extraction failure. Stabilize this test and the Terminal=true launch test, which could read the fake terminal's arguments before they were written.",
         ],
-        note: 'See CHANGELOG.md and docs/releases/1.0.8.md for full changes. Release preparation does not confirm testing or publication; review validation evidence before publishing.',
+        note: 'RPM, DEB and SHA256SUMS are published on GitHub. See CHANGELOG.md and docs/releases/1.0.8.md for full changes, validation evidence and remaining platform acceptance checks.',
       },
       {
         id: 'v1-0-7',
