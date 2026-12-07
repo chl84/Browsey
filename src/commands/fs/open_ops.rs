@@ -15,8 +15,7 @@ const OPEN_TIMEOUT_GVFS: Duration = Duration::from_secs(8);
 
 #[cfg(not(target_os = "windows"))]
 fn is_gvfs_path(path: &std::path::Path) -> bool {
-    let s = path.to_string_lossy();
-    s.contains("/gvfs/") || s.contains("\\gvfs\\")
+    crate::fs_utils::is_gvfs_mount_path(path)
 }
 
 fn map_db_open_error(error: crate::db::DbError) -> FsError {

@@ -49,7 +49,7 @@ fn format_sequence(index: usize, payload: &AdvancedRenamePayload) -> String {
             left_pad_zeros(&value.to_string(), pad)
         }
         SequenceMode::Alpha => {
-            let alpha_index = (value - 1).max(0);
+            let alpha_index = value.saturating_sub(1).max(0);
             to_alpha(alpha_index)
         }
     }

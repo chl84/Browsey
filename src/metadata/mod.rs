@@ -15,6 +15,9 @@ fn classify_kind(path: &Path, meta: &fs::Metadata) -> String {
     if meta.is_dir() {
         return "directory".to_string();
     }
+    if !meta.is_file() {
+        return "special".to_string();
+    }
 
     let ext = path
         .extension()

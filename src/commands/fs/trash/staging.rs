@@ -23,6 +23,82 @@ use tracing::warn;
 pub(super) struct TrashStageJournalEntry {
     pub(super) staged: PathBuf,
     pub(super) original: PathBuf,
+    pub(super) owner_pid: Option<u32>,
+}
+
+#[cfg(unix)]
+fn acquire_journal_file_lock(journal_path: &Path) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(parent) = journal_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let lock_path = journal_path.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc == 0 {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn ensure_process_session_lock(journal_path: &Path) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    static SESSION_LOCK: OnceLock<Mutex<Option<(PathBuf, std::fs::File)>>> = OnceLock::new();
+    let parent = journal_path.parent()?;
+    let pid = std::process::id();
+    let lock_path = parent.join(format!("trash-stage-session-{pid}.lock"));
+    let mut slot = SESSION_LOCK.get_or_init(|| Mutex::new(None)).lock().ok()?;
+    if let Some((existing_path, _)) = slot.as_ref() {
+        if existing_path == &lock_path {
+            return Some(pid);
+        }
+    }
+    let _ = std::fs::create_dir_all(parent);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        *slot = Some((lock_path, file));
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn is_other_process_session_alive(journal_path: &Path, pid: u32) -> bool {
+    use std::os::unix::io::AsRawFd;
+    if pid == std::process::id() {
+        return false;
+    }
+    let Some(parent) = journal_path.parent() else {
+        return false;
+    };
+    let lock_path = parent.join(format!("trash-stage-session-{pid}.lock"));
+    let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        // Lock acquired -> owning process is gone; clean up stale session lock file.
+        let _ = std::fs::remove_file(&lock_path);
+        false
+    } else {
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -242,7 +318,7 @@ pub(super) fn load_trash_stage_journal_entries_at(
         if line.trim().is_empty() {
             continue;
         }
-        let mut parts = line.splitn(2, '\t');
+        let mut parts = line.splitn(3, '\t');
         let staged_enc = match parts.next() {
             Some(v) if !v.is_empty() => v,
             _ => {
@@ -263,6 +339,9 @@ pub(super) fn load_trash_stage_journal_entries_at(
                 continue;
             }
         };
+        let owner_pid = parts
+            .next()
+            .and_then(|raw| raw.trim().parse::<u32>().ok());
 
         let staged = match decode_percent_encoded_unix_path(staged_enc) {
             Ok(path) => path,
@@ -286,15 +365,14 @@ pub(super) fn load_trash_stage_journal_entries_at(
                 continue;
             }
         };
-        entries.push(TrashStageJournalEntry { staged, original });
+        entries.push(TrashStageJournalEntry {
+            staged,
+            original,
+            owner_pid,
+        });
     }
 
     Ok(entries)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn load_trash_stage_journal_entries() -> FsResult<Vec<TrashStageJournalEntry>> {
-    load_trash_stage_journal_entries_at(&trash_stage_journal_path())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -333,10 +411,18 @@ pub(super) fn store_trash_stage_journal_entries_at(
         content.push_str(&encode_trash_info_path(&entry.staged));
         content.push('\t');
         content.push_str(&encode_trash_info_path(&entry.original));
+        if let Some(pid) = entry.owner_pid {
+            let _ = write!(&mut content, "\t{pid}");
+        }
         content.push('\n');
     }
 
-    let tmp_path = path.with_extension("tsv.tmp");
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let tmp_path = path.with_file_name(format!("trash-stage-journal.{pid}.{seed}.tmp"));
     std::fs::write(&tmp_path, content).map_err(|error| {
         FsError::from_io_error(
             FsErrorCode::TrashFailed,
@@ -348,17 +434,13 @@ pub(super) fn store_trash_stage_journal_entries_at(
         )
     })?;
     std::fs::rename(&tmp_path, path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp_path);
         FsError::from_io_error(
             FsErrorCode::TrashFailed,
             &format!("Failed to finalize trash stage journal {}", path.display()),
             error,
         )
     })
-}
-
-#[cfg(not(target_os = "windows"))]
-fn store_trash_stage_journal_entries(entries: &[TrashStageJournalEntry]) -> FsResult<()> {
-    store_trash_stage_journal_entries_at(&trash_stage_journal_path(), entries)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -369,15 +451,26 @@ fn add_trash_stage_journal_entry(staged: &Path, original: &Path) -> FsResult<()>
             "Trash stage journal lock poisoned",
         )
     })?;
-    let mut entries = load_trash_stage_journal_entries()?;
+    let journal_path = trash_stage_journal_path();
+    #[cfg(unix)]
+    let _file_lock = acquire_journal_file_lock(&journal_path);
+    #[cfg(unix)]
+    let owner_pid = ensure_process_session_lock(&journal_path);
+    #[cfg(not(unix))]
+    let owner_pid = None;
+    let mut entries = load_trash_stage_journal_entries_at(&journal_path)?;
     let new_entry = TrashStageJournalEntry {
         staged: staged.to_path_buf(),
         original: original.to_path_buf(),
+        owner_pid,
     };
-    if !entries.contains(&new_entry) {
+    if !entries
+        .iter()
+        .any(|existing| existing.staged == new_entry.staged && existing.original == new_entry.original)
+    {
         entries.push(new_entry);
     }
-    store_trash_stage_journal_entries(&entries)
+    store_trash_stage_journal_entries_at(&journal_path, &entries)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -388,9 +481,12 @@ pub(super) fn remove_trash_stage_journal_entry(staged: &Path, original: &Path) -
             "Trash stage journal lock poisoned",
         )
     })?;
-    let mut entries = load_trash_stage_journal_entries()?;
+    let journal_path = trash_stage_journal_path();
+    #[cfg(unix)]
+    let _file_lock = acquire_journal_file_lock(&journal_path);
+    let mut entries = load_trash_stage_journal_entries_at(&journal_path)?;
     entries.retain(|entry| !(entry.staged == staged && entry.original == original));
-    store_trash_stage_journal_entries(&entries)
+    store_trash_stage_journal_entries_at(&journal_path, &entries)
 }
 
 pub fn cleanup_stale_trash_staging() {
@@ -421,6 +517,8 @@ pub(super) fn cleanup_stale_trash_staging_with_backend_at<B: TrashBackend>(
             return;
         }
     };
+    #[cfg(unix)]
+    let _file_lock = acquire_journal_file_lock(path);
 
     let entries = match load_trash_stage_journal_entries_at(path) {
         Ok(entries) => entries,
@@ -436,6 +534,13 @@ pub(super) fn cleanup_stale_trash_staging_with_backend_at<B: TrashBackend>(
     let mut retained = Vec::new();
     let mut catalog = None;
     for entry in entries {
+        #[cfg(unix)]
+        if let Some(pid) = entry.owner_pid {
+            if is_other_process_session_alive(path, pid) {
+                retained.push(entry);
+                continue;
+            }
+        }
         let staged_meta = std::fs::symlink_metadata(&entry.staged);
         if let Err(err) = staged_meta {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -495,6 +600,22 @@ pub(super) fn rewrite_trash_info_original_path(
     original_path: &Path,
 ) -> FsResult<()> {
     let info_path = PathBuf::from(&item.id);
+    crate::fs_utils::check_no_symlink_components(&info_path).map_err(FsError::from)?;
+    let info_meta = std::fs::symlink_metadata(&info_path).map_err(|e| {
+        FsError::new(
+            FsErrorCode::TrashFailed,
+            format!(
+                "Failed to inspect trash info file {}: {e}",
+                info_path.display()
+            ),
+        )
+    })?;
+    if info_meta.file_type().is_symlink() || !info_meta.is_file() {
+        return Err(FsError::new(
+            FsErrorCode::TrashFailed,
+            format!("Refusing to rewrite non-regular trash info file {}", info_path.display()),
+        ));
+    }
     let contents = std::fs::read_to_string(&info_path).map_err(|e| {
         FsError::new(
             FsErrorCode::TrashFailed,
@@ -526,7 +647,72 @@ pub(super) fn rewrite_trash_info_original_path(
         output.push('\n');
     }
 
-    std::fs::write(&info_path, output).map_err(|e| {
+    let parent = info_path.parent().ok_or_else(|| {
+        FsError::new(
+            FsErrorCode::TrashFailed,
+            format!("Invalid trash info path {}", info_path.display()),
+        )
+    })?;
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0..32u32 {
+        let candidate = parent.join(format!(".browsey-trashinfo-{pid}-{seed}-{attempt}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(FsError::new(
+                    FsErrorCode::TrashFailed,
+                    format!(
+                        "Failed to create temporary trash info file for {}: {err}",
+                        info_path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let (tmp_path, mut tmp_file) = match (tmp_path, tmp_file) {
+        (Some(path), Some(file)) => (path, file),
+        _ => {
+            return Err(FsError::new(
+                FsErrorCode::TrashFailed,
+                format!("Failed to allocate temporary trash info file for {}", info_path.display()),
+            ));
+        }
+    };
+    {
+        use std::io::Write;
+        if let Err(err) = tmp_file.write_all(output.as_bytes()).and_then(|()| tmp_file.sync_all()) {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(FsError::new(
+                FsErrorCode::TrashFailed,
+                format!(
+                    "Failed to write temporary trash info file for {}: {err}",
+                    info_path.display()
+                ),
+            ));
+        }
+    }
+    drop(tmp_file);
+    std::fs::rename(&tmp_path, &info_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
         FsError::new(
             FsErrorCode::TrashFailed,
             format!(

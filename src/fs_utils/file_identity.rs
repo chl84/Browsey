@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FileIdentity {
     #[cfg(unix)]
     device: u64,
@@ -18,6 +18,18 @@ pub(crate) struct FileIdentity {
 }
 
 impl FileIdentity {
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
+
     pub(crate) fn from_file(file: &File) -> Option<Self> {
         #[cfg(unix)]
         {

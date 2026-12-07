@@ -162,7 +162,7 @@ fn gio_copy_rejects_symlinks_without_reading_their_targets() {
 #[test]
 fn gvfs_dispatch_returns_gio_error_without_retrying_the_manual_copy_path() {
     let fixture = Fixture::new("gio-no-retry");
-    let path = fixture.0.join("gvfs/missing-source");
+    let path = std::path::PathBuf::from("/run/user/0/gvfs/smb-share:server=missing/missing-source");
     let target = fixture.0.join("target");
     let error =
         crate::clipboard::ops::copy_file_best_effort(&path, &target, None, None, None, None)
@@ -170,6 +170,19 @@ fn gvfs_dispatch_returns_gio_error_without_retrying_the_manual_copy_path() {
     assert_eq!(error.code(), ClipboardErrorCode::NotFound);
     assert!(error.to_string().contains("Network copy failed"));
     assert!(!target.exists());
+}
+
+#[test]
+fn ordinary_local_folder_named_gvfs_is_not_misclassified_as_gvfs_mount() {
+    let fixture = Fixture::new("local-gvfs-name");
+    let dir = fixture.0.join("projects/gvfs");
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("note.txt");
+    let dst = fixture.0.join("copied.txt");
+    fs::write(&src, b"local data").unwrap();
+    assert!(!crate::fs_utils::is_gvfs_mount_path(&src));
+    crate::clipboard::ops::copy_file_best_effort(&src, &dst, None, None, None, None).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"local data");
 }
 
 #[test]

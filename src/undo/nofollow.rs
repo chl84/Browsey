@@ -461,11 +461,18 @@ pub(super) fn delete_backup_tree_nofollow(path: &Path) -> Result<(), std::io::Er
         if unsafe { libc::fstat(dir_fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        let stat = unsafe { stat.assume_init() };
         // The opened directory, not the earlier lookup, decides the boundary.
-        if unsafe { stat.assume_init() }.st_dev != dev {
+        if stat.st_dev != dev {
             return Err(std::io::Error::other(
                 "Backup contains another filesystem; retained",
             ));
+        }
+        let mode = stat.st_mode & 0o777;
+        if mode & 0o700 != 0o700 {
+            unsafe {
+                libc::fchmod(dir_fd.as_raw_fd(), mode | 0o700);
+            }
         }
         remove_children(&dir_fd, dev)?;
         unlinkat_nofollow(parent_fd, name, libc::AT_REMOVEDIR)

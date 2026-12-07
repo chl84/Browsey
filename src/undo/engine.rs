@@ -1,4 +1,3 @@
-use super::nofollow::delete_entry_nofollow_io;
 use super::path_ops::move_with_fallback;
 use super::{Action, Direction};
 use crate::undo::error::UndoErrorCode;
@@ -138,6 +137,21 @@ fn recovery_paths(action: &Action, paths: &mut Vec<String>) {
 pub(super) fn execute_action(action: &mut Action, direction: Direction) -> UndoResult<()> {
     match action {
         Action::Batch(actions) => execute_batch(actions, direction),
+        Action::Trash {
+            from,
+            item_id,
+            payload,
+        } => match direction {
+            Direction::Backward => {
+                crate::commands::fs::restore_trashed_for_undo(from, item_id, payload)
+            }
+            Direction::Forward => {
+                let (new_id, new_payload) = crate::commands::fs::retrash_for_redo(from)?;
+                *item_id = new_id;
+                *payload = new_payload;
+                Ok(())
+            }
+        },
         Action::PendingTrash {
             from,
             staged,
@@ -148,10 +162,12 @@ pub(super) fn execute_action(action: &mut Action, direction: Direction) -> UndoR
                     "Trash catalog entry is not resolved yet",
                 ));
             }
-            let to = crate::commands::fs::resolve_pending_trash(from, staged, excluded_ids)?;
-            *action = Action::Move {
+            let (item_id, payload) =
+                crate::commands::fs::resolve_pending_trash(from, staged, excluded_ids)?;
+            *action = Action::Trash {
                 from: from.clone(),
-                to,
+                item_id,
+                payload,
             };
             execute_action(action, direction)
         }
@@ -220,12 +236,52 @@ pub(super) fn execute_action(action: &mut Action, direction: Direction) -> UndoR
                     e,
                 )
             })?),
-            Direction::Backward => match delete_entry_nofollow_io(path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.code() == UndoErrorCode::NotFound => Ok(()),
-                Err(err) => Err(err),
-            },
+            Direction::Backward => remove_empty_folder_nofollow(path),
         },
+    }
+}
+
+fn remove_empty_folder_nofollow(path: &std::path::Path) -> UndoResult<()> {
+    use crate::fs_utils::check_no_symlink_components;
+    check_no_symlink_components(path).map_err(UndoError::from)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(UndoError::from_io_error(
+                format!("Failed to inspect directory {}", path.display()),
+                err,
+            ))
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(UndoError::symlink_unsupported(path));
+    }
+    if !meta.is_dir() {
+        return Err(UndoError::invalid_input(format!(
+            "Cannot undo folder creation because {} is no longer a directory",
+            path.display()
+        )));
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                || matches!(err.raw_os_error(), Some(39) | Some(66) | Some(145)) =>
+        {
+            Err(UndoError::new(
+                UndoErrorCode::TargetExists,
+                format!(
+                    "Cannot undo folder creation because {} is not empty; contents were kept",
+                    path.display()
+                ),
+            ))
+        }
+        Err(err) => Err(UndoError::from_io_error(
+            format!("Failed to remove empty directory {}", path.display()),
+            err,
+        )),
     }
 }
 

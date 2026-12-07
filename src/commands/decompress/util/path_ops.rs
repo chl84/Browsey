@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::fs_utils::unique_path;
+const MAX_UNIQUE_PATH_ATTEMPTS: usize = 10_000;
 
 use crate::commands::decompress::error::{DecompressError, DecompressResult};
 
@@ -364,14 +364,12 @@ pub(crate) fn create_unique_dir_nofollow(parent: &Path, base: &str) -> Decompres
                 abs_parent.display()
             )
         })?;
-        let mut idx = 0usize;
-        loop {
+        for idx in 0..=MAX_UNIQUE_PATH_ATTEMPTS {
             let name = if idx == 0 {
                 base.to_string()
             } else {
                 format!("{base}-{idx}")
             };
-            idx = idx.saturating_add(1);
             let c_name = CString::new(name.as_bytes()).map_err(|_| {
                 format!(
                     "Failed to create destination folder with invalid name '{}'",
@@ -392,26 +390,32 @@ pub(crate) fn create_unique_dir_nofollow(parent: &Path, base: &str) -> Decompres
             )
             .into());
         }
+        Err(format!(
+            "Failed to create unique destination folder for {} after {} attempts",
+            abs_parent.join(base).display(),
+            MAX_UNIQUE_PATH_ATTEMPTS
+        )
+        .into())
     }
 
     #[cfg(not(all(unix, target_os = "linux")))]
     {
         ensure_dir_nofollow(parent)?;
-        let mut candidate = parent.join(base);
-        let mut idx = 1usize;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        loop {
+        for idx in 0..=MAX_UNIQUE_PATH_ATTEMPTS {
+            let candidate = if idx == 0 {
+                parent.join(base)
+            } else {
+                parent.join(format!("{base}-{idx}"))
+            };
             match builder.create(&candidate) {
                 Ok(_) => return Ok(candidate),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    candidate = parent.join(format!("{base}-{idx}"));
-                    idx = idx.saturating_add(1);
-                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     return Err(format!(
                         "Failed to create destination folder {}: {e}",
@@ -421,16 +425,35 @@ pub(crate) fn create_unique_dir_nofollow(parent: &Path, base: &str) -> Decompres
                 }
             }
         }
+        Err(format!(
+            "Failed to create unique destination folder for {} after {} attempts",
+            parent.join(base).display(),
+            MAX_UNIQUE_PATH_ATTEMPTS
+        )
+        .into())
     }
 }
 
 pub(crate) fn open_unique_file(dest_path: &Path) -> DecompressResult<(File, PathBuf)> {
     #[cfg(all(unix, target_os = "linux"))]
-    let mut candidate = absolute_path(dest_path)
+    let base = absolute_path(dest_path)
         .map_err(|e| format!("Failed to resolve path {}: {e}", dest_path.display()))?;
     #[cfg(not(all(unix, target_os = "linux")))]
-    let mut candidate = dest_path.to_path_buf();
-    loop {
+    let base = dest_path.to_path_buf();
+
+    let name = base
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".to_string());
+    let (stem, ext) = crate::fs_utils::split_filename_extension(&name);
+    let parent = base.parent().unwrap_or_else(|| Path::new("."));
+
+    for idx in 0..=MAX_UNIQUE_PATH_ATTEMPTS {
+        let candidate = if idx == 0 {
+            base.clone()
+        } else {
+            parent.join(format!("{stem}-{idx}{ext}"))
+        };
         #[cfg(all(unix, target_os = "linux"))]
         let create_result = open_unique_file_nofollow(&candidate);
         #[cfg(not(all(unix, target_os = "linux")))]
@@ -447,15 +470,19 @@ pub(crate) fn open_unique_file(dest_path: &Path) -> DecompressResult<(File, Path
 
         match create_result {
             Ok(f) => return Ok((f, candidate)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                candidate = unique_path(&candidate);
-                continue;
-            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(format!("Failed to create file {}: {e}", candidate.display()).into())
             }
         }
     }
+
+    Err(format!(
+        "Failed to allocate unique destination file for {} after {} attempts",
+        base.display(),
+        MAX_UNIQUE_PATH_ATTEMPTS
+    )
+    .into())
 }
 
 pub(crate) fn strip_known_suffixes(name: &str) -> String {

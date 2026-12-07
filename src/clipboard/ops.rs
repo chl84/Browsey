@@ -49,6 +49,12 @@ pub(super) fn set_after_merge_item_test_hook(callback: Option<AfterMergeItemTest
 }
 
 fn ensure_not_child(src: &Path, dest: &Path) -> ClipboardResult<()> {
+    if dest == src {
+        return Err(ClipboardError::new(
+            ClipboardErrorCode::DestinationExists,
+            "Destination already exists",
+        ));
+    }
     if dest.starts_with(src) {
         return Err(ClipboardError::invalid_input(
             "Cannot paste a directory into itself",
@@ -919,7 +925,7 @@ fn copy_file_tracked(
 
 #[cfg(not(target_os = "windows"))]
 fn is_gvfs_path(path: &Path) -> bool {
-    path.to_string_lossy().to_lowercase().contains("/gvfs/")
+    crate::fs_utils::is_gvfs_mount_path(path)
 }
 
 pub(super) fn move_entry(

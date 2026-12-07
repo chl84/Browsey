@@ -165,7 +165,7 @@ pub(crate) fn open_buffered_file(
     path: &Path,
     action: &'static str,
 ) -> DecompressResult<BufReader<File>> {
-    let file = File::open(path).map_err(map_io(action))?;
+    let file = crate::fs_utils::open_regular_file_nofollow(path).map_err(map_io(action))?;
     Ok(BufReader::with_capacity(CHUNK, file))
 }
 

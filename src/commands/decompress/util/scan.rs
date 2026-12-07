@@ -1,9 +1,10 @@
-use super::{check_cancel, EXTRACT_TOTAL_BYTES_CAP, EXTRACT_TOTAL_ENTRIES_CAP};
+#[cfg(test)]
+use super::EXTRACT_TOTAL_ENTRIES_CAP;
+use super::{check_cancel, EXTRACT_TOTAL_BYTES_CAP};
 use crate::commands::decompress::error::{DecompressError, DecompressResult};
-use std::{
-    io::{self, Read},
-    sync::atomic::AtomicBool,
-};
+#[cfg(test)]
+use std::io::{self, Read};
+use std::sync::atomic::AtomicBool;
 
 /// Preflight has its own byte budget; it must not spend the output budget twice.
 #[derive(Clone, Copy)]
@@ -30,6 +31,7 @@ impl<'a> ScanControl<'a> {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn reader<R: Read>(self, inner: R) -> ScanReader<'a, R> {
         ScanReader {
             inner,
@@ -39,12 +41,14 @@ impl<'a> ScanControl<'a> {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ScanReader<'a, R> {
     inner: R,
     control: ScanControl<'a>,
     read: u64,
 }
 
+#[cfg(test)]
 impl<R: Read> Read for ScanReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Read::read_exact/io::copy retry Interrupted indefinitely. Cancellation

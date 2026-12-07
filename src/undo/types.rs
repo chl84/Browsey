@@ -84,6 +84,14 @@ pub enum Action {
         from: PathBuf,
         to: PathBuf,
     },
+    /// A completed trash move whose native catalog entry is resolved.
+    /// Undo restores through the trash backend (removing `.trashinfo` / `$I` metadata)
+    /// and Redo moves the file back to Trash cleanly instead of dumping a raw payload.
+    Trash {
+        from: PathBuf,
+        item_id: std::ffi::OsString,
+        payload: PathBuf,
+    },
     /// A completed trash move whose native catalog entry is not visible yet.
     /// Resolve it lazily on Undo instead of copying every source in advance.
     PendingTrash {
@@ -135,7 +143,7 @@ pub struct PermissionsSnapshot {
     #[cfg(unix)]
     pub mode: u32,
     #[cfg(target_os = "windows")]
-    pub dacl: Option<Vec<u8>>,
+    pub dacl: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Clone)]

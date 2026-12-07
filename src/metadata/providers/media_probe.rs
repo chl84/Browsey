@@ -1,9 +1,15 @@
 use serde_json::Value;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 use tracing::debug;
+use wait_timeout::ChildExt;
 
 use crate::errors::domain::ErrorCode;
+
+const FFPROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FFPROBE_STDOUT_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct MediaStream {
@@ -43,23 +49,51 @@ impl MediaProbe {
 }
 
 pub fn probe(path: &Path) -> Option<MediaProbe> {
+    // Reject FIFOs, devices, and replaced symlinks before invoking ffprobe.
+    let _regular = crate::fs_utils::open_regular_file_nofollow(path).ok()?;
     let ffprobe = resolve_ffprobe_bin()?;
-    let output = Command::new(ffprobe)
+    let mut child = Command::new(ffprobe)
         .arg("-v")
         .arg("error")
+        .arg("-protocol_whitelist")
+        .arg("file")
         .arg("-print_format")
         .arg("json")
         .arg("-show_format")
         .arg("-show_streams")
+        .arg("-i")
         .arg(path)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
 
-    if !output.status.success() {
+    let stdout_pipe = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe
+            .take(MAX_FFPROBE_STDOUT_BYTES.saturating_add(1))
+            .read_to_end(&mut buf);
+        buf
+    });
+
+    let status = match child.wait_timeout(FFPROBE_TIMEOUT) {
+        Ok(Some(status)) => status,
+        Ok(None) | Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader_handle.join();
+            return None;
+        }
+    };
+
+    let stdout = reader_handle.join().ok()?;
+    if !status.success() || stdout.len() as u64 > MAX_FFPROBE_STDOUT_BYTES {
         return None;
     }
 
-    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let parsed: Value = serde_json::from_slice(&stdout).ok()?;
     Some(parse_probe(&parsed))
 }
 

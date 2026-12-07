@@ -1,6 +1,7 @@
 use crate::metadata::types::{ExtraMetadataField, ExtraMetadataSection};
 use image::{ColorType, ImageDecoder, ImageReader};
 use resvg::usvg::Tree;
+use std::io::BufReader;
 use std::path::Path;
 
 pub fn collect(path: &Path) -> Vec<ExtraMetadataSection> {
@@ -16,10 +17,10 @@ pub fn collect(path: &Path) -> Vec<ExtraMetadataSection> {
 }
 
 fn collect_raster(path: &Path) -> Vec<ExtraMetadataSection> {
-    let Ok(reader) = ImageReader::open(path) else {
+    let Ok(file) = crate::fs_utils::open_regular_file_nofollow(path) else {
         return Vec::new();
     };
-    let Ok(reader) = reader.with_guessed_format() else {
+    let Ok(reader) = ImageReader::new(BufReader::new(file)).with_guessed_format() else {
         return Vec::new();
     };
     let format = reader.format();
@@ -69,7 +70,8 @@ fn collect_raster(path: &Path) -> Vec<ExtraMetadataSection> {
 }
 
 fn collect_svg(path: &Path) -> Vec<ExtraMetadataSection> {
-    let Ok(data) = std::fs::read(path) else {
+    let Ok(data) = crate::svg_options::read_svg_bytes(path, crate::svg_options::MAX_SVG_BYTES)
+    else {
         return Vec::new();
     };
     let options = crate::svg_options::usvg_options_for_path(path);

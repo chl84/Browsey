@@ -4,12 +4,18 @@ use super::{
     lexer::{lex, Span, Token, TokenKind},
 };
 
+const MAX_QUERY_DEPTH: usize = 64;
+
 pub fn parse(input: &str) -> Result<Expr, QueryError> {
     let tokens = lex(input)?;
     if tokens.is_empty() {
         return Err(QueryError::new("Empty query", 0));
     }
-    let mut p = Parser { tokens, idx: 0 };
+    let mut p = Parser {
+        tokens,
+        idx: 0,
+        depth: 0,
+    };
     let expr = p.parse_or()?;
     if let Some(tok) = p.peek() {
         return Err(QueryError::new("Unexpected token", tok.span.start));
@@ -20,9 +26,21 @@ pub fn parse(input: &str) -> Result<Expr, QueryError> {
 struct Parser {
     tokens: Vec<Token>,
     idx: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter_nested(&mut self, at: usize) -> Result<(), QueryError> {
+        if self.depth >= MAX_QUERY_DEPTH {
+            return Err(QueryError::new("Query nesting too deep", at));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_nested(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.idx)
     }
@@ -61,9 +79,12 @@ impl Parser {
     }
 
     fn parse_not(&mut self) -> Result<Expr, QueryError> {
+        let not_pos = self.peek().map(|tok| tok.span.start).unwrap_or(0);
         if self.consume_keyword("NOT") {
-            let inner = self.parse_not()?;
-            return Ok(Expr::Not(Box::new(inner)));
+            self.enter_nested(not_pos)?;
+            let inner = self.parse_not();
+            self.leave_nested();
+            return Ok(Expr::Not(Box::new(inner?)));
         }
         self.parse_primary()
     }
@@ -76,7 +97,10 @@ impl Parser {
         match tok.kind {
             TokenKind::LParen => {
                 self.bump();
-                let expr = self.parse_or()?;
+                self.enter_nested(tok.span.start)?;
+                let expr = self.parse_or();
+                self.leave_nested();
+                let expr = expr?;
                 let Some(close) = self.bump() else {
                     return Err(QueryError::new("Unclosed group", tok.span.start));
                 };
@@ -342,5 +366,16 @@ mod tests {
     fn rejects_unclosed_group() {
         let err = parse("(name:foo").unwrap_err();
         assert!(err.message.contains("Unclosed group"));
+    }
+
+    #[test]
+    fn rejects_excessively_nested_parentheses_and_not_chains() {
+        let parens = format!("{}foo{}", "(".repeat(200), ")".repeat(200));
+        let err = parse(&parens).unwrap_err();
+        assert!(err.message.contains("nesting too deep"));
+
+        let nots = format!("{}foo", "NOT ".repeat(200));
+        let err = parse(&nots).unwrap_err();
+        assert!(err.message.contains("nesting too deep"));
     }
 }

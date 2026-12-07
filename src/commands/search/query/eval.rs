@@ -2,12 +2,25 @@ use super::ast::{Expr, Predicate, TextField, TextMatchMode, TextMatcher};
 use crate::entry::FsEntry;
 use std::path::Path;
 
+const MAX_EVAL_DEPTH: usize = 128;
+
 pub fn matches(entry: &FsEntry, expr: &Expr) -> bool {
+    matches_bounded(entry, expr, 0)
+}
+
+fn matches_bounded(entry: &FsEntry, expr: &Expr, depth: usize) -> bool {
+    if depth > MAX_EVAL_DEPTH {
+        return false;
+    }
     match expr {
         Expr::Predicate(p) => matches_predicate(entry, p),
-        Expr::Not(inner) => !matches(entry, inner),
-        Expr::And(parts) => parts.iter().all(|part| matches(entry, part)),
-        Expr::Or(parts) => parts.iter().any(|part| matches(entry, part)),
+        Expr::Not(inner) => !matches_bounded(entry, inner, depth + 1),
+        Expr::And(parts) => parts
+            .iter()
+            .all(|part| matches_bounded(entry, part, depth + 1)),
+        Expr::Or(parts) => parts
+            .iter()
+            .any(|part| matches_bounded(entry, part, depth + 1)),
     }
 }
 

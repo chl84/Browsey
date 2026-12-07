@@ -8,7 +8,7 @@ pub fn render_svg_thumbnail(
     cache_path: &Path,
     max_dim: u32,
 ) -> ThumbnailResult<(u32, u32)> {
-    let data = std::fs::read(path)
+    let data = crate::svg_options::read_svg_bytes(path, crate::svg_options::MAX_SVG_BYTES)
         .map_err(|e| ThumbnailError::from_external_message(format!("Read SVG failed: {e}")))?;
     let opt = crate::svg_options::usvg_options_for_path(path);
 
@@ -126,5 +126,107 @@ mod tests {
             300,
         );
         assert!(image.pixels().filter(|p| p[3] > 128).count() > 100);
+    }
+
+    #[test]
+    fn external_image_href_is_not_loaded_from_filesystem() {
+        let dir = std::env::temp_dir().join(format!(
+            "browsey-svg-ext-href-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let secret_png = dir.join("secret.png");
+        let red_img = image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 0, 0, 255]));
+        red_img.save(&secret_png).unwrap();
+
+        let input = dir.join("input.svg");
+        let output = dir.join("thumbnail.png");
+        fs::write(
+            &input,
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+                  <image href="{}" x="0" y="0" width="64" height="64"/>
+                  <image href="/dev/zero" x="0" y="0" width="64" height="64"/>
+                </svg>"#,
+                secret_png.display()
+            ),
+        )
+        .unwrap();
+
+        let size = render_svg_thumbnail(&input, &output, 64).unwrap();
+        let rendered = image::open(&output).unwrap().to_rgba8();
+        assert_eq!(rendered.dimensions(), size);
+        assert!(
+            rendered.pixels().all(|p| p[3] == 0),
+            "external image hrefs must never be resolved into the thumbnail"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gzip_bomb_svg_is_rejected_without_unbounded_decompression() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "browsey-svg-gzbomb-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let input = dir.join("bomb.svg");
+        let output = dir.join("thumbnail.png");
+        let mut encoder = GzEncoder::new(fs::File::create(&input).unwrap(), Compression::fast());
+        let zeros = vec![b' '; 1024 * 1024];
+        for _ in 0..18 {
+            encoder.write_all(&zeros).unwrap();
+        }
+        encoder.finish().unwrap();
+
+        let err = render_svg_thumbnail(&input, &output, 64)
+            .expect_err("oversized compressed SVG must be rejected");
+        assert!(
+            err.to_string().contains("maximum allowed size"),
+            "unexpected error: {err}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn small_valid_gzipped_svg_renders_safely() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "browsey-svg-valid-gz-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let input = dir.join("valid.svg");
+        let output = dir.join("thumbnail.png");
+        let mut encoder = GzEncoder::new(fs::File::create(&input).unwrap(), Compression::fast());
+        encoder
+            .write_all(
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="lime"/></svg>"#,
+            )
+            .unwrap();
+        encoder.finish().unwrap();
+
+        let size = render_svg_thumbnail(&input, &output, 64).unwrap();
+        let rendered = image::open(&output).unwrap().to_rgba8();
+        assert_eq!(rendered.dimensions(), size);
+        assert!(rendered.get_pixel(32, 32)[1] > 200);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -411,6 +411,11 @@ fn do_extract_with_password(
             "Symlink archives are not supported",
         ));
     }
+    if !meta.file_type().is_file() {
+        return Err(DecompressError::from_external_message(
+            "Only files can be extracted",
+        ));
+    }
 
     let archive_path = sanitize_path_follow(&path, true).map_err(DecompressError::from)?;
     check_no_symlink_components(&archive_path).map_err(DecompressError::from)?;
@@ -729,7 +734,7 @@ fn prepare_output_dir(archive_path: &Path) -> DecompressResult<PathBuf> {
 }
 
 fn detect_archive(path: &Path) -> DecompressResult<ArchiveKind> {
-    let mut f = File::open(path)
+    let mut f = crate::fs_utils::open_regular_file_nofollow(path)
         .map_err(map_io("open archive for detection"))
         .map_err(DecompressError::from_external_message)?;
     let mut buf = [0u8; 512];
@@ -916,7 +921,7 @@ fn decompress_single<R: Read>(
 }
 
 fn gzip_uncompressed_size(path: &Path) -> DecompressResult<u64> {
-    let mut file = File::open(path).map_err(|e| {
+    let mut file = crate::fs_utils::open_regular_file_nofollow(path).map_err(|e| {
         DecompressError::from_external_message(format!("Failed to open gzip for total: {e}"))
     })?;
     let len = file
@@ -942,9 +947,14 @@ fn gzip_uncompressed_size(path: &Path) -> DecompressResult<u64> {
 }
 
 fn estimate_total_hint(path: &Path, control: ScanControl<'_>) -> DecompressResult<u64> {
-    let meta = fs::metadata(path).map_err(|e| {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
         DecompressError::from_external_message(format!("Failed to read archive metadata: {e}"))
     })?;
+    if !meta.file_type().is_file() {
+        return Err(DecompressError::from_external_message(
+            "Only files can be extracted",
+        ));
+    }
     let kind = detect_archive(path)?;
     let total = match kind {
         ArchiveKind::Zip => zip_uncompressed_total(path, control).unwrap_or(meta.len()),
