@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.8 — 2026-12-07
+
 - Confirm removing a sidebar bookmark before deleting it, add explicit Content
   Security Policy rules, and tighten frontend explorer, modal, context-menu,
   and drag-and-drop state handling.
