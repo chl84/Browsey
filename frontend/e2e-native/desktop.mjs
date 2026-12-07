@@ -63,10 +63,13 @@ export async function startDesktop(repo,plan,env) {
 // Each application sees this run only, plus read-only code/system libraries.
 export function fixtureLauncher(repo,run,program,args=[]) {
   assert.match(run,/\/ai_agent_testfolder\/\.bnt-[0-9a-f]{32}$/,'Exact owned desktop run required')
-  assert.ok(program===path.join(repo,'target/native-test/browsey')||program==='/usr/bin/nautilus','Only the scoped candidate or approved Nautilus may launch')
+  assert.ok(program===path.join(repo,'target/native-test/browsey')||program==='/usr/bin/nautilus'||program==='/usr/bin/folio','Only the scoped candidate or approved file manager may launch')
   if(program==='/usr/bin/nautilus') {
     assert.equal(args.length,2);assert.equal(args[0],'--new-window')
     assert.ok(args[1].startsWith(run+'/files/')&&!args[1].split('/').some(p=>p==='..'||p==='.'),'Nautilus requires an exact generated folder')
+  } else if(program==='/usr/bin/folio') {
+    assert.equal(args.length,1)
+    assert.ok(args[0].startsWith(run+'/files/')&&!args[0].split('/').some(p=>p==='..'||p==='.'),'Folio requires an exact generated folder')
   } else assert.deepEqual(args,[],'Candidate takes no arbitrary launch arguments')
   return {application:'/usr/bin/bwrap',args:['--die-with-parent','--unshare-user','--unshare-ipc','--unshare-uts',
     '--ro-bind','/usr','/usr','--symlink','usr/bin','/bin','--symlink','usr/lib','/lib','--symlink','usr/lib','/lib64',

@@ -229,16 +229,16 @@ fn copy_paths_to_system_clipboard_impl(
 }
 
 fn clipboard_write_target(action: &str, uris: &[String]) -> (&'static str, String) {
+    // Emit a single authoritative `text/uri-list` payload (with RFC 2483 `#cut`
+    // comment for moves) because `wl-copy`/`xclip` take sole selection ownership
+    // on each invocation. Readers still accept `x-special/gnome-copied-files`
+    // copied from other Linux file managers.
+    let mut lines = Vec::with_capacity(uris.len() + usize::from(action == "cut"));
     if action == "cut" {
-        let mut gnome_payload = String::from("cut\n");
-        for uri in uris {
-            gnome_payload.push_str(uri);
-            gnome_payload.push('\n');
-        }
-        ("x-special/gnome-copied-files", gnome_payload)
-    } else {
-        ("text/uri-list", uris.join("\r\n"))
+        lines.push("#cut".to_string());
     }
+    lines.extend(uris.iter().cloned());
+    ("text/uri-list", lines.join("\r\n"))
 }
 
 fn read_command_output(cmd: &mut Command) -> SystemClipboardResult<Option<String>> {
@@ -533,16 +533,16 @@ mod tests {
     }
 
     #[test]
-    fn cut_uses_gnome_payload_and_copy_uses_uri_list_without_overwriting() {
+    fn cut_and_copy_use_single_authoritative_uri_list_payload() {
         let uris = vec![
             "file:///tmp/first%20file".to_string(),
             "file:///tmp/second".to_string(),
         ];
         let (cut_mime, cut_payload) = clipboard_write_target("cut", &uris);
-        assert_eq!(cut_mime, "x-special/gnome-copied-files");
-        let parsed = parse_gnome_payload(&cut_payload).unwrap();
-        assert_eq!(parsed.mode, "cut");
-        assert_eq!(parsed.paths, ["/tmp/first file", "/tmp/second"]);
+        assert_eq!(cut_mime, "text/uri-list");
+        let (cut_paths, cut_mode) = parse_uri_list(&cut_payload);
+        assert_eq!(cut_mode, "cut");
+        assert_eq!(cut_paths, ["/tmp/first file", "/tmp/second"]);
 
         let (copy_mime, copy_payload) = clipboard_write_target("copy", &uris);
         assert_eq!(copy_mime, "text/uri-list");
