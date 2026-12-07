@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## v1.0.8 — 2026-12-07
+
+- Confirm removing a sidebar bookmark before deleting it, add explicit Content
+  Security Policy rules, and tighten frontend explorer, modal, context-menu,
+  and drag-and-drop state handling.
+
+- Harden filesystem, trash, undo, archive extraction, media/SVG thumbnails,
+  SQLite, duplicate scanning, and search paths: block symlink traversal and
+  unsafe paths across TAR, 7z, RAR, and ZIP extraction, enforce bounded
+  SVG/image/video probing and archive reads, tighten trash staging and undo
+  backup ownership/locking, and fix query parser and worker edge cases.
+
+- Harden Linux and Windows system integration: tighten USB format, drive eject,
+  SFTP/GIO/native network mount validation, Unix ownership and Windows ACL
+  updates, desktop/Open With launchers, and single-payload `text/uri-list`
+  system clipboard writes for copy and cut.
+
+- Harden cloud and rclone workflows: improve rclone RC daemon lifecycle, auth
+  and request validation, Google Drive metadata/write checks, cloud
+  working-copy monitor/sync safety, and bounded open/cache staging.
+
+- Update dependencies to resolve security audit advisories: `cookie` 0.18.3,
+  `serde_json` 1.0.157, `url` 2.5.9, and `form_urlencoded` 1.2.3 in Rust, plus
+  `cross-spawn` and `minimatch` fixes in the frontend and docs-site development
+  toolchains.
+
+- Add `/usr/bin/folio` (Omarchy Files) support alongside Nautilus as the
+  external file-manager drop target in the isolated native drag test harness.
+
 - Offer a password retry when a wrong password passes the one-byte ZipCrypto
   check of a legacy encrypted ZIP entry and the decompressor then rejects the
   data. Report it as an incorrect password or damaged archive instead of a

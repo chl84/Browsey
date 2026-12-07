@@ -22,8 +22,9 @@ test('desktop mount plan excludes shared display, bus and personal home; app lau
   assert.ok(!launcher.args.includes(local),'The app must not see other registered runs')
   assert.ok(launcher.args.includes('--tmpfs')&&launcher.args.includes('/usr/share/applications'))
 })
-test('fixture programs reject shared roots, arbitrary executables and unscoped Nautilus locations before launch',()=>{
+test('fixture programs reject shared roots, arbitrary executables and unscoped file manager locations before launch',()=>{
   const repo='/work/browsey',run='/owned/ai_agent_testfolder/.bnt-00000000000040008000000000000000'
-  for(const [root,program,args] of [[run,'/bin/sh',[]],[run,'/usr/bin/nautilus',['--new-window','/home/personal']],[run,'/usr/bin/nautilus',['--new-window',run+'/files/../profile']],[run,repo+'/target/native-test/browsey',['--anything']],['/owned/ai_agent_testfolder',repo+'/target/native-test/browsey',[]]])assert.throws(()=>fixtureLauncher(repo,root,program,args))
+  for(const [root,program,args] of [[run,'/bin/sh',[]],[run,'/usr/bin/nautilus',['--new-window','/home/personal']],[run,'/usr/bin/nautilus',['--new-window',run+'/files/../profile']],[run,'/usr/bin/folio',[]],[run,'/usr/bin/folio',['/home/personal']],[run,'/usr/bin/folio',[run+'/files/../profile']],[run,'/usr/bin/folio',[run+'/files/receiver','--extra']],[run,repo+'/target/native-test/browsey',['--anything']],['/owned/ai_agent_testfolder',repo+'/target/native-test/browsey',[]]])assert.throws(()=>fixtureLauncher(repo,root,program,args))
   assert.equal(fixtureLauncher(repo,run,'/usr/bin/nautilus',['--new-window',run+'/files/receiver']).application,'/usr/bin/bwrap')
+  assert.equal(fixtureLauncher(repo,run,'/usr/bin/folio',[run+'/files/receiver']).application,'/usr/bin/bwrap')
 })

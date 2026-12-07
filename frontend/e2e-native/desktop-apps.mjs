@@ -37,16 +37,26 @@ export function desktopApplications({repo,plan,local,env,candidate,tools,report,
       }
     },
     async withNautilus(destination,action) {
-      assert.equal(nautilusUsed,false,'Only one approved Nautilus fixture window');nautilusUsed=true
-      const evidence={role:'nautilus-fixture',status:'RUNNING',backend:'x11',receiverPolicy:'external-process-copy-only'};(report.desktop.applications??=[]).push(evidence);await persist()
-      const reply=await exec('/usr/bin/gdbus',['call','--session','--dest','org.freedesktop.DBus','--object-path','/org/freedesktop/DBus','--method','org.freedesktop.DBus.NameHasOwner','org.gnome.Nautilus'],{env,timeout:3000})
-      assert.equal(reply.stdout.trim(),'(false,)','Never attach to an existing Nautilus')
-      const launcher=fixtureLauncher(repo,local.run,'/usr/bin/nautilus',['--new-window',destination]),log=await fs.open(path.join(local.run,'artifacts/nautilus.log'),'wx',0o600)
-      const process=spawn(launcher.application,launcher.args,{env:{...env,GTK_A11Y:'atspi',GSK_RENDERER:'cairo'},cwd:local.files,stdio:['ignore',log.fd,log.fd]});trackChild(process)
+      assert.equal(nautilusUsed,false,'Only one approved external file manager fixture window');nautilusUsed=true
+      let program='/usr/bin/nautilus'
+      try {await fs.access(program)} catch {program='/usr/bin/folio'}
+      const isNautilus=program==='/usr/bin/nautilus'
+      const evidence={role:'nautilus-fixture',application:program,status:'RUNNING',backend:'x11',receiverPolicy:isNautilus?'external-process-copy-only':'external-process-folio-drop'};(report.desktop.applications??=[]).push(evidence);await persist()
+      if(isNautilus) {
+        const reply=await exec('/usr/bin/gdbus',['call','--session','--dest','org.freedesktop.DBus','--object-path','/org/freedesktop/DBus','--method','org.freedesktop.DBus.NameHasOwner','org.gnome.Nautilus'],{env,timeout:3000})
+        assert.equal(reply.stdout.trim(),'(false,)','Never attach to an existing Nautilus')
+      } else {
+        const folioConfigDir=path.join(env.XDG_CONFIG_HOME,'folio')
+        await fs.mkdir(folioConfigDir,{recursive:true,mode:0o700})
+        await fs.writeFile(path.join(folioConfigDir,'folio.conf'),'[General]\nviewMode=list\nzoom=1\n',{mode:0o600})
+      }
+      const launcher=fixtureLauncher(repo,local.run,program,isNautilus?['--new-window',destination]:[destination]),log=await fs.open(path.join(local.run,'artifacts/nautilus.log'),'wx',0o600)
+      const appEnv=isNautilus?{...env,GTK_A11Y:'atspi',GSK_RENDERER:'cairo'}:{...env,QT_QPA_PLATFORM:'xcb',QT_QUICK_BACKEND:'software',LIBGL_ALWAYS_SOFTWARE:'1'}
+      const process=spawn(launcher.application,launcher.args,{env:appEnv,cwd:local.files,stdio:['ignore',log.fd,log.fd]});trackChild(process)
       let owner
       try {
         // Inspect only this exact spawned process and its direct namespace child.
-        const executable=await fs.realpath('/usr/bin/nautilus'),deadline=Date.now()+15_000
+        const executable=await fs.realpath(program),deadline=Date.now()+15_000
         while(Date.now()<deadline&&!owner) {
           const children=(await fs.readFile(`/proc/${process.pid}/task/${process.pid}/children`,'utf8')).trim().split(/\s+/).filter(Boolean).map(Number)
           assert.ok(children.length<=4,'Unexpected fixture process tree')
@@ -56,11 +66,11 @@ export function desktopApplications({repo,plan,local,env,candidate,tools,report,
           } catch(error) {if(!['ENOENT','ESRCH'].includes(error.code))throw error}
           if(!owner)await new Promise(r=>setTimeout(r,100))
         }
-        assert.ok(owner,'Nautilus identity must be captured before control');evidence.identity=owner
+        assert.ok(owner,'External file manager identity must be captured before control');evidence.identity=owner
         await assertCandidateAlive(owner);await action(owner,evidence);await assertCandidateAlive(owner);evidence.status='PASS'
       } finally {
         evidence.teardown=await teardown({candidate:owner});await stopDriver(process);await log.close();await persist()
-        assert.equal(evidence.teardown.status,'PASS','Owned Nautilus teardown must be proven')
+        assert.equal(evidence.teardown.status,'PASS','Owned external file manager teardown must be proven')
       }
     },
   }
