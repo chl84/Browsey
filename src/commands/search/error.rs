@@ -9,7 +9,6 @@ pub(super) enum SearchErrorCode {
     InvalidInput,
     InvalidQuery,
     InvalidPath,
-    UnsupportedFilenameEncoding,
     NotFound,
     CloudDisabled,
     Timeout,
@@ -21,8 +20,6 @@ pub(super) enum SearchErrorCode {
     BinaryMissing,
     InvalidConfig,
     Cancelled,
-    DatabaseOpenFailed,
-    DatabaseReadFailed,
     TaskFailed,
     UnknownError,
 }
@@ -33,7 +30,6 @@ impl ErrorCode for SearchErrorCode {
             Self::InvalidInput => "invalid_input",
             Self::InvalidQuery => "invalid_query",
             Self::InvalidPath => "invalid_path",
-            Self::UnsupportedFilenameEncoding => "unsupported_filename_encoding",
             Self::NotFound => "not_found",
             Self::CloudDisabled => "cloud_disabled",
             Self::Timeout => "timeout",
@@ -45,8 +41,6 @@ impl ErrorCode for SearchErrorCode {
             Self::BinaryMissing => "binary_missing",
             Self::InvalidConfig => "invalid_config",
             Self::Cancelled => "cancelled",
-            Self::DatabaseOpenFailed => "database_open_failed",
-            Self::DatabaseReadFailed => "database_read_failed",
             Self::TaskFailed => "task_failed",
             Self::UnknownError => "unknown_error",
         }

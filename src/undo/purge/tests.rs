@@ -87,19 +87,113 @@ fn clears_live_owned_backups_and_allows_new_allocations() {
 
 #[cfg(unix)]
 #[test]
-fn unsafe_session_is_retained_without_touching_symlink_targets() {
+fn links_are_removed_without_touching_their_targets() {
+    use std::os::unix::fs::symlink;
     let fixture = Fixture::new("purge-symlink");
     let base = fixture.0.join("backups");
-    let path = session(&base, "session-unsafe");
-    let target = fixture.0.join("outside");
-    fs::write(&target, b"keep").unwrap();
-    std::os::unix::fs::symlink(&target, path.join("link")).unwrap();
+    let path = session(&base, "session-links");
+    let outside = fixture.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), b"keep").unwrap();
+    // In a stored folder, in place of one, and beside the backups.
+    symlink(&outside, path.join("bucket/folder/link")).unwrap();
+    fs::create_dir(path.join("other")).unwrap();
+    symlink(outside.join("file"), path.join("other/name")).unwrap();
+    symlink(&outside, path.join("stray")).unwrap();
+    let result = delete_at(&base, &mut UndoManager::default()).unwrap();
+    assert_eq!(result.deleted_sessions, 1, "{:?}", result.errors);
+    assert!(result.errors.is_empty());
+    assert!(!path.exists());
+    assert_eq!(fs::read(outside.join("file")).unwrap(), b"keep");
+}
+
+/// Runs a test again where it may mount, or returns `None` where users may not.
+#[cfg(target_os = "linux")]
+fn with_private_mounts(test: &str, root: &Path) -> Option<std::process::Output> {
+    let output = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("undo::purge::tests::{test}"),
+            "--nocapture",
+        ])
+        .env("BROWSEY_TEST_MOUNT_ROOT", root)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .contains("mount ready")
+        .then_some(output)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn one_backup_that_must_stay_does_not_keep_the_others() {
+    let fixture = Fixture::new("purge-mount");
+    let base = fixture.0.join("backups");
+    let path = session(&base, "session-mounted");
+    fs::create_dir_all(path.join("second/project/server")).unwrap();
+    fs::write(path.join("second/project/local.txt"), b"backup").unwrap();
+    fs::write(path.join("second.origin.json"), b"record").unwrap();
+    match with_private_mounts("mounted_backup_child", &fixture.0) {
+        Some(output) => assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        None => eprintln!("skipped: no unprivileged user namespaces"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mounted_backup_child() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(root) = std::env::var_os("BROWSEY_TEST_MOUNT_ROOT") else {
+        return;
+    };
+    let base = Path::new(&root).join("backups");
+    let path = base.join("session-mounted");
+    let shared = Path::new(&root).join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("remote.txt"), b"remote").unwrap();
+    let cstring = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // A bind mount of the same filesystem: the device number does not tell.
+    let (from, to) = (
+        cstring(&shared),
+        cstring(&path.join("second/project/server")),
+    );
+    let mounted = unsafe {
+        libc::mount(
+            from.as_ptr(),
+            to.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if mounted != 0 {
+        return;
+    }
+    println!("mount ready");
     let result = delete_at(&base, &mut UndoManager::default()).unwrap();
     assert_eq!(result.retained_sessions, 1);
-    assert_eq!(result.errors.len(), 1);
-    assert!(path.join("bucket/folder/photo.jpg").exists());
-    assert!(path.join("bucket.recovery-required").exists());
-    assert_eq!(fs::read(target).unwrap(), b"keep");
+    assert!(result.errors[0].contains("server"), "{:?}", result.errors);
+    assert!(!path.join("bucket").exists());
+    assert!(!path.join("bucket.recovery-required").exists());
+    // The backup that stays is complete and keeps its record.
+    assert_eq!(
+        fs::read(path.join("second/project/local.txt")).unwrap(),
+        b"backup"
+    );
+    assert!(path.join("second.origin.json").exists());
+    assert_eq!(fs::read(shared.join("remote.txt")).unwrap(), b"remote");
+    // The removal itself must not enter a mount that appears after that check.
+    let backup = path.join("second/project");
+    let stopped = crate::undo::delete_tree_nofollow(&backup, &mut || Ok(())).unwrap_err();
+    assert_eq!(stopped.path, backup.join("server"));
+    assert_eq!(fs::read(shared.join("remote.txt")).unwrap(), b"remote");
 }
 
 #[test]

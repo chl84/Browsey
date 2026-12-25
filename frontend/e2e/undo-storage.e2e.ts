@@ -170,7 +170,7 @@ for (const [width, density] of [[900, 'Cozy'], [620, 'Compact']] as const) {
     await page.keyboard.press('Control+s')
     const settings = page.locator('.settings-modal')
     if (density === 'Compact') {
-      await settings.getByRole('button', { name: 'Cozy', exact: true }).click()
+      await settings.getByRole('combobox', { name: 'Density Cozy', exact: true }).click()
       await settings.getByRole('option', { name: 'Compact', exact: true }).click()
     }
     const scrollbarWidth = settings.locator('.form-label', { hasText: /^Scrollbar width$/ }).locator('+ .form-control input')

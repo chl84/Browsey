@@ -1,14 +1,18 @@
 //! One lazy watcher, scoped to editor copy directories. Idle sessions perform
 //! no hashing or cloud polling. Atomic editor replaces trigger the same debounce.
+//!
+//! Every window follows every automatic copy, including copies opened in other windows.
+//! Whichever window owns a changed copy first saves it, and the others find it saved. So a
+//! window that closes, or crashes, needs no handover.
 use super::*;
-use crate::{commands::cloud::providers::rclone::RcloneCloudProvider, runtime_lifecycle};
+use crate::{commands::cloud::providers::rclone::CloudWriteVersion, runtime_lifecycle};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, SyncSender},
-        Arc,
+        mpsc::{self, SyncSender, TrySendError},
+        Arc, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -46,19 +50,52 @@ pub(super) fn status(copy: &CloudWorkingCopy, bytes: u64, total: u64) -> CloudWr
     }
 }
 enum Message {
-    Register(Box<CloudWorkingCopy>),
     Changed(Vec<PathBuf>),
     Wake,
-    Stop,
 }
-struct Running {
-    sender: SyncSender<Message>,
+/// What the worker looks at besides file events. Unlike those it is never dropped, and
+/// adding to it never waits, not even while the event queue is full.
+#[derive(Default)]
+struct Inbox {
+    refresh: HashSet<String>,
+    finished: Vec<(String, SaveOutcome)>,
+}
+#[derive(Clone)]
+struct Mailbox {
+    inbox: Arc<Mutex<Inbox>>,
+    // File events were lost: every copy may have changed.
+    overflow: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    events: SyncSender<Message>,
+}
+impl Mailbox {
+    fn new() -> (Self, mpsc::Receiver<Message>) {
+        let (events, receiver) = mpsc::sync_channel(128);
+        let mailbox = Self {
+            inbox: Arc::default(),
+            overflow: Arc::default(),
+            stop: Arc::default(),
+            events,
+        };
+        (mailbox, receiver)
+    }
+    /// Returns false when the worker has ended.
+    fn post(&self, add: impl FnOnce(&mut Inbox)) -> bool {
+        add(&mut self.inbox.lock().unwrap_or_else(PoisonError::into_inner));
+        self.wake()
+    }
+    fn wake(&self) -> bool {
+        // A full queue wakes the worker just as well.
+        !matches!(
+            self.events.try_send(Message::Wake),
+            Err(TrySendError::Disconnected(_))
+        )
+    }
 }
 #[derive(Default)]
 struct CloudWritebackState {
-    running: Mutex<Option<Running>>,
-    statuses: Arc<Mutex<HashMap<String, CloudWritebackStatus>>>,
+    worker: Mutex<Option<Mailbox>>,
+    statuses: Mutex<HashMap<String, CloudWritebackStatus>>,
     removed: Mutex<HashSet<String>>,
 }
 fn is_removed(app: &tauri::AppHandle, id: &str) -> bool {
@@ -79,9 +116,9 @@ pub(super) fn forget(app: &tauri::AppHandle, id: &str) {
                 statuses.remove(id);
             }
         }
-        if let Ok(running) = state.running.lock() {
-            if let Some(running) = running.as_ref() {
-                let _ = running.sender.try_send(Message::Wake);
+        if let Ok(worker) = state.worker.lock() {
+            if let Some(worker) = worker.as_ref() {
+                worker.wake();
             }
         }
     }
@@ -126,60 +163,50 @@ pub fn cloud_writeback_statuses(
             }),
     )
 }
+fn worker(app: &tauri::AppHandle, state: &CloudWritebackState) -> CloudCommandResult<Mailbox> {
+    let mut worker = state.worker.lock().map_err(|_| {
+        CloudCommandError::new(
+            CloudCommandErrorCode::TaskFailed,
+            "Cloud saving watcher is unavailable",
+        )
+    })?;
+    if let Some(mailbox) = worker.as_ref() {
+        return Ok(mailbox.clone());
+    }
+    let (mailbox, receiver) = Mailbox::new();
+    let monitor = Monitor::new(app.clone(), root()?, mailbox.clone(), Pace::default());
+    std::thread::Builder::new()
+        .name("cloud-edit-save".into())
+        .spawn(move || monitor.run(receiver))
+        .map_err(|_| cannot_start())?;
+    *worker = Some(mailbox.clone());
+    Ok(mailbox)
+}
+fn cannot_start() -> CloudCommandError {
+    CloudCommandError::new(
+        CloudCommandErrorCode::TaskFailed,
+        "Cannot start cloud saving worker",
+    )
+}
 pub(crate) fn start_cloud_writeback(app: &tauri::AppHandle) {
     app.manage(CloudWritebackState::default());
-    // Only inspect manifest metadata at startup. Old copies stay manual and
-    // large local copies are hashed once, only when their own save is due.
-    let Ok(base) = root() else {
-        return;
-    };
-    if !base.is_dir() {
-        return;
+    // The worker reads the stored copies itself, off the main thread. Old copies stay
+    // manual, and large local copies are hashed only when their own check is due.
+    if let Err(error) = worker(app, &app.state::<CloudWritebackState>()) {
+        tracing::warn!(error = %error, "automatic cloud saving is unavailable");
     }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let Ok(entries) = fs::read_dir(&base) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if runtime_lifecycle::is_shutting_down(&app) {
-                return;
-            }
-            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if let Ok(copy) = load_manifest_at(&base, &id, false) {
-                if copy.auto_save {
-                    // Keep the persisted status while checking. Clean copies
-                    // must not look like new saves just because we restarted.
-                    if let Err(error) = register(&app, &copy) {
-                        let message = error.message().to_owned();
-                        let updated = sync::with_copy_lock(&id, || {
-                            let mut latest = load_manifest_at(&base, &id, false)?;
-                            latest.save_status = CloudSaveStatus::Error;
-                            latest.save_message = Some(message.clone());
-                            sync::persist(&base, &latest)?;
-                            Ok(latest)
-                        });
-                        if let Ok(updated) = updated {
-                            callback(&app)(&updated, 0, 0, false);
-                        }
-                    }
-                }
-            }
-        }
-    });
 }
 pub(crate) fn stop_cloud_writeback(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<CloudWritebackState>() {
-        if let Ok(running) = state.running.lock() {
-            if let Some(running) = running.as_ref() {
-                running.stop.store(true, Ordering::SeqCst);
-                let _ = running.sender.try_send(Message::Stop);
+        if let Ok(worker) = state.worker.lock() {
+            if let Some(worker) = worker.as_ref() {
+                worker.stop.store(true, Ordering::SeqCst);
+                worker.wake();
             }
         }
     }
 }
+/// Shows a copy this window opened or changed, and lets the worker follow it.
 pub(super) fn register(app: &tauri::AppHandle, copy: &CloudWorkingCopy) -> CloudCommandResult<()> {
     if is_removed(app, &copy.id) {
         return Ok(());
@@ -189,418 +216,608 @@ pub(super) fn register(app: &tauri::AppHandle, copy: &CloudWorkingCopy) -> Cloud
         return Ok(());
     };
     callback(app)(copy, 0, 0, false);
-    let mut running = state.running.lock().map_err(|_| {
-        CloudCommandError::new(
+    let alive = worker(app, &state)?.post(|inbox| {
+        inbox.refresh.insert(copy.id.clone());
+    });
+    if alive {
+        Ok(())
+    } else {
+        Err(CloudCommandError::new(
             CloudCommandErrorCode::TaskFailed,
-            "Cloud saving watcher is unavailable",
-        )
-    })?;
-    if running.is_none() {
-        let (sender, receiver) = mpsc::sync_channel(128);
-        let overflow = Arc::new(AtomicBool::new(false));
-        let callback_sender = sender.clone();
-        let callback_overflow = overflow.clone();
-        let watcher = notify::recommended_watcher(move |event: Result<Event, notify::Error>| {
-            let paths = match event {
-                Ok(event) if event.need_rescan() => {
-                    callback_overflow.store(true, Ordering::Relaxed);
-                    event.paths
-                }
-                Ok(event)
-                    if matches!(
-                        event.kind,
-                        EventKind::Create(_)
-                            | EventKind::Modify(_)
-                            | EventKind::Remove(_)
-                            | EventKind::Any
-                            | EventKind::Other
-                    ) =>
-                {
-                    event.paths
-                }
-                Ok(_) => return,
-                Err(_) => {
-                    callback_overflow.store(true, Ordering::Relaxed);
-                    Vec::new()
-                }
-            };
-            if callback_sender.try_send(Message::Changed(paths)).is_err() {
-                callback_overflow.store(true, Ordering::Relaxed);
-                let _ = callback_sender.try_send(Message::Wake);
-            }
-        })
-        .map_err(|_| {
-            CloudCommandError::new(
-                CloudCommandErrorCode::TaskFailed,
-                "File watching is unavailable; save your cloud copy manually",
-            )
-        })?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        let thread_app = app.clone();
-        std::thread::Builder::new()
-            .name("cloud-edit-save".into())
-            .spawn(move || {
-                run(thread_app, watcher, receiver, overflow, thread_stop);
-            })
-            .map_err(|_| {
-                CloudCommandError::new(
-                    CloudCommandErrorCode::TaskFailed,
-                    "Cannot start cloud saving worker",
-                )
-            })?;
-        *running = Some(Running { sender, stop });
+            "Cloud saving worker stopped",
+        ))
     }
-    // Registration is infrequent, unlike watcher callbacks. Keep all sessions
-    // even when a burst has filled the bounded event queue.
-    let sender = running
-        .as_ref()
-        .ok_or_else(|| {
-            CloudCommandError::new(
-                CloudCommandErrorCode::TaskFailed,
-                "Cloud saving worker stopped",
-            )
-        })?
-        .sender
-        .clone();
-    // Shutdown must be able to set the stop flag even if a registration waits
-    // behind a full queue while the worker is handling a network request.
-    drop(running);
-    sender
-        .send(Message::Register(Box::new(copy.clone())))
-        .map_err(|_| {
-            CloudCommandError::new(
-                CloudCommandErrorCode::TaskFailed,
-                "Cloud saving worker stopped",
-            )
-        })
 }
-fn schedule(copy: &CloudWorkingCopy) -> bool {
+/// Whether changes to this copy are saved automatically in its current state.
+pub(super) fn schedule(copy: &CloudWorkingCopy) -> bool {
     copy.auto_save
         && !matches!(
             copy.save_status,
             CloudSaveStatus::Conflict | CloudSaveStatus::Unsupported | CloudSaveStatus::Paused
         )
 }
-fn run(
-    app: tauri::AppHandle,
-    mut watcher: RecommendedWatcher,
-    receiver: mpsc::Receiver<Message>,
-    overflow: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-) {
-    let mut copies: HashMap<String, CloudWorkingCopy> = HashMap::new();
-    let mut watched: HashSet<PathBuf> = HashSet::new();
-    let mut pending: HashMap<String, Instant> = HashMap::new();
-    let mut attempts: HashMap<String, u32> = HashMap::new();
-    let on_status = callback(&app);
-    while !stop.load(Ordering::Relaxed) && !runtime_lifecycle::is_shutting_down(&app) {
-        // Cleanup wakes the worker; a full queue also reaches this branch on
-        // its next iteration. No extra timer or periodic disk scan is needed.
-        let removed_ids: Vec<_> = app
-            .try_state::<CloudWritebackState>()
-            .and_then(|state| {
-                state.removed.lock().ok().map(|removed| {
-                    if removed.is_empty() {
-                        return Vec::new();
-                    }
-                    copies
-                        .keys()
-                        .filter(|id| removed.contains(*id))
-                        .cloned()
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
-        for id in removed_ids {
-            if let Some(copy) = copies.remove(&id) {
-                if let Some(directory) = Path::new(&copy.local_path).parent() {
-                    let _ = watcher.unwatch(directory);
-                    watched.remove(directory);
-                }
-            }
-            pending.remove(&id);
-            attempts.remove(&id);
-        }
-        let wait = pending
-            .values()
-            .min()
-            .map(|at| at.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_secs(30));
-        match receiver.recv_timeout(wait) {
-            Ok(Message::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok(Message::Register(copy)) => {
-                let mut copy = *copy;
-                if is_removed(&app, &copy.id) {
-                    continue;
-                }
-                let directory = Path::new(&copy.local_path).parent().map(Path::to_path_buf);
-                if copy.auto_save {
-                    if let Some(directory) = directory {
-                        if !watched.contains(&directory) {
-                            if watcher
-                                .watch(&directory, RecursiveMode::NonRecursive)
-                                .is_err()
-                            {
-                                let message =
-                                    "File watching failed. Your local copy is kept; use Save to original.";
-                                copy.save_status = CloudSaveStatus::Error;
-                                copy.save_message = Some(message.into());
-                                copy.auto_save = false;
-                                if let Ok(base) = root() {
-                                    if let Ok(updated) = sync::with_copy_lock(&copy.id, || {
-                                        let mut latest = load_manifest_at(&base, &copy.id, false)?;
-                                        latest.save_status = CloudSaveStatus::Error;
-                                        latest.save_message = Some(message.into());
-                                        latest.auto_save = false;
-                                        sync::persist(&base, &latest)?;
-                                        Ok(latest)
-                                    }) {
-                                        copy = updated;
-                                    }
-                                }
-                                on_status(&copy, 0, 0, false);
-                            } else {
-                                watched.insert(directory);
-                            }
-                        }
-                    }
-                } else if let Some(directory) = directory {
-                    let _ = watcher.unwatch(&directory);
-                    watched.remove(&directory);
-                    pending.remove(&copy.id);
-                }
-                if schedule(&copy) {
-                    pending.insert(
-                        copy.id.clone(),
-                        Instant::now() + Duration::from_millis(1500),
-                    );
-                }
-                copies.insert(copy.id.clone(), copy);
-            }
-            Ok(Message::Changed(paths)) => {
-                for copy in copies.values_mut().filter(|copy| schedule(copy)) {
-                    let local = Path::new(&copy.local_path);
-                    if paths
-                        .iter()
-                        .any(|p| p == local || Some(p.as_path()) == local.parent())
-                    {
-                        pending.insert(
-                            copy.id.clone(),
-                            Instant::now() + Duration::from_millis(1500),
-                        );
-                        attempts.remove(&copy.id);
-                        if copy.save_status != CloudSaveStatus::Pending {
-                            copy.save_status = CloudSaveStatus::Pending;
-                            on_status(copy, 0, 0, false);
-                        }
-                    }
-                }
-            }
-            Ok(Message::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if overflow.swap(false, Ordering::Relaxed) {
-            for copy in copies.values().filter(|c| schedule(c)) {
-                pending.insert(
-                    copy.id.clone(),
-                    Instant::now() + Duration::from_millis(1500),
-                );
+fn retryable(error: &CloudCommandError) -> bool {
+    matches!(
+        error.code(),
+        CloudCommandErrorCode::NetworkError
+            | CloudCommandErrorCode::Timeout
+            | CloudCommandErrorCode::RateLimited
+            | CloudCommandErrorCode::TaskFailed
+            | CloudCommandErrorCode::Cancelled
+            // Saving continues by itself once cloud support is switched on again.
+            | CloudCommandErrorCode::CloudDisabled
+    )
+}
+const MISSING_FILE_CHECKS: u32 = 3;
+const MISSING_FILE: &str =
+    "The local copy was moved or deleted. Put it back, or open the cloud file again.";
+
+enum SaveOutcome {
+    Saved(Box<CloudWorkingCopy>),
+    /// Another window owns the copy.
+    Busy,
+    /// Browsey is closing.
+    Stopped,
+    Failed(CloudCommandError),
+}
+/// The window a monitor works for.
+trait Window: Clone + Send + 'static {
+    fn is_closing(&self) -> bool;
+    /// Whether this window removed the copy itself.
+    fn is_removed(&self, id: &str) -> bool;
+    /// Another window removed the copy.
+    fn gone(&self, id: &str);
+    fn on_status(&self) -> StatusCallback;
+    /// Uploads a changed copy. Runs on its own thread and may take as long as it needs.
+    fn save(&self, base: &Path, id: &str) -> SaveOutcome;
+}
+impl Window for tauri::AppHandle {
+    fn is_closing(&self) -> bool {
+        runtime_lifecycle::is_shutting_down(self)
+    }
+    fn is_removed(&self, id: &str) -> bool {
+        is_removed(self, id)
+    }
+    fn gone(&self, id: &str) {
+        if let Some(state) = self.try_state::<CloudWritebackState>() {
+            if let Ok(mut statuses) = state.statuses.lock() {
+                statuses.remove(id);
             }
         }
-        let due: Vec<_> = pending
-            .iter()
-            .filter(|(_, at)| **at <= Instant::now())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in due {
-            pending.remove(&id);
-            if stop.load(Ordering::Relaxed) || runtime_lifecycle::is_shutting_down(&app) {
-                break;
-            }
-            let Some(previous) = copies.get(&id).cloned() else {
-                continue;
-            };
-            if is_removed(&app, &id) {
-                continue;
-            }
-            let loaded = root().and_then(|base| load_manifest_at(&base, &id, false));
-            // A detached/removed working copy must never fall back to a stale
-            // manifest and trigger cloud I/O or recreate save-error status.
-            if loaded
-                .as_ref()
-                .is_err_and(|error| error.code() == CloudCommandErrorCode::NotFound)
-            {
-                continue;
-            }
-            let copy = loaded.unwrap_or(previous);
-            copies.insert(id.clone(), copy.clone());
-            if !schedule(&copy) {
-                continue;
-            }
-            let Some(_activity) = runtime_lifecycle::try_enter_background_job_from_app(&app) else {
-                break;
-            };
-            let result = (|| {
-                super::super::ensure_cloud_enabled()?;
-                let base = root()?;
-                let source = CloudPath::parse(&copy.source_path)
-                    .map_err(super::super::map_cloud_path_error)?;
-                super::super::limits::with_cloud_remote_permits(
-                    vec![source.remote().into()],
-                    || {
-                        let provider: RcloneCloudProvider =
-                            super::super::configured_rclone_provider()
-                                .map_err(CloudCommandError::from)?;
-                        sync::save_original_at(
-                            &base,
-                            &id,
-                            &provider,
-                            stop.clone(),
-                            on_status.clone(),
-                        )
-                    },
-                )
-            })();
-            match result {
-                Ok(copy) => {
-                    attempts.remove(&id);
-                    if copy.dirty {
-                        pending.insert(id.clone(), Instant::now() + Duration::from_millis(1500));
-                    }
-                    copies.insert(id, copy);
-                }
-                Err(error) => {
-                    if is_removed(&app, &id) {
-                        if let Some(removed_copy) = copies.remove(&id) {
-                            if let Some(directory) = Path::new(&removed_copy.local_path).parent() {
-                                let _ = watcher.unwatch(directory);
-                                watched.remove(directory);
-                            }
-                        }
-                        pending.remove(&id);
-                        attempts.remove(&id);
-                        continue;
-                    }
-                    if error.code() == CloudCommandErrorCode::NotFound {
-                        let reloaded = root().and_then(|base| load_manifest_at(&base, &id, false));
-                        match reloaded {
-                            Ok(latest) => {
-                                // Remote item disappeared while the local working copy
-                                // remains; `save_original_at` already marked it Conflict.
-                                copies.insert(id, latest);
-                            }
-                            Err(_) => {
-                                // Local working copy directory/manifest disappeared: stop
-                                // watching and clear any stale Pending badge in the UI.
-                                if let Some(removed_copy) = copies.remove(&id) {
-                                    if let Some(directory) =
-                                        Path::new(&removed_copy.local_path).parent()
-                                    {
-                                        let _ = watcher.unwatch(directory);
-                                        watched.remove(directory);
-                                    }
-                                }
-                                pending.remove(&id);
-                                attempts.remove(&id);
-                                forget(&app, &id);
-                            }
-                        }
-                        continue;
-                    }
-                    let error_code = error.code();
-                    let error_message = error.message().to_owned();
-                    let mut copy = root()
-                        .and_then(|base| {
-                            sync::with_copy_lock(&id, || {
-                                let mut latest = load_manifest_at(&base, &id, false)?;
-                                if !matches!(
-                                    latest.save_status,
-                                    CloudSaveStatus::Conflict | CloudSaveStatus::Unsupported
-                                ) {
-                                    latest.save_status =
-                                        if error_code == CloudCommandErrorCode::Cancelled {
-                                            CloudSaveStatus::Pending
-                                        } else {
-                                            CloudSaveStatus::Error
-                                        };
-                                    latest.save_message = Some(error_message.clone());
-                                    sync::persist(&base, &latest)?;
-                                }
-                                Ok(latest)
-                            })
-                        })
-                        .unwrap_or(copy);
-                    if !matches!(
-                        copy.save_status,
-                        CloudSaveStatus::Conflict | CloudSaveStatus::Unsupported
-                    ) {
-                        if copy.save_message.as_deref() != Some(error_message.as_str()) {
-                            copy.save_status = if error_code == CloudCommandErrorCode::Cancelled {
-                                CloudSaveStatus::Pending
-                            } else {
-                                CloudSaveStatus::Error
-                            };
-                            copy.save_message = Some(error_message);
-                        }
-                        on_status(&copy, 0, 0, false);
-                    }
-                    let retry = matches!(
-                        error.code(),
-                        CloudCommandErrorCode::NetworkError
-                            | CloudCommandErrorCode::Timeout
-                            | CloudCommandErrorCode::RateLimited
-                            | CloudCommandErrorCode::TaskFailed
-                            | CloudCommandErrorCode::Cancelled
-                    );
-                    if retry && schedule(&copy) {
-                        let attempt = attempts.entry(id.clone()).or_default();
-                        *attempt = attempt.saturating_add(1);
-                        let seconds = if error.code() == CloudCommandErrorCode::Cancelled {
-                            2
-                        } else {
-                            5u64.saturating_mul(3u64.saturating_pow((*attempt).min(5)))
-                                .min(300)
-                        };
-                        pending.insert(id.clone(), Instant::now() + Duration::from_secs(seconds));
-                    }
-                    copies.insert(id, copy);
-                }
-            }
+        runtime_lifecycle::emit_if_running(self, "cloud-working-copy-removed", id.to_owned());
+    }
+    fn on_status(&self) -> StatusCallback {
+        callback(self)
+    }
+    fn save(&self, base: &Path, id: &str) -> SaveOutcome {
+        if let Err(error) = super::super::ensure_cloud_enabled() {
+            return SaveOutcome::Failed(error);
+        }
+        let Some(_activity) = runtime_lifecycle::try_enter_background_job_from_app(self) else {
+            return SaveOutcome::Stopped;
+        };
+        let _mutation = crate::tasks::mutations::begin("Uploading files");
+        // Registered like any other task, so closing the window cancels this upload too.
+        let cancel = self
+            .state::<crate::tasks::CancelState>()
+            .register(format!("cloud-edit-save-{id}"));
+        let Ok(cancel) = cancel else {
+            return SaveOutcome::Failed(sync::registry_error());
+        };
+        let stop = cancel.token();
+        let saved = (|| {
+            let copy = load_manifest_at(base, id, false)?;
+            let source =
+                CloudPath::parse(&copy.source_path).map_err(super::super::map_cloud_path_error)?;
+            super::super::limits::with_cancellable_cloud_permits(
+                vec![source.remote().into()],
+                Some(&stop),
+                || {
+                    let provider = super::super::configured_rclone_provider()
+                        .map_err(CloudCommandError::from)?;
+                    // Never wait for another window's upload while holding a transfer slot.
+                    let Some(owner) = owner::acquire_within(base, id, owner::LOCAL_CHECK)? else {
+                        return Ok(None);
+                    };
+                    let on_status = callback(self);
+                    sync::save_original(&owner, base, id, &provider, stop.clone(), on_status)
+                        .map(Some)
+                },
+            )
+        })();
+        match saved {
+            Ok(Some(copy)) => SaveOutcome::Saved(Box::new(copy)),
+            Ok(None) => SaveOutcome::Busy,
+            Err(_) if stop.load(Ordering::Relaxed) => SaveOutcome::Stopped,
+            Err(error) => SaveOutcome::Failed(error),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn conflicts_and_paused_sessions_do_not_retry_on_editor_events() {
-        let base =
-            std::env::temp_dir().join(format!("browsey-monitor-policy-{}", std::process::id()));
-        fs::create_dir_all(&base).unwrap();
-        let cached = base.join("cached");
-        fs::write(&cached, b"original").unwrap();
-        let mut copy = create_at(
-            &base.join("workspaces"),
-            &CloudPath::parse("rclone://work/file.txt").unwrap(),
-            &cached,
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(!schedule(&copy));
-        copy.auto_save = true;
-        assert!(schedule(&copy));
-        for state in [
-            CloudSaveStatus::Conflict,
-            CloudSaveStatus::Paused,
-            CloudSaveStatus::Unsupported,
-        ] {
-            copy.save_status = state;
-            assert!(!schedule(&copy));
-        }
-        copy.save_status = CloudSaveStatus::Error;
-        assert!(schedule(&copy));
-        fs::remove_dir_all(base).unwrap();
+#[derive(Clone, Copy)]
+struct Pace {
+    /// Quiet time after the last file event before a copy is checked.
+    settle: Duration,
+    /// Until a copy that another window owns is looked at again.
+    busy: Duration,
+    /// Between two looks at the storage folder for what other windows did.
+    look_around: Duration,
+    /// Grows threefold with every failed attempt, up to five minutes.
+    retry: Duration,
+}
+impl Pace {
+    fn after_failures(&self, attempts: u32) -> Duration {
+        self.retry
+            .saturating_mul(3u32.pow(attempts.min(5)))
+            .min(Duration::from_secs(300))
     }
 }
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            settle: Duration::from_millis(1500),
+            busy: Duration::from_secs(2),
+            look_around: Duration::from_secs(30),
+            retry: Duration::from_secs(5),
+        }
+    }
+}
+type FileStamp = Option<(u64, SystemTime)>;
+fn file_stamp(copy: &CloudWorkingCopy) -> FileStamp {
+    let meta = fs::symlink_metadata(&copy.local_path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+struct Followed {
+    copy: CloudWorkingCopy,
+    /// The cloud version this window last knew the copy was saved as.
+    saved_as: Option<CloudWriteVersion>,
+    watched: bool,
+    /// The local file when it was last checked. Finds changes that caused no file event.
+    stamp: FileStamp,
+    due: Option<Instant>,
+    attempts: u32,
+    saving: bool,
+}
+impl Followed {
+    fn due_in(&mut self, wait: Duration) {
+        let at = Instant::now() + wait;
+        self.due = Some(self.due.map_or(at, |due| due.min(at)));
+    }
+}
+struct Monitor<W: Window> {
+    window: W,
+    base: PathBuf,
+    mailbox: Mailbox,
+    pace: Pace,
+    on_status: StatusCallback,
+    watcher: Option<RecommendedWatcher>,
+    copies: HashMap<String, Followed>,
+}
+impl<W: Window> Monitor<W> {
+    fn new(window: W, base: PathBuf, mailbox: Mailbox, pace: Pace) -> Self {
+        Self {
+            on_status: window.on_status(),
+            window,
+            base,
+            mailbox,
+            pace,
+            watcher: None,
+            copies: HashMap::new(),
+        }
+    }
+    fn stopping(&self) -> bool {
+        self.mailbox.stop.load(Ordering::Relaxed) || self.window.is_closing()
+    }
+    fn run(mut self, receiver: mpsc::Receiver<Message>) {
+        let mut look_around = Instant::now();
+        while !self.stopping() {
+            if Instant::now() >= look_around {
+                self.look_around();
+                look_around = Instant::now() + self.pace.look_around;
+            }
+            self.check_due();
+            let next = self
+                .copies
+                .values()
+                .filter(|copy| !copy.saving)
+                .filter_map(|copy| copy.due)
+                .min()
+                .map_or(look_around, |due| due.min(look_around));
+            match receiver.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(Message::Changed(paths)) => self.files_changed(&paths),
+                Ok(Message::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            self.read_inbox();
+        }
+    }
+    fn read_inbox(&mut self) {
+        let inbox = std::mem::take(
+            &mut *self
+                .mailbox
+                .inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (id, outcome) in inbox.finished {
+            self.finished(&id, outcome);
+        }
+        let removed: Vec<_> = self
+            .copies
+            .keys()
+            .filter(|id| self.window.is_removed(id))
+            .cloned()
+            .collect();
+        for id in removed {
+            self.unfollow(&id);
+        }
+        for id in inbox.refresh {
+            // A save that is still running reads the stored copy again when it ends.
+            let saving = self.copies.get(&id).is_some_and(|copy| copy.saving);
+            if !saving && !self.window.is_removed(&id) {
+                self.follow_stored(&id);
+            }
+        }
+        if self.mailbox.overflow.swap(false, Ordering::Relaxed) {
+            let settle = self.pace.settle;
+            for copy in self.copies.values_mut().filter(|c| schedule(&c.copy)) {
+                copy.due_in(settle);
+            }
+        }
+    }
+    /// Learns what other windows opened, changed or removed, and which files changed
+    /// without an event, for example because the folder could not be watched.
+    fn look_around(&mut self) {
+        let entries = match fs::read_dir(&self.base) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return,
+        };
+        let mut present = HashSet::new();
+        for entry in entries.into_iter().flatten().flatten() {
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if session_dir(&self.base, &id).is_err() || self.window.is_removed(&id) {
+                continue;
+            }
+            // Work in progress here ends with a fresh look at the stored copy anyway.
+            if !self
+                .copies
+                .get(&id)
+                .is_some_and(|copy| copy.saving || copy.due.is_some())
+            {
+                self.follow_stored(&id);
+            }
+            present.insert(id);
+        }
+        let gone: Vec<_> = self
+            .copies
+            .keys()
+            .filter(|id| !present.contains(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.unfollow(&id);
+            self.window.gone(&id);
+        }
+        let mut unwatched = Vec::new();
+        for (id, copy) in &mut self.copies {
+            if !copy.saving && schedule(&copy.copy) && file_stamp(&copy.copy) != copy.stamp {
+                copy.due_in(self.pace.settle);
+            }
+            if !copy.watched {
+                unwatched.push(id.clone());
+            }
+        }
+        for id in unwatched {
+            self.watch(&id);
+        }
+    }
+    fn follow_stored(&mut self, id: &str) {
+        // Incomplete and damaged sessions stay on disk for manual recovery.
+        if let Ok(copy) = load_manifest_at(&self.base, id, false) {
+            self.follow(copy);
+        }
+    }
+    /// Takes over the stored state of a copy, whoever changed it.
+    fn follow(&mut self, copy: CloudWorkingCopy) {
+        let id = copy.id.clone();
+        if !copy.auto_save {
+            if self.copies.contains_key(&id) {
+                self.unfollow(&id);
+                (self.on_status)(&copy, 0, 0, false);
+            }
+            return;
+        }
+        match self.copies.entry(id.clone()) {
+            Entry::Vacant(entry) => {
+                let check = schedule(&copy);
+                let followed = entry.insert(Followed {
+                    saved_as: copy.write_version.clone(),
+                    copy: copy.clone(),
+                    watched: false,
+                    stamp: None,
+                    due: None,
+                    attempts: 0,
+                    saving: false,
+                });
+                if check {
+                    followed.due_in(self.pace.settle);
+                }
+                // Watch first, so that no change after this announcement is missed.
+                self.watch(&id);
+                // Keep the stored status while checking. Clean copies must not
+                // look like new saves just because a window was opened.
+                (self.on_status)(&copy, 0, 0, false);
+            }
+            Entry::Occupied(mut entry) => {
+                let followed = entry.get_mut();
+                if followed.copy == copy {
+                    return;
+                }
+                // A check that is due stays due: the file may have changed since this state
+                // was stored.
+                match copy.save_status {
+                    // See how the save ends, or take it over.
+                    CloudSaveStatus::Pending | CloudSaveStatus::Uploading => {
+                        followed.due_in(self.pace.settle);
+                    }
+                    CloudSaveStatus::Error => {
+                        followed.attempts = followed.attempts.saturating_add(1);
+                        followed.due_in(self.pace.after_failures(followed.attempts));
+                    }
+                    _ => {
+                        followed.saved_as = copy.write_version.clone();
+                        followed.attempts = 0;
+                    }
+                }
+                followed.copy = copy;
+                (self.on_status)(&followed.copy, 0, 0, false);
+            }
+        }
+    }
+    fn unfollow(&mut self, id: &str) {
+        let Some(copy) = self.copies.remove(id) else {
+            return;
+        };
+        let directory = Path::new(&copy.copy.local_path).parent();
+        if let (true, Some(watcher), Some(directory)) =
+            (copy.watched, self.watcher.as_mut(), directory)
+        {
+            let _ = watcher.unwatch(directory);
+        }
+    }
+    fn watch(&mut self, id: &str) {
+        let Some(copy) = self.copies.get_mut(id) else {
+            return;
+        };
+        let Some(directory) = Path::new(&copy.copy.local_path).parent() else {
+            return;
+        };
+        if self.watcher.is_none() {
+            self.watcher = file_watcher(&self.mailbox).ok();
+        }
+        copy.watched = self.watcher.as_mut().is_some_and(|watcher| {
+            watcher
+                .watch(directory, RecursiveMode::NonRecursive)
+                .is_ok()
+        });
+        if !copy.watched {
+            tracing::debug!(
+                id,
+                "cannot watch a cloud working copy; looking at it regularly"
+            );
+        }
+    }
+    fn files_changed(&mut self, paths: &[PathBuf]) {
+        for (id, followed) in &mut self.copies {
+            let local = Path::new(&followed.copy.local_path);
+            if !paths
+                .iter()
+                .any(|p| p == local || Some(p.as_path()) == local.parent())
+            {
+                continue;
+            }
+            if followed.saving {
+                followed.due = Some(Instant::now() + self.pace.settle);
+                continue;
+            }
+            if followed.due.is_none() {
+                // Another window may have paused, resumed or repaired this copy.
+                if let Ok(copy) = load_manifest_at(&self.base, id, false) {
+                    followed.copy = copy;
+                }
+            }
+            if !schedule(&followed.copy) {
+                continue;
+            }
+            followed.due = Some(Instant::now() + self.pace.settle);
+            followed.attempts = 0;
+            if followed.copy.save_status != CloudSaveStatus::Pending {
+                followed.copy.save_status = CloudSaveStatus::Pending;
+                (self.on_status)(&followed.copy, 0, 0, false);
+            }
+        }
+    }
+    fn check_due(&mut self) {
+        let now = Instant::now();
+        let due: Vec<_> = self
+            .copies
+            .iter()
+            .filter(|(_, copy)| !copy.saving && copy.due.is_some_and(|due| due <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            if self.stopping() {
+                return;
+            }
+            self.check(&id);
+        }
+    }
+    fn check(&mut self, id: &str) {
+        let Some(followed) = self.copies.get_mut(id) else {
+            return;
+        };
+        followed.due = None;
+        followed.stamp = file_stamp(&followed.copy);
+        match sync::check_local(&self.base, id) {
+            Ok(sync::LocalCheck::Settled(copy)) if !copy.auto_save => self.follow(*copy),
+            Ok(sync::LocalCheck::Settled(copy)) => {
+                followed.attempts = 0;
+                followed.copy = *copy;
+                // Always tell: this window may still announce a save that another one made,
+                // or that a conflict has stopped since.
+                let saved = followed.copy.save_status == CloudSaveStatus::Saved;
+                let completed = saved && followed.saved_as != followed.copy.write_version;
+                if saved {
+                    followed.saved_as = followed.copy.write_version.clone();
+                }
+                (self.on_status)(&followed.copy, 0, 0, completed);
+            }
+            Ok(sync::LocalCheck::Changed) => {
+                // Edited while no window was open. It may have to wait for a transfer slot.
+                if followed.copy.save_status == CloudSaveStatus::Saved {
+                    followed.copy.save_status = CloudSaveStatus::Pending;
+                    (self.on_status)(&followed.copy, 0, 0, false);
+                }
+                self.save(id);
+            }
+            Ok(sync::LocalCheck::Busy) => self.wait_for_owner(id),
+            Err(error) => self.failed(id, error),
+        }
+    }
+    /// Uploads on a thread of its own: a large file must not hold up other documents.
+    fn save(&mut self, id: &str) {
+        let (window, base, mailbox) =
+            (self.window.clone(), self.base.clone(), self.mailbox.clone());
+        let key = id.to_owned();
+        let started = std::thread::Builder::new()
+            .name("cloud-edit-upload".into())
+            .spawn(move || {
+                let work = std::panic::AssertUnwindSafe(|| window.save(&base, &key));
+                let outcome = std::panic::catch_unwind(work)
+                    .unwrap_or_else(|_| SaveOutcome::Failed(sync::registry_error()));
+                mailbox.post(|inbox| inbox.finished.push((key, outcome)));
+            });
+        if started.is_err() {
+            self.failed(id, cannot_start());
+        } else if let Some(followed) = self.copies.get_mut(id) {
+            followed.saving = true;
+        }
+    }
+    fn finished(&mut self, id: &str, outcome: SaveOutcome) {
+        let Some(followed) = self.copies.get_mut(id) else {
+            return;
+        };
+        followed.saving = false;
+        match outcome {
+            SaveOutcome::Saved(copy) => {
+                followed.attempts = 0;
+                followed.saved_as = copy.write_version.clone();
+                if copy.dirty {
+                    followed.due_in(self.pace.settle);
+                }
+                followed.copy = *copy;
+                // It may have been paused while the upload ran.
+                if let Ok(stored) = load_manifest_at(&self.base, id, false) {
+                    if !stored.auto_save {
+                        self.follow(stored);
+                    }
+                }
+            }
+            SaveOutcome::Busy => self.wait_for_owner(id),
+            SaveOutcome::Stopped => followed.due = Some(Instant::now() + self.pace.look_around),
+            SaveOutcome::Failed(error) => self.failed(id, error),
+        }
+    }
+    fn wait_for_owner(&mut self, id: &str) {
+        let Some(followed) = self.copies.get_mut(id) else {
+            return;
+        };
+        followed.due_in(self.pace.busy);
+        if let Ok(stored) = load_manifest_at(&self.base, id, false) {
+            if stored.save_status != followed.copy.save_status {
+                followed.copy = stored;
+                (self.on_status)(&followed.copy, 0, 0, false);
+            }
+        }
+    }
+    fn failed(&mut self, id: &str, error: CloudCommandError) {
+        if session_dir(&self.base, id).is_err() {
+            // Moved to the trash by another window, or by hand.
+            self.unfollow(id);
+            self.window.gone(id);
+            return;
+        }
+        let Some(followed) = self.copies.get_mut(id) else {
+            return;
+        };
+        if file_stamp(&followed.copy).is_none() {
+            // An editor may take a moment to replace the file.
+            followed.stamp = None;
+            followed.attempts = followed.attempts.saturating_add(1);
+            if followed.attempts < MISSING_FILE_CHECKS {
+                followed.due_in(self.pace.settle);
+                return;
+            }
+            // Nothing can be saved until the file is back, and then its stamp differs.
+            followed.copy.save_status = CloudSaveStatus::Error;
+            followed.copy.save_message = Some(MISSING_FILE.into());
+            (self.on_status)(&followed.copy, 0, 0, false);
+            return;
+        }
+        match sync::record_failure(&self.base, id, &error) {
+            Ok(Some(stored)) => followed.copy = stored,
+            Ok(None) => return self.wait_for_owner(id),
+            Err(_) => {
+                followed.copy.save_status = CloudSaveStatus::Error;
+                followed.copy.save_message = Some(error.message().to_owned());
+            }
+        }
+        (self.on_status)(&followed.copy, 0, 0, false);
+        if retryable(&error) && schedule(&followed.copy) {
+            if error.code() == CloudCommandErrorCode::Cancelled {
+                followed.due_in(self.pace.busy);
+            } else {
+                followed.attempts = followed.attempts.saturating_add(1);
+                followed.due_in(self.pace.after_failures(followed.attempts));
+            }
+        }
+    }
+}
+fn file_watcher(mailbox: &Mailbox) -> notify::Result<RecommendedWatcher> {
+    let mailbox = mailbox.clone();
+    notify::recommended_watcher(move |event: Result<Event, notify::Error>| {
+        let paths = match event {
+            Ok(event) if event.need_rescan() => {
+                mailbox.overflow.store(true, Ordering::Relaxed);
+                event.paths
+            }
+            Ok(event)
+                if matches!(
+                    event.kind,
+                    EventKind::Create(_)
+                        | EventKind::Modify(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Any
+                        | EventKind::Other
+                ) =>
+            {
+                event.paths
+            }
+            Ok(_) => return,
+            Err(_) => {
+                mailbox.overflow.store(true, Ordering::Relaxed);
+                Vec::new()
+            }
+        };
+        if mailbox.events.try_send(Message::Changed(paths)).is_err() {
+            // The queue is full, so the worker wakes up and sees the flag.
+            mailbox.overflow.store(true, Ordering::Relaxed);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests;

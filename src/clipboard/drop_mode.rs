@@ -1,9 +1,9 @@
-use crate::fs_utils::sanitize_path_follow;
+use crate::fs_utils::{on_different_gvfs_mounts, sanitize_path_follow};
 use std::{fs, path::Path};
 
 use super::{
-    error::{map_api_result, ClipboardError, ClipboardErrorCode, ClipboardResult},
-    ClipboardMode,
+    error::{ClipboardError, ClipboardErrorCode, ClipboardResult},
+    run_blocking, ClipboardMode,
 };
 
 #[cfg(unix)]
@@ -29,6 +29,9 @@ fn filesystem_key(path: &Path) -> Option<String> {
 }
 
 fn should_copy_for_drop(src: &Path, dest: &Path) -> bool {
+    if on_different_gvfs_mounts(src, dest) {
+        return true;
+    }
     match (filesystem_key(src), filesystem_key(dest)) {
         (Some(src_key), Some(dest_key)) => src_key != dest_key,
         _ => true,
@@ -74,18 +77,19 @@ pub(super) fn resolve_drop_clipboard_mode_impl(
 }
 
 #[tauri::command]
-pub fn resolve_drop_clipboard_mode(
+pub async fn resolve_drop_clipboard_mode(
     paths: Vec<String>,
     dest: String,
     prefer_copy: bool,
 ) -> crate::errors::api_error::ApiResult<String> {
-    map_api_result(
+    run_blocking("Drop", move || {
         resolve_drop_clipboard_mode_impl(paths, dest, prefer_copy).map(|mode| {
             match mode {
                 ClipboardMode::Copy => "copy",
                 ClipboardMode::Cut => "cut",
             }
             .to_string()
-        }),
-    )
+        })
+    })
+    .await
 }

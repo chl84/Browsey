@@ -5,16 +5,20 @@ use tracing::debug;
 #[cfg(target_os = "windows")]
 use std::path::Prefix;
 
+pub mod attributes;
 mod copy_content;
 #[cfg(test)]
 pub(crate) mod copy_test_hooks;
 mod error;
 mod file_identity;
 mod file_state;
+pub mod mounts;
+mod tree_fingerprint;
 
 pub(crate) use copy_content::{verify_copy_content, DigestWriter};
 pub(crate) use file_identity::FileIdentity;
-pub(crate) use file_state::{FileState, TreeSnapshot};
+pub(crate) use file_state::{copied_size, FileState, Links, TreeSnapshot};
+pub(crate) use tree_fingerprint::TreeFingerprint;
 
 pub use error::{FsUtilsError, FsUtilsErrorCode, FsUtilsResult};
 
@@ -60,6 +64,35 @@ pub(crate) fn is_gvfs_mount_path(path: &Path) -> bool {
 #[cfg(target_os = "windows")]
 pub(crate) fn is_gvfs_mount_path(_path: &Path) -> bool {
     false
+}
+
+/// Every server, share and phone below the GVFS root is a filesystem of its own,
+/// although the kernel sees one filesystem with one device number. A path
+/// outside the root is on none of them.
+pub(crate) fn on_different_gvfs_mounts(a: &Path, b: &Path) -> bool {
+    fn mount(path: &Path) -> Option<&Path> {
+        path.ancestors()
+            .take_while(|path| is_gvfs_mount_path(path))
+            .last()
+    }
+    mount(a) != mount(b)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn every_gvfs_mount_is_a_filesystem_of_its_own() {
+    let phone = Path::new("/run/user/1000/gvfs/mtp:host=phone");
+    let server = Path::new("/run/user/1000/gvfs/sftp:host=server,user=u");
+    let photo = phone.join("DCIM/a.jpg");
+    assert!(on_different_gvfs_mounts(&photo, &server.join("srv")));
+    assert!(on_different_gvfs_mounts(&photo, server));
+    assert!(on_different_gvfs_mounts(&photo, Path::new("/home/u")));
+    assert!(!on_different_gvfs_mounts(&photo, &phone.join("Music")));
+    assert!(!on_different_gvfs_mounts(&photo, phone));
+    assert!(!on_different_gvfs_mounts(
+        Path::new("/home/u/gvfs/a/x"),
+        Path::new("/home/u/gvfs/b")
+    ));
 }
 
 /// GVFS MTP mounts cannot reliably set file/directory modification times.
@@ -190,8 +223,13 @@ pub fn sanitize_path_follow(raw: &str, forbid_root: bool) -> FsUtilsResult<PathB
     Ok(normalize_verbatim(&canon))
 }
 
+/// Linux allows a backslash, but Windows, OneDrive and most shared drives do not, so a
+/// file with one in its name could not be copied there.
+pub const NAME_RULE: &str =
+    "A name cannot be empty, be \".\" or \"..\", or contain a slash or backslash (/ \\)";
+
 /// Verify `name` is a single safe filename component without separators, NULs,
-/// relative `.` / `..`, or Windows drive-relative prefixes such as `C:foo`.
+/// relative `.` / `..`, or, on Windows, drive-relative prefixes such as `C:foo`.
 pub fn is_single_normal_filename(name: &str) -> bool {
     if name.trim().is_empty() || name.contains(['/', '\\', '\0']) {
         return false;
@@ -199,8 +237,8 @@ pub fn is_single_normal_filename(name: &str) -> bool {
     if matches!(name.trim(), "." | "..") {
         return false;
     }
-    let bytes = name.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    #[cfg(target_os = "windows")]
+    if matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
         return false;
     }
     let mut comps = Path::new(name).components();
@@ -422,6 +460,29 @@ pub fn check_no_symlink_components(path: &Path) -> FsUtilsResult<()> {
         }
     }
     Ok(())
+}
+
+/// Space the user can still fill on the filesystem that holds `directory`.
+/// `None` when the platform or filesystem does not say.
+#[cfg(unix)]
+pub(crate) fn available_space(directory: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` is only read after success.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let stat = unsafe { stat.assume_init() };
+    // Filesystems without a size, such as some FUSE mounts, report zero blocks.
+    (stat.f_blocks != 0)
+        .then(|| u64::try_from(u128::from(stat.f_bavail) * u128::from(stat.f_frsize)).ok())
+        .flatten()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn available_space(_directory: &Path) -> Option<u64> {
+    None
 }
 
 pub fn debug_log(line: &str) {

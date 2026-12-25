@@ -11,7 +11,12 @@ use url::Url;
 use wait_timeout::ChildExt;
 
 const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_CLIPBOARD_READ_BYTES: u64 = 4 * 1024 * 1024;
+/// Room for several hundred thousand files. Writing has the same limit, so whatever
+/// Browsey publishes can be read back.
+const MAX_CLIPBOARD_BYTES: u64 = 64 * 1024 * 1024;
+
+const GNOME_FILES: &str = "x-special/gnome-copied-files";
+const URI_LIST: &str = "text/uri-list";
 
 use crate::binary_resolver::{BinaryResolverErrorCode, BinaryResolverResult};
 use crate::errors::api_error::ApiResult;
@@ -21,8 +26,12 @@ use error::{
 };
 
 mod error;
+#[cfg(target_os = "linux")]
+mod offer;
+#[cfg(target_os = "linux")]
+pub(crate) use offer::hand_over;
 
-#[derive(serde::Serialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SystemClipboardContent {
     pub mode: String,
     pub paths: Vec<String>,
@@ -169,11 +178,12 @@ fn run_xclip(mime: &str, payload: &str) -> SystemClipboardResult<()> {
 
 #[tauri::command]
 pub async fn copy_paths_to_system_clipboard(
+    app: tauri::AppHandle,
     paths: Vec<String>,
     mode: Option<String>,
 ) -> ApiResult<()> {
     let result = tauri::async_runtime::spawn_blocking(move || {
-        copy_paths_to_system_clipboard_impl(paths, mode)
+        copy_paths_to_system_clipboard_impl(&app, paths, mode)
     })
     .await
     .map_err(|e| {
@@ -187,6 +197,7 @@ pub async fn copy_paths_to_system_clipboard(
 }
 
 fn copy_paths_to_system_clipboard_impl(
+    app: &tauri::AppHandle,
     paths: Vec<String>,
     mode: Option<String>,
 ) -> SystemClipboardResult<()> {
@@ -206,6 +217,19 @@ fn copy_paths_to_system_clipboard_impl(
         _ => "copy",
     };
     let (mime, payload) = clipboard_write_target(action, &uris);
+    if payload.len() as u64 > MAX_CLIPBOARD_BYTES {
+        return Err(SystemClipboardError::new(
+            SystemClipboardErrorCode::ClipboardWriteFailed,
+            "Too many items for the desktop clipboard. Other applications cannot paste them; copy fewer at a time.",
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    if offer::offer(app, action, &uris) {
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
 
     // wl-copy and xclip each take sole ownership of the clipboard selection,
     // so only emit one authoritative payload (never overwrite a cut payload
@@ -238,9 +262,15 @@ fn clipboard_write_target(action: &str, uris: &[String]) -> (&'static str, Strin
         lines.push("#cut".to_string());
     }
     lines.extend(uris.iter().cloned());
-    ("text/uri-list", lines.join("\r\n"))
+    (URI_LIST, lines.join("\r\n"))
 }
 
+fn unreadable(message: &str) -> SystemClipboardError {
+    SystemClipboardError::new(SystemClipboardErrorCode::ClipboardReadFailed, message)
+}
+
+/// `None` when the program has nothing to report. Content that is there but cannot be used
+/// is an error: taken for an empty clipboard, it would let an older selection be pasted.
 fn read_command_output(cmd: &mut Command) -> SystemClipboardResult<Option<String>> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -255,9 +285,7 @@ fn read_command_output(cmd: &mut Command) -> SystemClipboardResult<Option<String
     let reader_handle = stdout_pipe.map(|pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe
-                .take(MAX_CLIPBOARD_READ_BYTES.saturating_add(1))
-                .read_to_end(&mut buf);
+            let _ = pipe.take(MAX_CLIPBOARD_BYTES + 1).read_to_end(&mut buf);
             buf
         })
     });
@@ -269,7 +297,9 @@ fn read_command_output(cmd: &mut Command) -> SystemClipboardResult<Option<String
             if let Some(handle) = reader_handle {
                 let _ = handle.join();
             }
-            return Ok(None);
+            return Err(unreadable(
+                "The application holding the copied files did not answer. Copy them again.",
+            ));
         }
         Err(e) => {
             let _ = child.kill();
@@ -286,22 +316,23 @@ fn read_command_output(cmd: &mut Command) -> SystemClipboardResult<Option<String
     let stdout = reader_handle
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
-    if !status.success() || stdout.len() as u64 > MAX_CLIPBOARD_READ_BYTES {
+    if stdout.len() as u64 > MAX_CLIPBOARD_BYTES {
+        return Err(unreadable(
+            "The copied selection is too large to read. Copy fewer items at a time.",
+        ));
+    }
+    if !status.success() {
         return Ok(None);
     }
-    let text = String::from_utf8(stdout).map_err(|e| {
+    String::from_utf8(stdout).map(Some).map_err(|e| {
         SystemClipboardError::new(
             SystemClipboardErrorCode::ClipboardReadFailed,
             format!("Clipboard text decode failed: {e}"),
         )
-    })?;
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(text))
+    })
 }
 
-fn read_wl_paste(mime: &str) -> SystemClipboardResult<Option<String>> {
+fn read_wl_paste(args: &[&str]) -> SystemClipboardResult<Option<String>> {
     let bin = match resolve_clipboard_bin(
         &WL_PASTE_BIN,
         "wl-paste not found",
@@ -313,10 +344,10 @@ fn read_wl_paste(mime: &str) -> SystemClipboardResult<Option<String>> {
         }
         Err(error) => return Err(error),
     };
-    read_command_output(Command::new(bin).arg("--type").arg(mime))
+    read_command_output(Command::new(bin).args(args))
 }
 
-fn read_xclip(mime: &str) -> SystemClipboardResult<Option<String>> {
+fn read_xclip(target: &str) -> SystemClipboardResult<Option<String>> {
     let bin = match resolve_clipboard_bin(
         &XCLIP_BIN,
         "xclip not found",
@@ -333,62 +364,111 @@ fn read_xclip(mime: &str) -> SystemClipboardResult<Option<String>> {
             .arg("-selection")
             .arg("clipboard")
             .arg("-t")
-            .arg(mime)
+            .arg(target)
             .arg("-o"),
     )
 }
 
-fn parse_uri_list(payload: &str) -> (Vec<String>, String) {
-    let mut mode = "copy".to_string();
-    let mut paths = Vec::new();
-    for line in payload.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+/// The local path of a copied file. `None` for text and web links, which are no files.
+fn local_path(uri: &str) -> SystemClipboardResult<Option<String>> {
+    let scheme = match uri.split_once(':') {
+        Some((scheme, _))
+            if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
+        {
+            scheme.to_ascii_lowercase()
         }
-        if trimmed.starts_with('#') {
-            if trimmed.eq_ignore_ascii_case("#cut") {
-                mode = "cut".to_string();
-            }
-            continue;
-        }
-        if let Ok(url) = Url::parse(trimmed) {
-            if let Ok(path) = url.to_file_path() {
-                paths.push(path.to_string_lossy().to_string());
-            }
-        }
-    }
-    (paths, mode)
+        _ => return Ok(None),
+    };
+    let path = match scheme.as_str() {
+        "http" | "https" | "mailto" | "data" | "about" | "javascript" => return Ok(None),
+        "file" => Url::parse(uri).ok().and_then(|url| url.to_file_path().ok()),
+        _ => mounted_path(uri),
+    };
+    // Leaving one out would paste an incomplete selection without a word.
+    let path = path.ok_or_else(|| {
+        unreadable(&format!(
+            "Some copied files are in a \"{scheme}\" location without a local folder. Open that location in Browsey and copy them there."
+        ))
+    })?;
+    path.into_os_string()
+        .into_string()
+        .map(Some)
+        .map_err(|_| unreadable("Some copied files have names that are not valid text."))
 }
 
-fn parse_gnome_payload(payload: &str) -> Option<SystemClipboardContent> {
-    let mut lines = payload.lines();
-    let mode_line = lines.next()?.trim().to_lowercase();
+/// Other file managers publish the address of a file on a server, not its local folder.
+#[cfg(target_os = "linux")]
+fn mounted_path(uri: &str) -> Option<PathBuf> {
+    use gio::prelude::*;
+    gio::File::for_uri(uri).path()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mounted_path(_uri: &str) -> Option<PathBuf> {
+    None
+}
+
+fn clipboard_content<'a>(
+    mode: &str,
+    uris: impl Iterator<Item = &'a str>,
+) -> SystemClipboardResult<Option<SystemClipboardContent>> {
+    let mut paths = Vec::new();
+    for uri in uris {
+        paths.extend(local_path(uri)?);
+    }
+    Ok((!paths.is_empty()).then(|| SystemClipboardContent {
+        mode: mode.to_string(),
+        paths,
+    }))
+}
+
+fn parse_uri_list(payload: &str) -> SystemClipboardResult<Option<SystemClipboardContent>> {
+    let lines = || payload.lines().map(str::trim);
+    let mode = if lines().any(|line| line.eq_ignore_ascii_case("#cut")) {
+        "cut"
+    } else {
+        "copy"
+    };
+    clipboard_content(mode, lines().filter(|line| !line.starts_with('#')))
+}
+
+fn parse_gnome_payload(payload: &str) -> SystemClipboardResult<Option<SystemClipboardContent>> {
+    let mut lines = payload.lines().map(str::trim);
+    let mode = lines.next().unwrap_or_default().to_lowercase();
     // Some X11 owners return their URI list for this target as well. Require
     // the GNOME header so fallback parsing preserves #cut and the first URI.
-    let mode = match mode_line.as_str() {
-        "cut" | "copy" => mode_line,
-        _ => return None,
-    };
-    let rest: Vec<&str> = lines.collect();
-    let paths = rest
-        .iter()
-        .filter_map(|l| {
-            let trimmed = l.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            Url::parse(trimmed)
-                .ok()
-                .and_then(|u| u.to_file_path().ok())
-                .map(|p| p.to_string_lossy().to_string())
-        })
-        .collect::<Vec<_>>();
-    if paths.is_empty() {
-        None
-    } else {
-        Some(SystemClipboardContent { mode, paths })
+    if !matches!(mode.as_str(), "cut" | "copy") {
+        return Ok(None);
     }
+    clipboard_content(&mode, lines)
+}
+
+/// The copied files, given the types that a clipboard program lists and a way to read one.
+fn selected_files(
+    offered: Option<String>,
+    read: impl Fn(&str) -> SystemClipboardResult<Option<String>>,
+) -> SystemClipboardResult<Option<SystemClipboardContent>> {
+    let offered = offered.unwrap_or_default();
+    for mime in [GNOME_FILES, URI_LIST] {
+        if !offered.lines().any(|line| line.trim() == mime) {
+            continue;
+        }
+        let payload = read(mime)?.ok_or_else(|| {
+            unreadable("The copied files could not be read from the clipboard. Copy them again.")
+        })?;
+        let content = if mime == GNOME_FILES {
+            parse_gnome_payload(&payload)?
+        } else {
+            parse_uri_list(&payload)?
+        };
+        if content.is_some() {
+            return Ok(content);
+        }
+    }
+    Ok(None)
 }
 
 #[tauri::command]
@@ -415,52 +495,17 @@ pub async fn system_clipboard_paths() -> ApiResult<SystemClipboardContent> {
 }
 
 fn system_clipboard_paths_impl() -> SystemClipboardResult<SystemClipboardContent> {
-    if should_avoid_wl_clipboard() {
-        // See should_avoid_wl_clipboard(): avoid wl-paste focus side-effects on
-        // GNOME Wayland and prefer X11 clipboard bridge if present.
-        if let Some(text) = read_xclip("x-special/gnome-copied-files")? {
-            if let Some(content) = parse_gnome_payload(&text) {
-                return Ok(content);
-            }
-        }
-        if let Some(text) = read_xclip("text/uri-list")? {
-            let (paths, mode) = parse_uri_list(&text);
-            if !paths.is_empty() {
-                return Ok(SystemClipboardContent { mode, paths });
-            }
-        }
-        return Err(SystemClipboardError::new(
-            SystemClipboardErrorCode::ClipboardEmpty,
-            "No file paths found in system clipboard",
-        ));
-    }
-
-    // Try Wayland payload first
-    if let Some(text) = read_wl_paste("x-special/gnome-copied-files")? {
-        if let Some(content) = parse_gnome_payload(&text) {
+    // See should_avoid_wl_clipboard(): avoid wl-paste focus side-effects on
+    // GNOME Wayland and prefer X11 clipboard bridge if present.
+    if !should_avoid_wl_clipboard() {
+        let offered = read_wl_paste(&["--list-types"])?;
+        if let Some(content) = selected_files(offered, |mime| read_wl_paste(&["--type", mime]))? {
             return Ok(content);
         }
     }
-    if let Some(text) = read_wl_paste("text/uri-list")? {
-        let (paths, mode) = parse_uri_list(&text);
-        if !paths.is_empty() {
-            return Ok(SystemClipboardContent { mode, paths });
-        }
+    if let Some(content) = selected_files(read_xclip("TARGETS")?, read_xclip)? {
+        return Ok(content);
     }
-
-    // Fallback to X11
-    if let Some(text) = read_xclip("x-special/gnome-copied-files")? {
-        if let Some(content) = parse_gnome_payload(&text) {
-            return Ok(content);
-        }
-    }
-    if let Some(text) = read_xclip("text/uri-list")? {
-        let (paths, mode) = parse_uri_list(&text);
-        if !paths.is_empty() {
-            return Ok(SystemClipboardContent { mode, paths });
-        }
-    }
-
     Err(SystemClipboardError::new(
         SystemClipboardErrorCode::ClipboardEmpty,
         "No file paths found in system clipboard",
@@ -522,7 +567,9 @@ fn clear_system_clipboard_impl() -> SystemClipboardResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clipboard_write_target, parse_gnome_payload, parse_uri_list, should_avoid_wl_clipboard,
+        clipboard_write_target, parse_gnome_payload, parse_uri_list, read_command_output,
+        selected_files, should_avoid_wl_clipboard, SystemClipboardContent,
+        SystemClipboardErrorCode, GNOME_FILES, MAX_CLIPBOARD_BYTES, URI_LIST,
     };
     use std::env;
     use std::sync::{Mutex, OnceLock};
@@ -540,24 +587,22 @@ mod tests {
         ];
         let (cut_mime, cut_payload) = clipboard_write_target("cut", &uris);
         assert_eq!(cut_mime, "text/uri-list");
-        let (cut_paths, cut_mode) = parse_uri_list(&cut_payload);
-        assert_eq!(cut_mode, "cut");
-        assert_eq!(cut_paths, ["/tmp/first file", "/tmp/second"]);
+        let files = |mode| Some(content(mode, &["/tmp/first file", "/tmp/second"]));
+        assert_eq!(parse_uri_list(&cut_payload).unwrap(), files("cut"));
 
         let (copy_mime, copy_payload) = clipboard_write_target("copy", &uris);
         assert_eq!(copy_mime, "text/uri-list");
-        let (paths, mode) = parse_uri_list(&copy_payload);
-        assert_eq!(mode, "copy");
-        assert_eq!(paths, ["/tmp/first file", "/tmp/second"]);
+        assert_eq!(parse_uri_list(&copy_payload).unwrap(), files("copy"));
     }
 
     #[test]
     fn gnome_headers_preserve_mode_and_every_uri() {
         for mode in ["copy", "cut"] {
             let payload = format!("{mode}\nfile:///tmp/first%20file\nfile:///tmp/second\n");
-            let content = parse_gnome_payload(&payload).unwrap();
-            assert_eq!(content.mode, mode);
-            assert_eq!(content.paths, ["/tmp/first file", "/tmp/second"]);
+            assert_eq!(
+                parse_gnome_payload(&payload).unwrap(),
+                Some(content(mode, &["/tmp/first file", "/tmp/second"]))
+            );
         }
     }
 
@@ -565,10 +610,12 @@ mod tests {
     fn uri_list_under_gnome_target_falls_back_without_losing_cut_or_first_path() {
         for header in ["", "#cut\n"] {
             let payload = format!("{header}file:///tmp/first%20file\nfile:///tmp/second\n");
-            assert!(parse_gnome_payload(&payload).is_none());
-            let (paths, mode) = parse_uri_list(&payload);
-            assert_eq!(paths, ["/tmp/first file", "/tmp/second"]);
-            assert_eq!(mode, if header.is_empty() { "copy" } else { "cut" });
+            assert_eq!(parse_gnome_payload(&payload).unwrap(), None);
+            let mode = if header.is_empty() { "copy" } else { "cut" };
+            assert_eq!(
+                parse_uri_list(&payload).unwrap(),
+                Some(content(mode, &["/tmp/first file", "/tmp/second"]))
+            );
         }
     }
 
@@ -634,5 +681,114 @@ mod tests {
         with_clipboard_env(Some("wayland"), Some("KDE"), Some("plasma"), || {
             assert!(!should_avoid_wl_clipboard());
         });
+    }
+
+    fn content(mode: &str, paths: &[&str]) -> SystemClipboardContent {
+        SystemClipboardContent {
+            mode: mode.into(),
+            paths: paths.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    fn shell(script: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn oversized_selection_is_a_read_error_not_an_empty_clipboard() {
+        let mut command = shell(&format!(
+            "head -c {} /dev/zero | tr '\\0' a",
+            MAX_CLIPBOARD_BYTES + 1
+        ));
+        let error = read_command_output(&mut command).expect_err("must not look empty");
+        assert_eq!(error.code(), SystemClipboardErrorCode::ClipboardReadFailed);
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn a_selection_of_fifty_thousand_files_can_be_read_back() {
+        let uris: Vec<_> = (0..50_000)
+            .map(|number| format!("file:///home/u/%E5%86%99%E7%9C%9F%E3%82%A2%E3%83%AB%E3%83%90%E3%83%A0/%E7%94%BB%E5%83%8F-{number}.jpg"))
+            .collect();
+        let (_, payload) = clipboard_write_target("copy", &uris);
+        assert!(payload.len() > 4 * 1024 * 1024);
+        let file = env::temp_dir().join(format!("browsey-clipboard-{}", std::process::id()));
+        std::fs::write(&file, &payload).unwrap();
+        let read = read_command_output(std::process::Command::new("cat").arg(&file));
+        std::fs::remove_file(&file).unwrap();
+        let files = parse_uri_list(&read.unwrap().unwrap()).unwrap().unwrap();
+        assert_eq!(files.paths.len(), uris.len());
+        assert_eq!(files.paths[49_999], "/home/u/写真アルバム/画像-49999.jpg");
+    }
+
+    #[test]
+    fn a_silent_owner_is_a_read_error_and_nothing_to_report_is_not() {
+        let started = std::time::Instant::now();
+        let error = read_command_output(&mut shell("exec sleep 30")).unwrap_err();
+        assert_eq!(error.code(), SystemClipboardErrorCode::ClipboardReadFailed);
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        assert_eq!(read_command_output(&mut shell("exit 1")).unwrap(), None);
+        assert!(read_command_output(&mut shell("printf '\\377'")).is_err());
+    }
+
+    #[test]
+    fn files_without_a_usable_local_path_are_an_error_and_links_are_no_files() {
+        for unusable in [
+            "sftp://browsey.test/docs/a.txt",
+            "smb://browsey.test/share/a.txt",
+            "trash:///a.txt",
+            "file://another-computer/tmp/a.txt",
+            "file:///tmp/caf%E9",
+        ] {
+            for payload in [
+                format!("{unusable}\n"),
+                format!("file:///tmp/usable\n{unusable}\n"),
+            ] {
+                let error = parse_uri_list(&payload).expect_err(unusable);
+                assert_eq!(error.code(), SystemClipboardErrorCode::ClipboardReadFailed);
+                assert!(!error.to_string().contains("browsey.test"));
+                assert!(parse_gnome_payload(&format!("cut\n{payload}")).is_err());
+            }
+        }
+        for no_files in [
+            "",
+            "\n",
+            "https://example.com/a.txt\n",
+            "just text\n",
+            "#cut\n",
+        ] {
+            assert_eq!(parse_uri_list(no_files).unwrap(), None, "{no_files:?}");
+        }
+    }
+
+    #[test]
+    fn only_offered_file_types_are_read_and_must_then_be_readable() {
+        let files = "file:///tmp/a\n";
+        let offer = |types: &str| Some(types.to_string());
+        let not_asked = |mime: &str| panic!("{mime} was not offered");
+        assert_eq!(selected_files(None, not_asked).unwrap(), None);
+        let text = offer("text/plain\nUTF8_STRING\ntext/uri-list-like\n");
+        assert_eq!(selected_files(text, not_asked).unwrap(), None);
+
+        let both = || offer(&format!("TARGETS\n{URI_LIST}\n{GNOME_FILES}\n"));
+        let read = |mime: &str| {
+            Ok(Some(match mime {
+                GNOME_FILES => format!("cut\n{files}"),
+                _ => files.to_string(),
+            }))
+        };
+        assert_eq!(
+            selected_files(both(), read).unwrap(),
+            Some(content("cut", &["/tmp/a"]))
+        );
+        let without_header = |_: &str| Ok(Some(files.to_string()));
+        assert_eq!(
+            selected_files(both(), without_header).unwrap(),
+            Some(content("copy", &["/tmp/a"]))
+        );
+        let gone = selected_files(both(), |_| Ok(None)).unwrap_err();
+        assert_eq!(gone.code(), SystemClipboardErrorCode::ClipboardReadFailed);
     }
 }

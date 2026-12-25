@@ -6,7 +6,7 @@ use crate::{
     fs_utils::{check_no_symlink_components, sanitize_path_follow, sanitize_path_nofollow},
     path_guard::ensure_existing_dir_nonsymlink,
     runtime_lifecycle,
-    tasks::CancelState,
+    tasks::{mutations, CancelState},
     undo::{is_destination_exists_error, move_with_fallback, temp_backup_path, Action, UndoState},
 };
 mod delete_ops;
@@ -40,11 +40,28 @@ pub use network_delete::{can_trash_paths, network_delete_entries, network_delete
 pub use open_ops::open_entry;
 pub(crate) use open_ops::open_path_without_recent;
 pub use startup_ops::get_startup_path;
+pub(crate) use trash::list_trash_sync;
 pub use trash::{
     cleanup_stale_trash_staging, empty_trash, list_trash, move_to_trash, move_to_trash_many,
-    purge_trash_items, restore_trash_items,
+    purge_trash_items, release_trash_session_lock, restore_trash_items,
 };
 pub(crate) use trash::{resolve_pending_trash, restore_trashed_for_undo, retrash_for_redo};
+
+/// Runs file work outside the window's main thread, which would otherwise not
+/// repaint or react until it is done.
+async fn run_blocking<T: Send + 'static>(
+    task: &str,
+    work: impl FnOnce() -> error::FsResult<T> + Send + 'static,
+) -> error::FsResult<T> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| {
+            Err(FsError::new(
+                FsErrorCode::TaskFailed,
+                format!("{task} task failed: {error}"),
+            ))
+        })
+}
 
 pub fn expand_path(raw: Option<String>) -> error::FsResult<PathBuf> {
     if let Some(p) = raw {
@@ -76,6 +93,8 @@ pub struct MountInfo {
     pub path: String,
     pub fs: String,
     pub removable: bool,
+    /// On a USB drive that Browsey may format; a removable volume can also be internal.
+    pub formattable: bool,
     /// Total block-volume capacity, not free space; omitted when unknown or redundant with root.
     #[serde(rename = "sizeBytes", skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
@@ -221,21 +240,24 @@ pub struct SetHiddenBatchResult {
 }
 
 #[tauri::command]
-pub fn set_hidden(
+pub async fn set_hidden(
     path: Option<String>,
     paths: Option<Vec<String>>,
     hidden: bool,
-    state: tauri::State<UndoState>,
+    state: tauri::State<'_, UndoState>,
 ) -> ApiResult<SetHiddenBatchResult> {
-    map_api_result(set_hidden_impl(path, paths, hidden, state))
+    let undo = state.inner().clone();
+    let work = move || set_hidden_impl(path, paths, hidden, &undo);
+    map_api_result(run_blocking("Hide", work).await)
 }
 
 fn set_hidden_impl(
     path: Option<String>,
     paths: Option<Vec<String>>,
     hidden: bool,
-    state: tauri::State<UndoState>,
+    state: &UndoState,
 ) -> error::FsResult<SetHiddenBatchResult> {
+    let _mutation = mutations::begin("Renaming files");
     let targets: Vec<String> = match (paths, path) {
         (Some(list), _) if !list.is_empty() => list,
         (_, Some(single)) => vec![single],
@@ -309,19 +331,18 @@ fn set_hidden_impl(
 }
 
 #[tauri::command]
-pub fn create_folder(
+pub async fn create_folder(
     path: String,
     name: String,
-    state: tauri::State<UndoState>,
+    state: tauri::State<'_, UndoState>,
 ) -> ApiResult<String> {
-    map_api_result(create_folder_impl(path, name, state))
+    let undo = state.inner().clone();
+    let work = move || create_folder_impl(path, name, &undo);
+    map_api_result(run_blocking("Create folder", work).await)
 }
 
-fn create_folder_impl(
-    path: String,
-    name: String,
-    state: tauri::State<UndoState>,
-) -> error::FsResult<String> {
+fn create_folder_impl(path: String, name: String, state: &UndoState) -> error::FsResult<String> {
+    let _mutation = mutations::begin("Creating files");
     let base = sanitize_path_follow(&path, true).map_err(FsError::from)?;
     ensure_existing_dir_nonsymlink(&base).map_err(FsError::from)?;
     let trimmed = name.trim();
@@ -334,7 +355,7 @@ fn create_folder_impl(
     if !crate::fs_utils::is_single_normal_filename(&name) {
         return Err(FsError::new(
             FsErrorCode::InvalidInput,
-            "Folder name must be a single filename without path separators or relative segments",
+            crate::fs_utils::NAME_RULE,
         ));
     }
     let target = base.join(&name);
@@ -357,19 +378,18 @@ fn create_folder_impl(
 }
 
 #[tauri::command]
-pub fn create_file(
+pub async fn create_file(
     path: String,
     name: String,
-    state: tauri::State<UndoState>,
+    state: tauri::State<'_, UndoState>,
 ) -> ApiResult<String> {
-    map_api_result(create_file_impl(path, name, state))
+    let undo = state.inner().clone();
+    let work = move || create_file_impl(path, name, &undo);
+    map_api_result(run_blocking("Create file", work).await)
 }
 
-fn create_file_impl(
-    path: String,
-    name: String,
-    state: tauri::State<UndoState>,
-) -> error::FsResult<String> {
+fn create_file_impl(path: String, name: String, state: &UndoState) -> error::FsResult<String> {
+    let _mutation = mutations::begin("Creating files");
     let _backup_operation = crate::undo::backup_operation().map_err(FsError::from)?;
     let base = sanitize_path_follow(&path, true).map_err(FsError::from)?;
     ensure_existing_dir_nonsymlink(&base).map_err(FsError::from)?;
@@ -384,7 +404,7 @@ fn create_file_impl(
     if !crate::fs_utils::is_single_normal_filename(&name) {
         return Err(FsError::new(
             FsErrorCode::InvalidInput,
-            "File name must be a single filename without path separators or relative segments",
+            crate::fs_utils::NAME_RULE,
         ));
     }
 
@@ -407,11 +427,13 @@ fn create_file_impl(
             )
         })?;
 
-    let backup = temp_backup_path(&target).map_err(FsError::from)?;
-    let _ = state.record_applied(Action::Create {
-        path: target.clone(),
-        backup,
-    });
+    // The file exists by now. Without room for undo it is still a success.
+    match temp_backup_path(&target) {
+        Ok(backup) => {
+            let _ = state.record_applied(Action::created(target.clone(), backup));
+        }
+        Err(error) => tracing::warn!(%error, "New file cannot be undone"),
+    }
 
     Ok(target.to_string_lossy().into_owned())
 }
@@ -430,4 +452,78 @@ pub(super) fn should_abort_fs_op(app: &tauri::AppHandle, cancel: Option<&AtomicB
         || cancel
             .map(|flag| flag.load(Ordering::Relaxed))
             .unwrap_or(false)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::performance_fixture::Fixture;
+
+    fn create(folder: &Path, name: &str, undo: &UndoState) -> error::FsResult<String> {
+        create_file_impl(folder.to_string_lossy().into_owned(), name.into(), undo)
+    }
+
+    #[test]
+    fn a_new_file_is_taken_back_only_while_it_is_empty() {
+        let fixture = Fixture::new("new-file-undo");
+        let undo = UndoState::default();
+        // An ordinary name here, although it looks like a Windows drive.
+        let path = PathBuf::from(create(&fixture.0, "Q: notes.txt", &undo).unwrap());
+        undo.undo().unwrap();
+        assert!(!path.exists());
+        undo.redo().unwrap();
+        fs::write(&path, b"hours of work").unwrap();
+        let refused = undo.undo().unwrap_err();
+        assert!(refused.to_string().contains("contents were kept"));
+        assert_eq!(fs::read(&path).unwrap(), b"hours of work");
+    }
+
+    #[test]
+    fn a_new_file_is_created_also_when_it_cannot_be_undone() {
+        let fixture = Fixture::new("new-file-no-undo");
+        // A file where the storage folder would be stands in for a full disk.
+        fs::write(fixture.0.join("not-a-folder"), b"").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "commands::fs::tests::no_undo_storage_child"])
+            .env("BROWSEY_TEST_NO_UNDO_STORAGE", &fixture.0)
+            .env("BROWSEY_UNDO_DIR", fixture.0.join("not-a-folder/undo"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn no_undo_storage_child() {
+        let Some(folder) = std::env::var_os("BROWSEY_TEST_NO_UNDO_STORAGE") else {
+            return;
+        };
+        let undo = UndoState::default();
+        let path = create(Path::new(&folder), "new.txt", &undo).unwrap();
+        assert!(Path::new(&path).is_file());
+        assert!(!undo.clone_inner().lock().unwrap().can_undo());
+        // Deleting needs the storage, so it asks instead of failing for good.
+        let error = delete_ops::delete_with_backup(Path::new(&path)).unwrap_err();
+        assert_eq!(error.code(), FsErrorCode::UndoConfirmationRequired);
+        assert!(error.message().starts_with("Undo storage cannot be used: "));
+        assert!(Path::new(&path).is_file());
+    }
+
+    #[test]
+    fn hiding_and_showing_can_be_undone_together() {
+        let fixture = Fixture::new("hide-undo");
+        let undo = UndoState::default();
+        let paths = ["a.txt", "b"].map(|name| fixture.0.join(name));
+        fs::write(&paths[0], b"a").unwrap();
+        fs::create_dir(&paths[1]).unwrap();
+        let raw = paths.iter().map(|path| path.to_string_lossy().into_owned());
+        let result = set_hidden_impl(None, Some(raw.collect()), true, &undo).unwrap();
+        assert_eq!(result.failures, 0);
+        assert!(fixture.0.join(".a.txt").is_file() && fixture.0.join(".b").is_dir());
+        undo.undo().unwrap();
+        assert!(paths.iter().all(|path| path.exists()));
+    }
 }

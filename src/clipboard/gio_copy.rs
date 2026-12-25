@@ -14,6 +14,8 @@ use super::{
 #[cfg(test)]
 mod tests;
 
+const SPECIAL_MODE_BITS: u32 = 0o7000;
+
 // The watcher is scoped and joined, including on panic. It cancels blocked GIO
 // work even when the backend has stopped calling its progress callback.
 fn with_cancellable<T>(
@@ -206,7 +208,7 @@ pub(super) fn copy(
         }
         let copied = destination
             .query_info(
-                "standard::type,standard::size",
+                "standard::type,standard::size,unix::mode",
                 gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
                 Some(cancel),
             )
@@ -232,6 +234,24 @@ pub(super) fn copy(
                     dest.display()
                 ),
             ));
+        }
+        // GIO takes the whole mode along. A copy has another owner than its
+        // original, and must not run with that user's rights.
+        let mode = copied.attribute_uint32("unix::mode");
+        if mode & SPECIAL_MODE_BITS != 0 {
+            destination
+                .set_attribute_uint32(
+                    "unix::mode",
+                    mode & !SPECIAL_MODE_BITS,
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    Some(cancel),
+                )
+                .map_err(|error| {
+                    gio_error(error).with_context(format!(
+                        "Copied output retained at {}; could not clear its setuid, setgid or sticky permission",
+                        dest.display()
+                    ))
+                })?;
         }
         // The aggregate reporter consumes this child completion. Only the paste
         // command emits finished=true to the UI after the entire batch succeeds.

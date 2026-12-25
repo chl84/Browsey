@@ -57,6 +57,7 @@
         <button
           type="button"
           class:selected={activeTab === tab}
+          aria-pressed={activeTab === tab}
           on:click={() => {
             activeTab = tab
             if (!info && !loading) {
@@ -72,7 +73,7 @@
     {#if loading}
       <p class="muted">Loading…</p>
     {:else if loadError}
-      <p class="pill error">Failed to load About data: {loadError}</p>
+      <p class="pill error" role="alert">Failed to load About data: {loadError}</p>
     {:else if info}
       {#if activeTab === 'version'}
         <div class="summary">

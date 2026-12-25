@@ -7,7 +7,7 @@ use std::io;
 #[cfg(not(target_os = "windows"))]
 use std::net::UdpSocket;
 #[cfg(not(target_os = "windows"))]
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -16,8 +16,16 @@ use super::{
     error::{map_api_result, NetworkError, NetworkErrorCode, NetworkResult},
     uri::canonicalize_uri,
 };
+#[cfg(not(target_os = "windows"))]
+use super::{limited_command::output_within, uri::is_option_like_host};
 
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(20);
+/// Avahi gives up on a service that does not answer after about five seconds.
+#[cfg(not(target_os = "windows"))]
+const DISCOVERY_COMMAND_LIMIT: Duration = Duration::from_secs(10);
+/// Short, because `xdg-open` may also report what went wrong after the page was opened.
+#[cfg(target_os = "linux")]
+const BROWSER_FAILURE_WINDOW: Duration = Duration::from_millis(250);
 
 fn instant_ago(d: Duration) -> Instant {
     Instant::now().checked_sub(d).unwrap_or_else(Instant::now)
@@ -97,6 +105,7 @@ fn mount_info(label: String, path: String, fs: &str) -> MountInfo {
         path,
         fs: fs.to_string(),
         removable: false,
+        formattable: false,
         size_bytes: None,
     }
 }
@@ -106,11 +115,7 @@ fn optional_discovery_command_output(
     program: &str,
     args: &[&str],
 ) -> NetworkResult<Option<std::process::Output>> {
-    match Command::new(program)
-        .args(args)
-        .stderr(Stdio::null())
-        .output()
-    {
+    match output_within(Command::new(program).args(args), DISCOVERY_COMMAND_LIMIT) {
         Ok(output) if output.status.success() => Ok(Some(output)),
         Ok(output) => Err(NetworkError::new(
             NetworkErrorCode::DiscoveryFailed,
@@ -218,7 +223,7 @@ fn format_host_for_uri(host: &str) -> String {
 #[cfg(not(target_os = "windows"))]
 fn build_uri(scheme: &str, host: &str, port: Option<u16>) -> Option<String> {
     let host = format_host_for_uri(host);
-    if host.is_empty() {
+    if host.is_empty() || is_option_like_host(&host) {
         return None;
     }
     let include_port = match (port, default_port_for_scheme(scheme)) {
@@ -232,22 +237,59 @@ fn build_uri(scheme: &str, host: &str, port: Option<u16>) -> Option<String> {
     })
 }
 
+/// Avahi writes a byte outside `A-Za-z0-9_-` as a backslash and three decimal digits, and
+/// puts a backslash before a dot or a backslash.
+#[cfg(not(target_os = "windows"))]
+fn decode_service_name(escaped: &str) -> String {
+    let mut bytes = Vec::with_capacity(escaped.len());
+    let mut rest = escaped.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        let code = (byte == b'\\')
+            .then(|| tail.get(..3))
+            .flatten()
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .filter(|digits| digits.bytes().all(|digit| digit.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u8>().ok());
+        match (code, tail.split_first()) {
+            (Some(code), _) => {
+                bytes.push(code);
+                rest = &tail[3..];
+            }
+            (None, Some((&next, after))) if byte == b'\\' => {
+                bytes.push(next);
+                rest = after;
+            }
+            _ => {
+                bytes.push(byte);
+                rest = tail;
+            }
+        }
+    }
+    // Anyone on the network chooses this text. Keep it on one line.
+    String::from_utf8_lossy(&bytes).replace(char::is_control, " ")
+}
+
 #[cfg(not(target_os = "windows"))]
 fn list_from_avahi() -> NetworkResult<Vec<MountInfo>> {
-    let mut out = Vec::new();
     let Some(output) =
         optional_discovery_command_output("avahi-browse", &["-a", "-r", "-t", "-p"])?
     else {
-        return Ok(out);
+        return Ok(Vec::new());
     };
+    Ok(parse_avahi_services(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
 
-    let text = String::from_utf8_lossy(&output.stdout);
+#[cfg(not(target_os = "windows"))]
+fn parse_avahi_services(text: &str) -> Vec<MountInfo> {
+    let mut out = Vec::new();
     for line in text.lines() {
         let cols: Vec<&str> = line.split(';').collect();
         if cols.len() < 9 || cols[0] != "=" {
             continue;
         }
-        let service_name = cols[3].trim();
+        let service_name = decode_service_name(cols[3]);
         let service_type = cols[4].trim();
         let Some(scheme) = scheme_for_service_type(service_type) else {
             continue;
@@ -259,11 +301,11 @@ fn list_from_avahi() -> NetworkResult<Vec<MountInfo>> {
         let Some(uri) = build_uri(scheme, target, port) else {
             continue;
         };
-        let label = default_label(Some(service_name), scheme, &uri);
+        let label = default_label(Some(&service_name), scheme, &uri);
         out.push(mount_info(label, uri, scheme));
     }
 
-    Ok(out)
+    out
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -571,8 +613,8 @@ pub async fn list_network_devices() -> ApiResult<Vec<MountInfo>> {
 }
 
 #[tauri::command]
-pub fn open_network_uri(uri: String) -> ApiResult<()> {
-    map_api_result(open_network_uri_impl(uri))
+pub async fn open_network_uri(uri: String) -> ApiResult<()> {
+    map_api_result(open_network_uri_impl(uri).await)
 }
 
 async fn list_network_devices_impl() -> NetworkResult<Vec<MountInfo>> {
@@ -586,8 +628,12 @@ async fn list_network_devices_impl() -> NetworkResult<Vec<MountInfo>> {
     }
 }
 
-pub(super) fn open_network_uri_impl(uri: String) -> NetworkResult<()> {
-    let Some((scheme, normalized)) = canonicalize_uri(&uri) else {
+pub(super) async fn open_network_uri_impl(uri: String) -> NetworkResult<()> {
+    tauri::async_runtime::spawn_blocking(move || open_in_browser(&uri)).await?
+}
+
+fn open_in_browser(uri: &str) -> NetworkResult<()> {
+    let Some((scheme, normalized)) = canonicalize_uri(uri) else {
         return Err(NetworkError::new(
             NetworkErrorCode::UnsupportedUri,
             "Unsupported URI",
@@ -602,12 +648,34 @@ pub(super) fn open_network_uri_impl(uri: String) -> NetworkResult<()> {
     let parsed = Url::parse(&normalized).map_err(|e| {
         NetworkError::new(NetworkErrorCode::InvalidUri, format!("Invalid URI: {e}"))
     })?;
-    open::that_detached(parsed.as_str()).map_err(|e| {
+    launch_browser(parsed.as_str()).map_err(|e| {
         NetworkError::new(
             NetworkErrorCode::OpenFailed,
             format!("Failed to open URI: {e}"),
         )
     })
+}
+
+/// `open::that_detached`, but with the environment the user started Browsey in.
+#[cfg(target_os = "linux")]
+fn launch_browser(address: &str) -> std::io::Result<()> {
+    let mut failure = None;
+    for launcher in open::commands(address) {
+        match crate::commands::open_with::spawn_launcher(launcher, BROWSER_FAILURE_WINDOW) {
+            Ok(()) => return Ok(()),
+            // A launcher that is not installed says less than one that failed.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                failure.get_or_insert(error);
+            }
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn launch_browser(address: &str) -> std::io::Result<()> {
+    open::that_detached(address)
 }
 
 #[cfg(test)]
@@ -620,6 +688,7 @@ mod tests {
             path: path.to_string(),
             fs: fs.to_string(),
             removable: false,
+            formattable: false,
             size_bytes: None,
         }
     }
@@ -637,6 +706,40 @@ mod tests {
         let (scheme, uri) = canonicalize_uri("ftps://host/path").expect("ftps should map");
         assert_eq!(scheme, "ftp");
         assert_eq!(uri, "ftps://host/path");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn announced_names_are_shown_as_written_and_stay_on_one_line() {
+        assert_eq!(decode_service_name(r"Stue\032NAS"), "Stue NAS");
+        assert_eq!(decode_service_name(r"B\195\166rum\059 1\.2"), "Bærum; 1.2");
+        assert_eq!(decode_service_name(r"a\\032b"), r"a\032b");
+        assert_eq!(
+            decode_service_name(r"two\010lines\027[31m"),
+            "two lines [31m"
+        );
+        // Not escapes: too large for a byte, cut off, or a lone backslash.
+        assert_eq!(decode_service_name(r"x\999"), "x999");
+        assert_eq!(decode_service_name(r"x\03"), "x03");
+        assert_eq!(decode_service_name("x\\"), "x\\");
+
+        let services = parse_avahi_services(concat!(
+            "+;eth0;IPv4;Stue\\032NAS;_smb._tcp;local\n",
+            "=;eth0;IPv4;Stue\\032NAS;_smb._tcp;local;nas.local;192.0.2.7;445;\n",
+            "=;eth0;IPv4;Semi\\059colon;_sftp-ssh._tcp;local;box.local;192.0.2.8;2222;\n",
+            "=;eth0;IPv4;Trap;_sftp-ssh._tcp;local;-oProxyCommand=x;192.0.2.9;22;\n",
+        ));
+        let shown: Vec<_> = services
+            .iter()
+            .map(|service| (service.label.as_str(), service.path.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Stue NAS", "smb://nas.local/"),
+                ("Semi;colon", "sftp://box.local:2222/"),
+            ]
+        );
     }
 
     #[cfg(not(target_os = "windows"))]

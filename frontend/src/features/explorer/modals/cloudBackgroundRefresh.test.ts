@@ -12,13 +12,10 @@ vi.mock('../services/files.service', () => ({
   createFolder: (...args: unknown[]) => createFolderMock(...args),
 }))
 
-vi.mock('../services/trash.service', () => ({
+vi.mock('../services/trash.service', async () => ({
+  ...await vi.importActual<typeof import('../services/trash.service')>('../services/trash.service'),
   deleteEntries: (...args: unknown[]) => deleteEntriesMock(...args),
   purgeTrashItems: (...args: unknown[]) => purgeTrashItemsMock(...args),
-}))
-
-vi.mock('@/shared/lib/error', () => ({
-  getErrorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
 }))
 
 import { createDeleteConfirmModal } from './deleteConfirmModal'
@@ -187,8 +184,7 @@ describe('cloud modal background refresh', () => {
     expect(deleteEntriesMock).toHaveBeenCalledWith(
       ['rclone://work/docs/sample.txt'],
       expect.stringMatching(/^delete-progress-/),
-      true,
-      expect.any(Function),
+      expect.objectContaining({ networkConfirmed: true, onProgress: expect.any(Function) }),
     )
     expect(reloadCurrent).toHaveBeenCalledTimes(1)
     expect(showToast).toHaveBeenCalledWith(

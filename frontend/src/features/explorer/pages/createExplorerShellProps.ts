@@ -51,8 +51,10 @@ export type ExplorerShellParams = {
   transitionToAddressMode: ReturnType<typeof useExplorerSearchSession>['transitionToAddressMode']
   currentPathValue: string
   navigateToBreadcrumb: (path: string) => void | Promise<void>
+  askBeforeClosing: TopbarProps['askBeforeClosing']
   handleTopbarAction: TopbarProps['onTopbarAction']
   handleTopbarViewModeChange: TopbarProps['onTopbarViewModeChange']
+  shortcutBindings: TopbarProps['shortcuts']
 
   errorMessage: string
   searchRunning: boolean
@@ -62,6 +64,7 @@ export type ExplorerShellParams = {
   gridTemplate: string
   filterSourceEntries: ListingProps['filterSourceEntries']
   filteredEntries: ListingProps['filteredEntries']
+  hiddenCount: number
   visibleEntries: ListingProps['visibleEntries']
   columnFilters: ListingProps['columnFilters']
   columnFacets: ListingProps['columnFacets']
@@ -74,7 +77,6 @@ export type ExplorerShellParams = {
   sortField: SortField
   sortDirection: 'asc' | 'desc'
   isHidden: ListingProps['isHidden']
-  displayName: ListingProps['displayName']
   formatSize: ListingProps['formatSize']
   formatItems: ListingProps['formatItems']
   clipboardMode: 'copy' | 'cut'
@@ -191,10 +193,12 @@ export const createExplorerShellProps = (p: ExplorerShellParams): ExplorerShellP
     onGoForward: () => void p.goForward(),
     onSubmitPath: p.submitPath,
     onSearch: p.submitSearch,
-    onExitSearch: () => void p.transitionToAddressMode({ path: p.currentPathValue, blur: true }),
+    onExitSearch: () => void p.transitionToAddressMode({ blur: true }),
     onNavigateSegment: (path: string) => void p.navigateToBreadcrumb(path),
+    askBeforeClosing: p.askBeforeClosing,
     onTopbarAction: p.handleTopbarAction,
     onTopbarViewModeChange: p.handleTopbarViewModeChange,
+    shortcuts: p.shortcutBindings,
   },
 
   listingProps: {
@@ -207,6 +211,7 @@ export const createExplorerShellProps = (p: ExplorerShellParams): ExplorerShellP
     gridTemplate: p.gridTemplate,
     filterSourceEntries: p.filterSourceEntries,
     filteredEntries: p.filteredEntries,
+    hiddenCount: p.hiddenCount,
     visibleEntries: p.visibleEntries,
     columnFilters: p.columnFilters,
     columnFacets: p.columnFacets,
@@ -220,7 +225,6 @@ export const createExplorerShellProps = (p: ExplorerShellParams): ExplorerShellP
     sortField: p.sortField,
     sortDirection: p.sortDirection,
     isHidden: p.isHidden,
-    displayName: p.displayName,
     formatSize: p.formatSize,
     formatItems: p.formatItems,
     clipboardMode: p.clipboardMode,
@@ -276,6 +280,7 @@ export const createExplorerShellProps = (p: ExplorerShellParams): ExplorerShellP
     deleteConfirmOpen: p.deleteState.open,
     deleteTargets: p.deleteState.targets,
     deleteMode: p.deleteState.mode,
+    deleteReason: p.deleteState.reason,
     onConfirmDelete: p.deleteModal.confirm,
     onCancelDelete: p.deleteModal.close,
     renameModalOpen: p.renameState.open,

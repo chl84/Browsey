@@ -55,7 +55,7 @@ export const isMtpPartition = (part: Partition) =>
   part.fs?.toLowerCase() === 'mtp' || isMtpUri(part.path) || part.path.includes('/gvfs/mtp:')
 export const isUnmountedPartition = (path: string) => isUnmountedUsb(path) || isMtpUri(path)
 export const canFormatPartition = (part: Partition) =>
-  part.removable === true && !isMtpPartition(part) && !part.path.includes('/gvfs/') &&
+  part.formattable === true && !isMtpPartition(part) && !part.path.includes('/gvfs/') &&
   (!part.path.includes('://') || isUnmountedUsb(part.path))
 export const mountUsbVolume = (path: string) => invoke<string>('mount_usb_volume', { path })
 

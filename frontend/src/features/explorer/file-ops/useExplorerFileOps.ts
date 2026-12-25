@@ -1,5 +1,5 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { cloudLeafName, cloudParentPath, joinCloudPath as cloudJoin } from '../cloudPaths'
+import { cloudDisplayPath, cloudLeafName, joinCloudPath as cloudJoin } from '../cloudPaths'
 import { writable, get } from 'svelte/store'
 import type { ActivityApi as SharedActivityApi } from '../hooks/createActivity'
 import { getErrorMessage, normalizeError } from '@/shared/lib/error'
@@ -13,10 +13,8 @@ import {
 } from '@/features/network'
 import {
   setClipboardCmd,
-  clearSystemClipboard,
   pasteClipboardCmd,
   pasteClipboardPreview,
-  getSystemClipboardPaths,
   type PasteSources,
 } from '../services/clipboard.service'
 import {
@@ -34,7 +32,14 @@ import {
 import { checkDuplicatesStream, type DuplicateScanProgress } from '../services/duplicates.service'
 import { cancelTask } from '../services/activity.service'
 import { clipboardState, setClipboardState, setClipboardPathsState, clearClipboardState } from './clipboard.store'
-import { foreignSystemClipboard, markSystemClipboardCleared, markSystemClipboardSeen, type SystemClipboardPaths } from './systemClipboardSync'
+import {
+  clearSharedSystemClipboard,
+  foreignSystemClipboard,
+  markSystemClipboardSeen,
+  readSystemClipboard,
+  sharedSystemClipboard,
+  type SystemClipboardPaths,
+} from './systemClipboardSync'
 import { normalizePath, parentPath } from '../utils'
 import type { Entry } from '../model/types'
 import type { CurrentView } from '../context/createContextActions'
@@ -44,6 +49,8 @@ type ConflictItem = {
   src: string
   target: string
   is_dir: boolean
+  /** Shares its name with an earlier item of the same paste, not with the destination. */
+  repeated?: boolean
 }
 
 type PasteOperation = Readonly<{
@@ -51,10 +58,18 @@ type PasteOperation = Readonly<{
   skipped?: number
   input: PasteSources
   clipboard: { mode: 'copy' | 'cut'; paths: Set<string> } | null
+  /** What the desktop clipboard shows of a cut, to clear when the move is done. */
+  desktop: SystemClipboardPaths | null
 }>
+
+type PastePolicy = 'rename' | 'overwrite'
+type CloudRoute = 'cloud' | 'local_to_cloud' | 'cloud_to_local'
+type PasteRoute = 'local' | CloudRoute | 'unsupported'
 
 const isCloudPath = (path: string) => path.startsWith('rclone://')
 const CLOUD_REFRESH_DEBOUNCE_MS = 200
+const MAX_NAME_CANDIDATES = 1000
+const MAX_NAME_LENGTH = 255
 
 const localLeafName = (path: string) => {
   const normalized = normalizePath(path)
@@ -76,19 +91,23 @@ const localJoin = (dir: string, name: string) => {
   return `${normalized.replace(/\/+$/, '')}/${name}`
 }
 
-const cloudRenameCandidate = (base: string, idx: number) => {
-  if (idx === 0) return base
-  const slash = base.lastIndexOf('/')
-  const parent = isCloudPath(base) ? cloudParentPath(base) : slash >= 0 ? base.slice(0, slash) : ''
-  const original = cloudLeafName(base)
+const byteLength = (value: string) => new TextEncoder().encode(value).length
+
+/** "report-2.txt". The stem gives way when the number would make the name too long. */
+const numberedName = (original: string, idx: number) => {
+  if (idx === 0) return original
   const compound = ['.tar.gz', '.tar.bz2', '.tar.xz', '.tar.zst', '.tar.zstd', '.tar.lz4']
     .find(ext => original.length > ext.length && original.toLowerCase().endsWith(ext))
   const dot = compound ? original.length - compound.length : original.lastIndexOf('.')
   const hasExt = dot > 0 && dot < original.length - 1
-  const stem = hasExt ? original.slice(0, dot) : original
-  const ext = hasExt ? original.slice(dot + 1) : ''
-  const name = hasExt ? `${stem}-${idx}.${ext}` : `${stem}-${idx}`
-  return parent ? cloudJoin(parent, name) : name
+  const stem = [...(hasExt ? original.slice(0, dot) : original)]
+  const suffix = `-${idx}${hasExt ? original.slice(dot) : ''}`
+  // Some providers count characters and allow longer names than a local disk.
+  const maxLength = Math.max(MAX_NAME_LENGTH, original.length)
+  const maxBytes = Math.max(MAX_NAME_LENGTH, byteLength(original))
+  const tooLong = (name: string) => name.length > maxLength || byteLength(name) > maxBytes
+  while (stem.length > 1 && tooLong(stem.join('') + suffix)) stem.pop()
+  return stem.join('') + suffix
 }
 
 const cloudConflictNameKey = (provider: CloudProviderKind | null, name: string) => {
@@ -98,6 +117,28 @@ const cloudConflictNameKey = (provider: CloudProviderKind | null, name: string) 
     default:
       return name
   }
+}
+
+// Only these are known to keep apart names that differ in nothing but case.
+const tellsCaseApart = (provider: CloudProviderKind | null) => provider === 'gdrive' || provider === 'nextcloud'
+
+/**
+ * A preview answers with linked folders in local paths resolved. Keep the paths the
+ * paste was given, or Skip would not find the item again. The name is the same in both.
+ */
+const withGivenSources = (paths: readonly string[], conflicts: ConflictItem[]): ConflictItem[] => {
+  const given = new Set(paths)
+  const answered = new Set(conflicts.map(item => item.src))
+  const byName = new Map<string, string[]>()
+  for (const path of paths) {
+    if (answered.has(path)) continue
+    const name = localLeafName(path)
+    byName.set(name, [...(byName.get(name) ?? []), path])
+  }
+  return conflicts.map(item => {
+    const src = given.has(item.src) ? undefined : byName.get(localLeafName(item.src))?.shift()
+    return src === undefined ? item : { ...item, src }
+  })
 }
 
 const pasteActivityLabel = (mode: 'copy' | 'cut') => (mode === 'cut' ? 'Moving…' : 'Copying…')
@@ -159,15 +200,15 @@ export const useExplorerFileOps = (deps: Deps) => {
 
   const clearCutClipboardAfterMoveSuccess = async (operation: PasteOperation) => {
     // A drop does not own the clipboard. A completed paste must not clear a newer selection.
-    if (operation.input.mode !== 'cut' || !operation.clipboard
-      || get(clipboardState) !== operation.clipboard) return
-    const remaining = new Set([...operation.clipboard.paths].filter(path => !operation.input.paths.includes(path)))
-    if (remaining.size) setClipboardPathsState('cut', remaining)
-    else clearClipboardState()
-    deps.setClipboardPaths(remaining)
+    if (operation.input.mode !== 'cut' || !operation.clipboard) return
+    if (get(clipboardState) === operation.clipboard) {
+      const remaining = new Set([...operation.clipboard.paths].filter(path => !operation.input.paths.includes(path)))
+      if (remaining.size) setClipboardPathsState('cut', remaining)
+      else clearClipboardState()
+      deps.setClipboardPaths(remaining)
+    }
     try {
-      await clearSystemClipboard()
-      markSystemClipboardCleared()
+      await clearSharedSystemClipboard(operation.desktop)
     } catch {
       // Ignore; move already succeeded.
     }
@@ -182,7 +223,7 @@ export const useExplorerFileOps = (deps: Deps) => {
     }
     let counts = ''
     if (completedSources) {
-      counts = ` ${completedSources.length} completed, ${operation.skipped ?? 0} skipped, ${Number(attemptedSources > completedSources.length)} failed, ${operation.input.paths.length - attemptedSources} not attempted.`
+      counts = `${completedSources.length} completed, ${operation.skipped ?? 0} skipped, ${Number(attemptedSources > completedSources.length)} failed, ${operation.input.paths.length - attemptedSources} not attempted.`
     } else {
       const details = normalizeError(error).details
       if (details && typeof details === 'object') {
@@ -190,13 +231,15 @@ export const useExplorerFileOps = (deps: Deps) => {
         const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= operation.input.paths.length
         if ((d.completed === null || count(d.completed)) && count(d.skipped) && count(d.failed)
           && count(d.notAttempted) && (d.rolledBack === null || count(d.rolledBack))) {
-          counts = ` ${d.completed === null ? 'Unknown completed count' : `${d.completed} completed`}, ${(d.skipped as number) + (operation.skipped ?? 0)} skipped, ${d.failed} failed, ${d.notAttempted} not attempted, ${d.rolledBack === null ? 'unknown rollback count' : `${d.rolledBack} rolled back`}.`
+          counts = `${d.completed === null ? 'Unknown completed count' : `${d.completed} completed`}, ${(d.skipped as number) + (operation.skipped ?? 0)} skipped, ${d.failed} failed, ${d.notAttempted} not attempted, ${d.rolledBack === null ? 'unknown rollback count' : `${d.rolledBack} rolled back`}.`
         }
       }
     }
     let refreshWarning = ''
-    try { await deps.reloadCurrent() } catch { refreshWarning = '. Refresh also failed. Press F5 to refresh.' }
-    const message = `Paste failed: ${getErrorMessage(error)}${counts}${refreshWarning}`
+    try { await deps.reloadCurrent() } catch { refreshWarning = 'Refresh also failed. Press F5 to refresh.' }
+    const more = [counts, refreshWarning].filter(Boolean)
+    const reason = `Paste failed: ${getErrorMessage(error)}`
+    const message = more.length ? [reason.replace(/[.!?]?$/, '.'), ...more].join(' ') : reason
     if (counts) deps.showToast(message, 5000)
     else deps.showToast(message)
     return false
@@ -210,8 +253,6 @@ export const useExplorerFileOps = (deps: Deps) => {
       // releasing the progress listener fails.
     }
   }
-
-  type PasteRoute = 'local' | 'cloud' | 'local_to_cloud' | 'cloud_to_local' | 'unsupported'
 
   const classifyPasteRoute = ({ dest, input: { paths: sources } }: PasteOperation): PasteRoute => {
     if (sources.length === 0) return isCloudPath(dest) ? 'cloud' : 'local'
@@ -293,30 +334,135 @@ export const useExplorerFileOps = (deps: Deps) => {
       }
       return cloudRemoteProviders.get(remote) ?? null
     } catch {
-      cloudRemoteProviders.set(remote, null)
+      // Not remembered: the next paste asks again.
       return null
     }
   }
 
-  const runCloudPaste = async (operation: PasteOperation, policy: 'rename' | 'overwrite' = 'rename') => {
-    const { dest: target, input: state } = operation
-    const sources = Array.from(state.paths)
-    if (sources.length === 0) {
-      deps.showToast('Clipboard is empty')
-      return false
-    }
-    if (!sources.every(isCloudPath) || !isCloudPath(target)) {
-      deps.showToast('Cloud paste currently supports cloud-to-cloud only')
-      return false
-    }
+  type TransferRun = { completed: string[]; attempted: number; cancelled: boolean }
 
-    const completedSources: string[] = []
-    let attemptedSources = 0
-    let cancelled = false
-    const progressEvent = `cloud-${state.mode}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  /**
+   * Cloud transfers run one command per item. Under Overwrite an item replaces what the
+   * destination already had, never what this paste has written or still has to copy: the
+   * later of two equal names gets a number, as under Auto-rename.
+   */
+  const transferItems = async (
+    { dest, input: { paths, mode } }: PasteOperation,
+    route: CloudRoute,
+    policy: PastePolicy,
+    progressEvent: string,
+    run: TransferRun,
+  ) => {
+    const stopIfCancelled = () => {
+      if (run.cancelled) throw new Error('Transfer cancelled')
+    }
+    const toCloud = route !== 'cloud_to_local'
+    const names = paths.map(route === 'local_to_cloud' ? localLeafName : cloudLeafName)
+    const ignoreCase = (name: string) => name.toLowerCase()
+    const writeItem = route === 'cloud'
+      ? mode === 'cut' ? moveCloudEntry : copyCloudEntry
+      : mode === 'cut' ? moveMixedEntryTo : copyMixedEntryTo
+
+    // Compared as shown, because one Google Drive folder can have two addresses.
+    const folder = normalizePath(cloudDisplayPath(dest))
+    const inPlace = names.filter((_, index) => normalizePath(cloudDisplayPath(parentPath(paths[index]))) === folder)
+    const mayRename = policy === 'rename' || inPlace.length > 0
+      || new Set(names.map(ignoreCase)).size < names.length
+    const [listing, provider] = toCloud && mayRename
+      ? await Promise.all([listCloudEntries(dest, progressEvent), cloudProviderForPath(dest)])
+      : [[], null]
+    const nameKey = (name: string) => cloudConflictNameKey(provider, name)
+    const taken = new Set([...listing.map(entry => entry.name), ...inPlace].map(nameKey))
+    // Names that may be one and the same item where the case of a name does not count.
+    // A wrong guess here must cost a number in a name, never a file.
+    const itemKey = tellsCaseApart(provider) ? (name: string) => name : ignoreCase
+    const spared = new Set(inPlace.map(itemKey))
+
+    for (const [index, src] of paths.entries()) {
+      stopIfCancelled()
+      run.attempted += 1
+      deps.activityApi.reportProgress?.(progressEvent, { unit: 'items', items: run.completed.length, total: paths.length,
+        phase: `${mode === 'cut' ? 'Moving' : 'Copying'} item ${run.attempted} / ${paths.length}…` })
+      const name = names[index]
+      if (!name) throw new Error(`Invalid source path: ${src}`)
+      const replace = policy === 'overwrite' && !spared.has(itemKey(name))
+      for (let idx = 0; ; idx += 1) {
+        stopIfCancelled()
+        if (idx >= MAX_NAME_CANDIDATES) {
+          throw new Error(`No available unique name after ${MAX_NAME_CANDIDATES} candidates`)
+        }
+        const candidate = numberedName(name, idx)
+        if (!replace && taken.has(nameKey(candidate))) continue
+        try {
+          await writeItem(src, toCloud ? cloudJoin(dest, candidate) : localJoin(dest, candidate), {
+            overwrite: replace,
+            // The listing can be a minute old, so the backend checks the name itself.
+            prechecked: replace,
+            progressEvent,
+          })
+        } catch (error) {
+          // Between cloud folders the same code can come from inside a folder that is
+          // already partly written, and a new name would split that folder.
+          const nameTaken = !replace && route !== 'cloud' && normalizeError(error).code === 'destination_exists'
+          if (!nameTaken) throw error
+          taken.add(nameKey(candidate))
+          continue
+        }
+        taken.add(nameKey(candidate))
+        spared.add(itemKey(candidate))
+        break
+      }
+      run.completed.push(src)
+    }
+  }
+
+  const runCloudPaste = async (operation: PasteOperation, route: CloudRoute, policy: PastePolicy) => {
+    const { mode } = operation.input
+    const run: TransferRun = { completed: [], attempted: 0, cancelled: false }
+    const progressEvent = `${route === 'cloud' ? 'cloud' : 'mixed'}-${mode}-${Date.now()}-${Math.random().toString(16).slice(2)}`
     try {
       await deps.activityApi.start(
-        pasteActivityLabel(state.mode),
+        pasteActivityLabel(mode),
+        progressEvent,
+        () => {
+          run.cancelled = true
+          void deps.activityApi.requestCancel(progressEvent)
+        },
+        { completeOnReply: true },
+      )
+      await transferItems(operation, route, policy, progressEvent, run)
+
+      if (route === 'cloud_to_local') {
+        try {
+          await deps.reloadCurrent()
+        } catch {
+          deps.showToast('Paste completed, but refresh failed. Press F5 to refresh.', 3500)
+        }
+      }
+      deps.activityApi.hideSoon(progressEvent)
+      await clearCutClipboardAfterMoveSuccess(operation)
+      await releasePasteActivity(progressEvent)
+      if (route !== 'cloud_to_local') refreshCloudViewAfterWrite('Paste')
+      return true
+    } catch (err) {
+      return reconcilePasteFailure(operation, err, progressEvent, run.completed, run.attempted)
+    }
+  }
+
+  const runPaste = async (operation: PasteOperation, policy: PastePolicy = 'rename') => {
+    const { dest: target, input: state } = operation
+    const route = classifyPasteRoute(operation)
+    if (route === 'unsupported') {
+      deps.showToast('Mixed local/cloud paste is not supported yet')
+      return false
+    }
+    if (route !== 'local') return runCloudPaste(operation, route, policy)
+    const mode = state.mode
+    const progressEvent = `${mode}-progress-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    let cancelled = false
+    try {
+      await deps.activityApi.start(
+        pasteActivityLabel(mode),
         progressEvent,
         () => {
           cancelled = true
@@ -324,236 +470,7 @@ export const useExplorerFileOps = (deps: Deps) => {
         },
         { completeOnReply: true },
       )
-      let reservedDestNames: Set<string> | null = null
-      let provider: CloudProviderKind | null = null
-      if (policy === 'rename') {
-        const [destEntries, destProvider] = await Promise.all([
-          listCloudEntries(target, progressEvent),
-          cloudProviderForPath(target),
-        ])
-        provider = destProvider
-        reservedDestNames = new Set(
-          destEntries.map((entry) => cloudConflictNameKey(provider, entry.name)),
-        )
-      }
-      for (const src of sources) {
-        if (cancelled) throw new Error('Transfer cancelled')
-        attemptedSources += 1
-        deps.activityApi.reportProgress?.(progressEvent, { unit: 'items', items: completedSources.length, total: sources.length,
-          phase: `${state.mode === 'cut' ? 'Moving' : 'Copying'} item ${attemptedSources} / ${sources.length}…` })
-        const leaf = cloudLeafName(src)
-        if (!leaf) {
-          throw new Error(`Invalid cloud source path: ${src}`)
-        }
-        const targetBase = cloudJoin(target, leaf)
-        let finalTarget = targetBase
-        if (policy === 'rename') {
-          let idx = 0
-          while (true) {
-            if (cancelled) throw new Error('Transfer cancelled')
-            if (idx >= 50) throw new Error('No available unique name after 50 candidates')
-            finalTarget = cloudRenameCandidate(targetBase, idx)
-            const candidateLeaf = cloudLeafName(finalTarget)
-            if (!candidateLeaf) {
-              throw new Error(`Invalid cloud target path: ${finalTarget}`)
-            }
-            const candidateKey = cloudConflictNameKey(provider, candidateLeaf)
-            if (!reservedDestNames?.has(candidateKey)) {
-              reservedDestNames?.add(candidateKey)
-              break
-            }
-            idx += 1
-          }
-        }
-
-        if (state.mode === 'cut') {
-          await moveCloudEntry(src, finalTarget, {
-            overwrite: policy === 'overwrite',
-            prechecked: true,
-            progressEvent,
-          })
-        } else {
-          await copyCloudEntry(src, finalTarget, {
-            overwrite: policy === 'overwrite',
-            prechecked: true,
-            progressEvent,
-          })
-        }
-        completedSources.push(src)
-      }
-
-      deps.activityApi.hideSoon(progressEvent)
-      await clearCutClipboardAfterMoveSuccess(operation)
-      await releasePasteActivity(progressEvent)
-      refreshCloudViewAfterWrite('Paste')
-      return true
-    } catch (err) {
-      return reconcilePasteFailure(operation, err, progressEvent, completedSources, attemptedSources)
-    }
-  }
-
-  const runPaste = async (operation: PasteOperation, policy: 'rename' | 'overwrite' = 'rename') => {
-    const { dest: target, input: state } = operation
-    const route = classifyPasteRoute(operation)
-    if (route === 'cloud') {
-      return runCloudPaste(operation, policy)
-    }
-    if (route === 'local_to_cloud' || route === 'cloud_to_local') {
-      const sources = Array.from(state.paths)
-      if (sources.length === 0) {
-        deps.showToast('Clipboard is empty')
-        return false
-      }
-
-      const completedSources: string[] = []
-      let attemptedSources = 0
-      let cancelled = false
-      const progressEvent = `mixed-${state.mode}-${Date.now()}-${Math.random()
-        .toString(16)
-        .slice(2)}`
-      try {
-        await deps.activityApi.start(
-          pasteActivityLabel(state.mode),
-          progressEvent,
-          () => {
-            cancelled = true
-            void deps.activityApi.requestCancel(progressEvent)
-          },
-          { completeOnReply: true },
-        )
-
-        if (policy === 'rename') {
-          let cloudDestProvider: CloudProviderKind | null = null
-          let reservedCloudDestNames: Set<string> | null = null
-          let reservedLocalDestPaths: Set<string> | null = null
-          if (route === 'local_to_cloud') {
-            const [destEntries, destProvider] = await Promise.all([
-              listCloudEntries(target, progressEvent),
-              cloudProviderForPath(target),
-            ])
-            cloudDestProvider = destProvider
-            reservedCloudDestNames = new Set(
-              destEntries.map((entry) => cloudConflictNameKey(cloudDestProvider, entry.name)),
-            )
-          } else if (route === 'cloud_to_local') {
-            reservedLocalDestPaths = new Set()
-          }
-
-          for (const src of sources) {
-            if (cancelled) throw new Error('Transfer cancelled')
-            attemptedSources += 1
-            deps.activityApi.reportProgress?.(progressEvent, { unit: 'items', items: completedSources.length, total: sources.length,
-              phase: `${state.mode === 'cut' ? 'Moving' : 'Copying'} item ${attemptedSources} / ${sources.length}…` })
-            const leaf = route === 'local_to_cloud' ? localLeafName(src) : cloudLeafName(src)
-            if (!leaf) {
-              throw new Error(`Invalid source path: ${src}`)
-            }
-            const targetBase =
-              route === 'local_to_cloud' ? cloudJoin(target, leaf) : localJoin(target, leaf)
-
-            let idx = 0
-            // Retry rename candidates on destination_exists until a slot is found.
-            while (true) {
-              if (cancelled) throw new Error('Transfer cancelled')
-              if (idx >= 50) throw new Error('No available unique name after 50 candidates')
-              const finalTarget = cloudRenameCandidate(targetBase, idx)
-              if (reservedCloudDestNames && route === 'local_to_cloud') {
-                const candidateLeaf = cloudLeafName(finalTarget)
-                const candidateKey = cloudConflictNameKey(cloudDestProvider, candidateLeaf)
-                if (reservedCloudDestNames.has(candidateKey)) {
-                  idx += 1
-                  continue
-                }
-                reservedCloudDestNames.add(candidateKey)
-              }
-              if (reservedLocalDestPaths && route === 'cloud_to_local') {
-                const candidateKey = normalizePath(finalTarget)
-                if (reservedLocalDestPaths.has(candidateKey)) {
-                  idx += 1
-                  continue
-                }
-                reservedLocalDestPaths.add(candidateKey)
-              }
-              try {
-                const opts = {
-                  overwrite: false,
-                  // For cloud->local, keep destination precheck enabled to avoid accidental local overwrite.
-                  prechecked: route === 'local_to_cloud' && idx === 0,
-                  progressEvent,
-                }
-                if (state.mode === 'cut') {
-                  await moveMixedEntryTo(src, finalTarget, opts)
-                } else {
-                  await copyMixedEntryTo(src, finalTarget, opts)
-                }
-                break
-              } catch (err) {
-                const normalized = normalizeError(err)
-                if (normalized.code === 'destination_exists') {
-                  if (reservedLocalDestPaths && route === 'cloud_to_local') {
-                    reservedLocalDestPaths.delete(normalizePath(finalTarget))
-                  }
-                  idx += 1
-                  continue
-                }
-                if (reservedLocalDestPaths && route === 'cloud_to_local') {
-                  reservedLocalDestPaths.delete(normalizePath(finalTarget))
-                }
-                throw normalized
-              }
-            }
-            completedSources.push(src)
-          }
-        } else {
-          for (const src of sources) {
-            if (cancelled) throw new Error('Transfer cancelled')
-            attemptedSources += 1
-            deps.activityApi.reportProgress?.(progressEvent, { unit: 'items', items: completedSources.length, total: sources.length,
-              phase: `${state.mode === 'cut' ? 'Moving' : 'Copying'} item ${attemptedSources} / ${sources.length}…` })
-            const leaf = route === 'local_to_cloud' ? localLeafName(src) : cloudLeafName(src)
-            if (!leaf) throw new Error(`Invalid source path: ${src}`)
-            const finalTarget = route === 'local_to_cloud' ? cloudJoin(target, leaf) : localJoin(target, leaf)
-            const opts = { overwrite: true, prechecked: true, progressEvent }
-            if (state.mode === 'cut') await moveMixedEntryTo(src, finalTarget, opts)
-            else await copyMixedEntryTo(src, finalTarget, opts)
-            completedSources.push(src)
-          }
-        }
-
-        if (route === 'local_to_cloud') {
-          deps.activityApi.hideSoon(progressEvent)
-          await clearCutClipboardAfterMoveSuccess(operation)
-          await releasePasteActivity(progressEvent)
-          refreshCloudViewAfterWrite('Paste')
-          return true
-        }
-
-        try {
-          await deps.reloadCurrent()
-        } catch {
-          deps.showToast('Paste completed, but refresh failed. Press F5 to refresh.', 3500)
-        }
-        deps.activityApi.hideSoon(progressEvent)
-        await clearCutClipboardAfterMoveSuccess(operation)
-        await releasePasteActivity(progressEvent)
-        return true
-      } catch (err) {
-        return reconcilePasteFailure(operation, err, progressEvent, completedSources, attemptedSources)
-      }
-    }
-    if (route === 'unsupported') {
-      deps.showToast('Mixed local/cloud paste is not supported yet')
-      return false
-    }
-    const mode = state.mode
-    const progressEvent = `${mode}-progress-${Date.now()}-${Math.random().toString(16).slice(2)}`
-    try {
-      await deps.activityApi.start(
-        pasteActivityLabel(mode),
-        progressEvent,
-        () => deps.activityApi.requestCancel(progressEvent),
-        { completeOnReply: true },
-      )
+      if (cancelled) throw new Error('Transfer cancelled')
       await pasteClipboardCmd(target, policy, progressEvent, state)
       try {
         await deps.reloadCurrent()
@@ -570,6 +487,23 @@ export const useExplorerFileOps = (deps: Deps) => {
     }
   }
 
+  /** The dialog lists these too, because only the first item keeps the name. */
+  const repeatedNames = async ({ dest, input: { paths } }: PasteOperation, conflicts: ConflictItem[]) => {
+    if (paths.length < 2) return []
+    const provider = isCloudPath(dest) ? await cloudProviderForPath(dest) : null
+    const listed = new Set(conflicts.map(item => item.src))
+    const seen = new Set<string>()
+    return paths.flatMap((src): ConflictItem[] => {
+      const name = isCloudPath(src) ? cloudLeafName(src) : localLeafName(src)
+      const key = cloudConflictNameKey(provider, name)
+      const repeated = seen.has(key)
+      seen.add(key)
+      if (!repeated || listed.has(src)) return []
+      const target = isCloudPath(dest) ? cloudJoin(dest, name) : localJoin(dest, name)
+      return [{ src, target, is_dir: false, repeated: true }]
+    })
+  }
+
   const handlePasteOrMove = async (dest: string, input?: PasteSources) => {
     if (get(pasteBusy) || conflictOperation) {
       deps.showToast('Finish or cancel the current transfer first')
@@ -579,8 +513,9 @@ export const useExplorerFileOps = (deps: Deps) => {
     const source = input ?? { mode: clipboard.mode, paths: Array.from(clipboard.paths) }
     const operation: PasteOperation = Object.freeze({
       dest,
-      input: Object.freeze({ mode: source.mode, paths: Object.freeze([...source.paths]) }),
+      input: Object.freeze({ mode: source.mode, paths: Object.freeze([...new Set(source.paths)]) }),
       clipboard: input ? null : clipboard,
+      desktop: input || source.mode !== 'cut' || source.paths.some(isCloudPath) ? null : sharedSystemClipboard(),
     })
     if (operation.input.paths.length === 0) {
       deps.showToast('Clipboard is empty')
@@ -619,7 +554,8 @@ export const useExplorerFileOps = (deps: Deps) => {
         if (selfPaste) {
           return await runPaste(operation, 'rename')
         }
-        conflictList.set(conflicts)
+        const listed = withGivenSources(operation.input.paths, conflicts)
+        conflictList.set([...listed, ...await repeatedNames(operation, listed)])
         conflictOperation = operation
         conflictModalOpen.set(true)
         return false
@@ -640,9 +576,6 @@ export const useExplorerFileOps = (deps: Deps) => {
     }
     const targetDest = deps.getCurrentPath()
 
-    const internalClipboard = get(clipboardState)
-    const preferInternalClipboard = internalClipboard.paths.size > 0
-
     const adoptSystemClipboard = async (sys: SystemClipboardPaths) => {
       await setClipboardCmd([...sys.paths], sys.mode)
       const stubEntries = sys.paths.map((path) => ({
@@ -655,45 +588,27 @@ export const useExplorerFileOps = (deps: Deps) => {
       markSystemClipboardSeen(sys)
     }
 
-    if (!isCloudPath(targetDest)) {
-      if (get(pasteBusy) || conflictOperation) {
-        deps.showToast('Finish or cancel the current transfer first')
-        return false
-      }
-      // Stay busy while the desktop clipboard is read, so a repeated paste
-      // cannot start a second transfer in the meantime.
-      pasteBusy.set(true)
-      try {
-        if (preferInternalClipboard) {
-          // A non-empty internal clipboard stays the source of truth unless the
-          // desktop clipboard changed since this instance last wrote or read it:
-          // the newer copy was then made in another Browsey instance or application.
-          const foreign = await foreignSystemClipboard()
-          if (foreign) {
-            try {
-              await adoptSystemClipboard(foreign)
-            } catch (err) {
-              // Falling back to the older internal selection would paste the wrong items.
-              deps.showToast(`Paste failed: ${getErrorMessage(err)}`)
-              return false
-            }
-          }
-        } else {
-          try {
-            const sys = await getSystemClipboardPaths()
-            if (sys.paths.length > 0) {
-              await adoptSystemClipboard(sys)
-            }
-          } catch (err) {
-            const msg = getErrorMessage(err)
-            if (!msg.toLowerCase().includes('no file paths found')) {
-              deps.showToast(`System clipboard unavailable: ${msg}`, 2000)
-            }
-          }
-        }
-      } finally {
-        pasteBusy.set(false)
-      }
+    if (get(pasteBusy) || conflictOperation) {
+      deps.showToast('Finish or cancel the current transfer first')
+      return false
+    }
+    // Stay busy while the desktop clipboard is read, so a repeated paste
+    // cannot start a second transfer in the meantime.
+    pasteBusy.set(true)
+    try {
+      // A non-empty internal clipboard stays the source of truth unless the
+      // desktop clipboard changed since this instance last wrote or read it:
+      // the newer copy was then made in another Browsey instance or application.
+      const newest = get(clipboardState).paths.size > 0
+        ? await foreignSystemClipboard()
+        : await readSystemClipboard()
+      if (newest) await adoptSystemClipboard(newest)
+    } catch (err) {
+      // Falling back to the older internal selection would paste the wrong items.
+      deps.showToast(`Paste failed: ${getErrorMessage(err)}`)
+      return false
+    } finally {
+      pasteBusy.set(false)
     }
 
     if (deps.currentView() !== 'dir' || normalizePath(deps.getCurrentPath()) !== normalizePath(targetDest)) {
@@ -704,7 +619,7 @@ export const useExplorerFileOps = (deps: Deps) => {
     return ok
   }
 
-  const resolveConflicts = async (policy: 'rename' | 'overwrite' | 'skip') => {
+  const resolveConflicts = async (policy: PastePolicy | 'skip') => {
     if (get(pasteBusy) || !conflictOperation) return
     const operation = conflictOperation
     const skipped = new Set(get(conflictList).map(item => item.src))
@@ -831,7 +746,9 @@ export const useExplorerFileOps = (deps: Deps) => {
         const suffix = summarize(result?.skipped_symlinks ?? 0, result?.skipped_entries ?? 0)
         reportExtraction(`Extracted to ${result.destination}${suffix}${refreshWarning}`, Boolean(refreshWarning))
       } else {
-        const result = await extractArchives(entriesToExtract.map((entry) => entry.path), progressEvent)
+        const result = await extractArchives(
+          entriesToExtract.map((entry) => entry.path), progressEvent, () => extractionCancelled,
+        )
         for (const item of result) {
           if (extractionCancelled) break
           const error = { code: item.error_code, message: item.error }
@@ -949,13 +866,11 @@ export const useExplorerFileOps = (deps: Deps) => {
 
   const searchCheckDuplicates = async () => {
     const { target, searchRoot, scanning } = deps.getDuplicateScanInput()
-    const trimmedRoot = searchRoot.trim()
-
     if (!target) {
       deps.showToast('No target file selected')
       return
     }
-    if (!trimmedRoot) {
+    if (!searchRoot.trim()) {
       deps.showToast('Choose a start folder first')
       return
     }
@@ -1014,7 +929,8 @@ export const useExplorerFileOps = (deps: Deps) => {
 
       await checkDuplicatesStream({
         targetPath: target.path,
-        startPath: trimmedRoot,
+        // A folder name may start or end with a space.
+        startPath: searchRoot,
         progressEvent,
       })
     } catch (err) {

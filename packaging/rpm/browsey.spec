@@ -6,7 +6,7 @@
 %global _missing_build_ids_terminate_build 0
 
 Name:           browsey
-Version:        1.0.8
+Version:        1.0.9
 Release:        1%{?dist}
 Summary:        Minimalist and fast file explorer built with Tauri
 
@@ -71,6 +71,9 @@ install -m 0644 resources/icons/icon.png %{buildroot}%{_datadir}/icons/hicolor/5
 %{_datadir}/icons/hicolor/512x512/apps/browsey.png
 
 %changelog
+* Fri Dec 25 2026 Browsey Maintainers <maintainers@example.com> - 1.0.9-1
+- Release 1.0.9; see CHANGELOG.md and docs/releases/1.0.9.md
+
 * Mon Dec 07 2026 Browsey Maintainers <maintainers@example.com> - 1.0.8-1
 - Release 1.0.8; see CHANGELOG.md and docs/releases/1.0.8.md
 

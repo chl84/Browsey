@@ -1,6 +1,6 @@
 use crate::keymap::ShortcutBinding;
-use crate::{errors::api_error::ApiResult, keymap as keymap_core};
-use error::{map_api_result, KeymapError, KeymapErrorCode, KeymapResult};
+use crate::{db::run_in_order, errors::api_error::ApiResult, keymap as keymap_core};
+use error::{KeymapError, KeymapErrorCode, KeymapResult};
 
 mod error;
 
@@ -9,8 +9,8 @@ fn map_db_open_error(error: crate::db::DbError) -> KeymapError {
 }
 
 #[tauri::command]
-pub fn load_shortcuts() -> ApiResult<Vec<ShortcutBinding>> {
-    map_api_result(load_shortcuts_impl())
+pub async fn load_shortcuts() -> ApiResult<Vec<ShortcutBinding>> {
+    run_in_order(load_shortcuts_impl).await
 }
 
 fn load_shortcuts_impl() -> KeymapResult<Vec<ShortcutBinding>> {
@@ -19,11 +19,11 @@ fn load_shortcuts_impl() -> KeymapResult<Vec<ShortcutBinding>> {
 }
 
 #[tauri::command]
-pub fn set_shortcut_binding(
+pub async fn set_shortcut_binding(
     command_id: String,
     accelerator: String,
 ) -> ApiResult<Vec<ShortcutBinding>> {
-    map_api_result(set_shortcut_binding_impl(command_id, accelerator))
+    run_in_order(move || set_shortcut_binding_impl(command_id, accelerator)).await
 }
 
 fn set_shortcut_binding_impl(
@@ -35,8 +35,8 @@ fn set_shortcut_binding_impl(
 }
 
 #[tauri::command]
-pub fn reset_shortcut_binding(command_id: String) -> ApiResult<Vec<ShortcutBinding>> {
-    map_api_result(reset_shortcut_binding_impl(command_id))
+pub async fn reset_shortcut_binding(command_id: String) -> ApiResult<Vec<ShortcutBinding>> {
+    run_in_order(move || reset_shortcut_binding_impl(command_id)).await
 }
 
 fn reset_shortcut_binding_impl(command_id: String) -> KeymapResult<Vec<ShortcutBinding>> {
@@ -45,8 +45,8 @@ fn reset_shortcut_binding_impl(command_id: String) -> KeymapResult<Vec<ShortcutB
 }
 
 #[tauri::command]
-pub fn reset_all_shortcuts() -> ApiResult<Vec<ShortcutBinding>> {
-    map_api_result(reset_all_shortcuts_impl())
+pub async fn reset_all_shortcuts() -> ApiResult<Vec<ShortcutBinding>> {
+    run_in_order(reset_all_shortcuts_impl).await
 }
 
 fn reset_all_shortcuts_impl() -> KeymapResult<Vec<ShortcutBinding>> {

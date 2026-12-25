@@ -21,6 +21,7 @@ pub(super) enum RenameErrorCode {
     PermissionDenied,
     RollbackFailed,
     RenameFailed,
+    TaskFailed,
     UnknownError,
 }
 
@@ -39,6 +40,7 @@ impl ErrorCode for RenameErrorCode {
             Self::PermissionDenied => "permission_denied",
             Self::RollbackFailed => "rollback_failed",
             Self::RenameFailed => "rename_failed",
+            Self::TaskFailed => "task_failed",
             Self::UnknownError => "unknown_error",
         }
     }

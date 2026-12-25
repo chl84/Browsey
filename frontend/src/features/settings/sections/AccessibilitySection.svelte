@@ -33,9 +33,10 @@
   {/if}
 
   {#if showScrollbarWidthRow}
-    <div class="form-label">Scrollbar width</div>
+    <label class="form-label" for="settings-scrollbar-width">Scrollbar width</label>
     <div class="form-control">
       <Slider
+        id="settings-scrollbar-width"
         min="6"
         max="16"
         step="1"

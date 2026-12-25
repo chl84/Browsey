@@ -17,6 +17,8 @@ pub enum UndoErrorCode {
     CrossDeviceMove,
     AtomicRenameUnsupported,
     SnapshotMismatch,
+    BackupUnavailable,
+    Cancelled,
     UndoUnavailable,
     RedoUnavailable,
     LockFailed,
@@ -35,6 +37,8 @@ impl ErrorCode for UndoErrorCode {
             Self::CrossDeviceMove => "cross_device_move",
             Self::AtomicRenameUnsupported => "atomic_rename_unsupported",
             Self::SnapshotMismatch => "snapshot_mismatch",
+            Self::BackupUnavailable => "backup_unavailable",
+            Self::Cancelled => "cancelled",
             Self::UndoUnavailable => "undo_unavailable",
             Self::RedoUnavailable => "redo_unavailable",
             Self::LockFailed => "lock_failed",
@@ -47,6 +51,8 @@ impl ErrorCode for UndoErrorCode {
 pub struct UndoError {
     code: UndoErrorCode,
     message: String,
+    /// What the system said, without the paths and context in `message`.
+    cause: Option<String>,
 }
 
 impl UndoError {
@@ -54,6 +60,7 @@ impl UndoError {
         Self {
             code,
             message: message.into(),
+            cause: None,
         }
     }
 
@@ -71,11 +78,6 @@ impl UndoError {
 
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(UndoErrorCode::NotFound, message)
-    }
-
-    #[cfg(test)]
-    pub fn permission_denied(message: impl Into<String>) -> Self {
-        Self::new(UndoErrorCode::PermissionDenied, message)
     }
 
     pub fn target_exists(message: impl Into<String>) -> Self {
@@ -133,7 +135,50 @@ impl UndoError {
             IoErrorHint::AlreadyExists => UndoErrorCode::TargetExists,
             _ => UndoErrorCode::IoError,
         };
-        Self::new(code, format!("{context}: {error}"))
+        Self {
+            code,
+            message: format!("{context}: {error}"),
+            cause: Some(error.to_string()),
+        }
+    }
+
+    pub(super) fn cancelled() -> Self {
+        Self::new(UndoErrorCode::Cancelled, "Cancelled")
+    }
+
+    /// The item was left where it is because it cannot be stored for undo.
+    pub(super) fn backup_unavailable(message: impl Into<String>) -> Self {
+        Self::new(UndoErrorCode::BackupUnavailable, message)
+    }
+
+    /// The same for a failure while storing it, in words for the user.
+    pub(super) fn into_backup_unavailable(self, what: impl fmt::Display) -> Self {
+        if matches!(
+            self.code,
+            UndoErrorCode::Cancelled | UndoErrorCode::BackupUnavailable
+        ) {
+            return self;
+        }
+        tracing::warn!(error = %self, "undo storage could not take an item");
+        let cause = self.cause.as_ref().unwrap_or(&self.message);
+        Self::backup_unavailable(format!("{what}: {cause}."))
+    }
+
+    /// Adds a sentence that says what the user can do next.
+    pub(super) fn with_hint(self, hint: &str) -> Self {
+        Self {
+            message: format!("{}. {hint}", self.message.trim_end_matches('.')),
+            ..self
+        }
+    }
+
+    /// Declined because of what is on disk now. Trying again gives the same
+    /// answer until that changes, unlike a busy or failing disk.
+    pub(super) fn is_refusal(&self) -> bool {
+        !matches!(
+            self.code,
+            UndoErrorCode::Cancelled | UndoErrorCode::LockFailed | UndoErrorCode::IoError
+        )
     }
 
     #[cfg(target_os = "windows")]
@@ -145,7 +190,10 @@ impl UndoError {
     }
 
     pub fn with_context(self, context: impl Into<String>) -> Self {
-        Self::new(self.code, format!("{}: {}", context.into(), self.message))
+        Self {
+            message: format!("{}: {}", context.into(), self.message),
+            ..self
+        }
     }
 }
 

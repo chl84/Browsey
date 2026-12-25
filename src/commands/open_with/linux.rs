@@ -1,4 +1,4 @@
-use super::{error::OpenWithError, spawn_detached, OpenWithApp, OpenWithResult};
+use super::{error::OpenWithError, launch_context, spawn_detached, OpenWithApp, OpenWithResult};
 use gio::prelude::*;
 use std::collections::HashSet;
 use std::fs;
@@ -102,7 +102,7 @@ fn launch_desktop_entry(target: &Path, entry: &DesktopEntry) -> OpenWithResult<(
             OpenWithError::app_not_found("Terminal application entry is unavailable")
         })?;
         return app
-            .launch(&[gio::File::for_path(target)], gio::AppLaunchContext::NONE)
+            .launch(&[gio::File::for_path(target)], Some(&launch_context()))
             .map_err(|error| {
                 OpenWithError::launch_failed(format!(
                     "Failed to launch {} in a terminal: {error}",
@@ -122,6 +122,16 @@ fn launch_desktop_entry(target: &Path, entry: &DesktopEntry) -> OpenWithResult<(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .args(&args);
+    if let Some(dir) = &entry.working_dir {
+        if !dir.is_dir() {
+            return Err(OpenWithError::launch_failed(format!(
+                "Failed to launch {}: its working folder {} does not exist",
+                entry.name,
+                dir.display()
+            )));
+        }
+        cmd.current_dir(dir);
+    }
     spawn_detached(cmd).map_err(|error| {
         OpenWithError::launch_failed(format!("Failed to launch {}: {error}", entry.name))
     })
@@ -135,6 +145,7 @@ struct DesktopEntry {
     mime_types: Vec<String>,
     icon: Option<String>,
     terminal: bool,
+    working_dir: Option<PathBuf>,
     path: PathBuf,
 }
 
@@ -180,7 +191,9 @@ fn linux_app_candidates_in_dirs(target: &Path, app_dirs: &[PathBuf]) -> Vec<Linu
     let target_mime = mime_for_path(target);
     let is_dir = target.is_dir();
     let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    // Folders come in order of precedence. The first file with a name is the one that
+    // counts, also when it exists only to hide the application.
+    let mut seen: HashSet<std::ffi::OsString> = HashSet::new();
 
     for dir in canonical_application_dirs(app_dirs) {
         let flatpak_app_root = flatpak_app_root_for_export_dir(&dir);
@@ -223,16 +236,15 @@ fn linux_app_candidates_in_dirs(target: &Path, app_dirs: &[PathBuf]) -> Vec<Linu
             } else if !canon.starts_with(&dir) {
                 continue;
             }
+            if !seen.insert(entry.file_name()) {
+                continue;
+            }
             let Some(desktop) = parse_desktop_entry(&canon) else {
                 continue;
             };
-            let id = linux_desktop_entry_id(&canon);
-            if !seen.insert(id.clone()) {
-                continue;
-            }
             let matches = matches_mime(&desktop.mime_types, &target_mime, is_dir);
             out.push(LinuxAppCandidate {
-                id,
+                id: linux_desktop_entry_id(&canon),
                 desktop_id: entry.file_name().to_string_lossy().into_owned(),
                 desktop,
                 matches,
@@ -301,6 +313,7 @@ fn parse_desktop_entry(path: &Path) -> Option<DesktopEntry> {
     let mut mime_types: Vec<String> = Vec::new();
     let mut icon: Option<String> = None;
     let mut terminal = false;
+    let mut working_dir: Option<PathBuf> = None;
     let mut hidden = false;
     let mut no_display = false;
     let mut try_exec: Option<String> = None;
@@ -348,6 +361,7 @@ fn parse_desktop_entry(path: &Path) -> Option<DesktopEntry> {
                     }
                 }
                 "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
+                "Path" if !val.is_empty() => working_dir = Some(PathBuf::from(val)),
                 "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
                 "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
                 "TryExec" if !val.is_empty() => try_exec = Some(val.to_string()),
@@ -379,6 +393,7 @@ fn parse_desktop_entry(path: &Path) -> Option<DesktopEntry> {
         mime_types,
         icon,
         terminal,
+        working_dir,
         path: path.to_path_buf(),
     })
 }
@@ -710,6 +725,90 @@ mod tests {
     }
 
     #[test]
+    fn the_users_own_entry_replaces_or_hides_the_system_entry() {
+        let root = uniq_dir("override");
+        let user = root.join("user");
+        let system = root.join("system");
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir_all(&system).unwrap();
+        for name in ["editor", "hidden", "undisplayed", "untouched", "linked"] {
+            write_desktop(&system.join(format!("{name}.desktop")), "System");
+        }
+        write_desktop(&user.join("editor.desktop"), "Mine");
+        for (name, key) in [("hidden", "Hidden"), ("undisplayed", "NoDisplay")] {
+            fs::write(
+                user.join(format!("{name}.desktop")),
+                format!("[Desktop Entry]\n{key}=true\n"),
+            )
+            .unwrap();
+        }
+        // A link is not accepted as an entry, so it cannot take one away either.
+        symlink("/dev/null", user.join("linked.desktop")).unwrap();
+        let target = root.join("sample.txt");
+        fs::write(&target, b"data").unwrap();
+
+        let mut listed: Vec<_> = linux_app_candidates_in_dirs(&target, &[user, system])
+            .into_iter()
+            .map(|app| (app.desktop_id, app.desktop.name))
+            .collect();
+        listed.sort();
+        fs::remove_dir_all(&root).unwrap();
+        let entry = |id: &str, name: &str| (id.to_string(), name.to_string());
+        assert_eq!(
+            listed,
+            [
+                entry("editor.desktop", "Mine"),
+                entry("linked.desktop", "System"),
+                entry("untouched.desktop", "System"),
+            ]
+        );
+    }
+
+    #[test]
+    fn applications_start_in_the_folder_their_entry_names() {
+        let root = uniq_dir("working-dir").join("with space");
+        let work = root.join("work here");
+        fs::create_dir_all(&work).unwrap();
+        // Read by the shell, not started itself: a process that another test starts at that
+        // moment could still hold the new file open, and then the kernel refuses to run it.
+        let script = root.join("record");
+        fs::write(&script, "pwd > recorded.tmp && mv recorded.tmp recorded\n").unwrap();
+        let target = root.join("sample.txt");
+        fs::write(&target, b"data").unwrap();
+        let desktop = root.join("app.desktop");
+        let launch_in = |dir: &Path| {
+            fs::write(
+                &desktop,
+                format!(
+                    "[Desktop Entry]\nName=Recorder\nExec=/bin/sh \"{}\" %f\nPath={}\n",
+                    script.display(),
+                    dir.display()
+                ),
+            )
+            .unwrap();
+            launch_desktop_entry(&target, &parse_desktop_entry(&desktop).unwrap())
+        };
+
+        launch_in(&work).unwrap();
+        let recorded = work.join("recorded");
+        for _ in 0..500 {
+            if recorded.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(&recorded).unwrap().trim_end(),
+            fs::canonicalize(&work).unwrap().to_str().unwrap()
+        );
+
+        let error = launch_in(&root.join("gone")).unwrap_err();
+        assert_eq!(error.code_str(), "launch_failed");
+        assert!(error.message().contains("working folder"));
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn linux_open_with_reports_missing_app_with_typed_code() {
         let root = uniq_dir("missing-app");
         fs::create_dir_all(&root).expect("failed to create root");
@@ -734,6 +833,7 @@ mod tests {
             mime_types: vec!["text/plain".to_string()],
             icon: None,
             terminal: false,
+            working_dir: None,
             path: PathBuf::from("/tmp/viewer.desktop"),
         };
 
@@ -751,6 +851,7 @@ mod tests {
             mime_types: vec![],
             icon: None,
             terminal: false,
+            working_dir: None,
             path: PathBuf::from("/demo/viewer.desktop"),
         };
         for name in [
@@ -778,6 +879,7 @@ mod tests {
             mime_types: vec![],
             icon: None,
             terminal: false,
+            working_dir: None,
             path: PathBuf::from("/demo/bad.desktop"),
         };
         assert!(command_from_exec(&exec_placeholder, target).is_err());
@@ -789,6 +891,7 @@ mod tests {
             mime_types: vec![],
             icon: None,
             terminal: false,
+            working_dir: None,
             path: PathBuf::from("/demo/shell.desktop"),
         };
         assert!(command_from_exec(&shell_c, target).is_err());
@@ -800,6 +903,7 @@ mod tests {
             mime_types: vec![],
             icon: None,
             terminal: false,
+            working_dir: None,
             path: PathBuf::from("/demo/uri.desktop"),
         };
         let (program, args) = command_from_exec(&uri_entry, target).unwrap();

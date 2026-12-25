@@ -18,7 +18,7 @@ const setup = (overrides: Partial<Parameters<typeof createExplorerFileActions>[0
     selectionActions: { copy: vi.fn(), cut: vi.fn(), trash: vi.fn(), trashDropped: vi.fn(), deletePermanently: vi.fn(), isDeleting: vi.fn(() => false) },
     activityApi: { start: vi.fn(), requestCancel: vi.fn(), cleanup: vi.fn(), cleanupAll: vi.fn(async () => {}), clearNow: vi.fn(), hideSoon: vi.fn(), reportProgress: vi.fn(), hasHideTimer: () => false },
     currentView: (): CurrentView => 'dir', getCurrentPath: () => '/mock',
-    getSelected: () => new Set([a.path]), getEntries: () => [a, b], getFilteredEntries: () => [a],
+    getSelected: () => new Set([a.path]), getFilteredEntries: () => [a],
     pasteIntoCurrent: vi.fn(async () => true), startRename: vi.fn(), openProperties: vi.fn(), setSelection: vi.fn(), showToast: vi.fn(),
     ...overrides,
   }
@@ -64,7 +64,7 @@ describe('Explorer file-action orchestration', () => {
 
   it('reads current selection for every copy/cut instead of capturing initial values', async () => {
     let selected = new Set([a.path])
-    const { actions, selectionActions } = setup({ getSelected: () => selected })
+    const { actions, selectionActions } = setup({ getSelected: () => selected, getFilteredEntries: () => [a, b] })
     await actions.copy()
     selected = new Set([b.path])
     await actions.cut()
@@ -96,7 +96,7 @@ describe('Explorer file-action orchestration', () => {
 
   it('renames one existing selection only, never a connection root', () => {
     for (const paths of [[], [a.path, b.path], ['/missing']]) {
-      const { actions, startRename } = setup({ getSelected: () => new Set(paths) })
+      const { actions, startRename } = setup({ getSelected: () => new Set(paths), getFilteredEntries: () => [a, b] })
       expect(actions.rename()).toBe(false)
       expect(startRename).not.toHaveBeenCalled()
     }
@@ -109,7 +109,9 @@ describe('Explorer file-action orchestration', () => {
   })
 
   it('opens properties for matching entries and ignores empty or stale selections', () => {
-    const { actions, openProperties } = setup({ getSelected: () => new Set([a.path, b.path, '/missing']) })
+    const { actions, openProperties } = setup({
+      getSelected: () => new Set([a.path, b.path, '/missing']), getFilteredEntries: () => [a, b],
+    })
     expect(actions.properties()).toBe(true)
     expect(openProperties).toHaveBeenCalledWith([a, b])
     for (const paths of [[], ['/missing']]) {
@@ -188,5 +190,21 @@ describe('Explorer file-action orchestration', () => {
     service.openConsole.mockRejectedValueOnce(new Error('console unavailable'))
     expect(await local.actions.openConsole()).toBe(false)
     expect(local.showToast).toHaveBeenCalledWith('Open console failed: console unavailable')
+  })
+
+  it('copies and cuts only selected entries that are listed, like delete does', async () => {
+    const { actions, selectionActions } = setup({ getSelected: () => new Set([a.path, b.path, '/mock/trashed']) })
+    await actions.copy()
+    await actions.cut()
+    expect(selectionActions.copy).toHaveBeenCalledWith([a.path])
+    expect(selectionActions.cut).toHaveBeenCalledWith([a.path])
+  })
+
+  it('renames and describes the one selected entry that a filter leaves visible', () => {
+    const { actions, startRename, openProperties } = setup({ getSelected: () => new Set([a.path, b.path]) })
+    expect(actions.rename()).toBe(true)
+    expect(startRename).toHaveBeenCalledExactlyOnceWith(a)
+    expect(actions.properties()).toBe(true)
+    expect(openProperties).toHaveBeenCalledExactlyOnceWith([a])
   })
 })

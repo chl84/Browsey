@@ -50,3 +50,21 @@ it('explains unsupported remote trash without claiming that every target will be
   document.querySelector<HTMLButtonElement>('button.danger')!.click()
   expect(onConfirm).toHaveBeenCalledOnce()
 })
+
+it('does not let a direction override disguise the path to be deleted', async () => {
+  components.push(mount(DeleteConfirmModal, { target: document.body, props: { open: true, targetLabel: '/home/u/photo\u202Egpj.jar' } }))
+  await tick()
+  expect(document.querySelector('.path')!.textContent).not.toContain('\u202E')
+})
+
+it.each([
+  ['a local deletion that can be undone', { mode: 'default' }, 'Delete'],
+  ['a cloud deletion', { mode: 'default', undoable: false }, 'Cancel'],
+  ['a purge of the Wastebasket', { mode: 'trash' }, 'Cancel'],
+  ['a network deletion', { mode: 'network' }, 'Cancel'],
+  ['network items without a trash', { mode: 'network-trash' }, 'Cancel'],
+] as const)('starts %s on %s', async (_, props, button) => {
+  components.push(mount(DeleteConfirmModal, { target: document.body, props: { open: true, targetLabel: 'generated.txt', ...props } }))
+  await tick(); await tick()
+  expect(document.activeElement?.textContent?.trim()).toBe(button)
+})

@@ -6,6 +6,7 @@ import { createNativeFileDrop, type DropPosition } from './createNativeFileDrop'
 import { createDragNavigation } from './createDragNavigation'
 import { findDropTarget, isDropDirectoryPath, wastebasketDropPath } from './dropTargets'
 import { canTrashPaths } from '../services/trash.service'
+import { entriesForAction } from '../selection/selection'
 import { normalizePath } from '../utils'
 import { resolveDropClipboardMode, type PasteSources } from '../services/clipboard.service'
 import { fileDragStartMode, hasNativeFileDragBridge } from './fileDragPayload'
@@ -17,7 +18,8 @@ type Deps = {
   currentView: () => CurrentView
   currentPath: () => string
   getSelectedSet: () => Set<string>
-  getEntries?: () => Entry[]
+  /** The entries that are listed, after filters. */
+  getEntries: () => Entry[]
   handleTrashDrop?: (paths: string[]) => Promise<boolean>
   loadDir: (path: string) => Promise<void>
   isBlocked: () => boolean
@@ -32,6 +34,8 @@ type Modifiers = Pick<DragEvent, 'ctrlKey' | 'metaKey' | 'shiftKey'>
 const isCloudPath = (path: string) => path.startsWith('rclone://')
 const mixedSelection = (paths: string[]) => paths.some(isCloudPath) && !paths.every(isCloudPath)
 const noModifiers: Modifiers = { ctrlKey: false, metaKey: false, shiftKey: false }
+// WebKitGTK can report one gesture both as a DOM drop and as a native drop.
+const DUPLICATE_DROP_MS = 2000
 
 export const useExplorerDragDrop = (deps: Deps) => {
   const dragDrop = useDragDrop()
@@ -58,6 +62,7 @@ export const useExplorerDragDrop = (deps: Deps) => {
   let sourceOutside = false
   let navigating = false
   let transferring = false
+  let runningDrop: { paths: string[]; expires: number } | null = null
   let session = 0
   let previewToken = 0
   let modifiers = noModifiers
@@ -83,6 +88,8 @@ export const useExplorerDragDrop = (deps: Deps) => {
   const trashChecks = new Map<string, Promise<boolean>>()
   const trashResults = new Map<string, boolean>()
   const blocked = () => deps.isBlocked() || navigating || transferring
+  const samePaths = (a: string[], b: string[]) => a.length === b.length && a.every((path, i) => path === b[i])
+  const explainRunningTransfer = () => deps.showToast('Finish or cancel the current transfer first')
 
   const clearTarget = () => {
     highlighted?.removeAttribute('data-drop-active')
@@ -289,6 +296,7 @@ export const useExplorerDragDrop = (deps: Deps) => {
     // Remember the opaque offer too, not just the original cloud paths.
     if (cloudSource) consumeCloud(cloudSource.token)
     transferring = true
+    runningDrop = { paths, expires: Date.now() + DUPLICATE_DROP_MS }
     try {
       if (trash) {
         const trashAllowed = completedCanTrash ?? await checkTrash(paths)
@@ -369,7 +377,13 @@ export const useExplorerDragDrop = (deps: Deps) => {
       else hidePreview()
     },
     onDrop: async (paths, point) => {
-      if (transferring) return
+      if (transferring) {
+        const token = cloudDragToken(paths)
+        const duplicate = token ? receivedCloud.has(token)
+          : runningDrop !== null && runningDrop.expires >= Date.now() && samePaths(paths, runningDrop.paths)
+        if (!duplicate) explainRunningTransfer()
+        return
+      }
       const dest = blocked() ? null : targetAt(point)?.path ?? null
       const cloudToken = cloudDragToken(paths)
       if (cloudToken) {
@@ -435,10 +449,11 @@ export const useExplorerDragDrop = (deps: Deps) => {
   const handleRowDragStart = (entry: Entry, event: DragEvent) => {
     if (blocked() || deps.currentView() === 'network' || deps.currentView() === 'trash') {
       event.preventDefault()
+      if (transferring) explainRunningTransfer()
       return
     }
-    const selected = deps.getSelectedSet()
-    const paths = selected.has(entry.path) ? [...selected] : [entry.path]
+    const dragged = entriesForAction(deps.getEntries(), deps.getSelectedSet(), entry)
+    const paths = dragged.map(item => item.path)
     if (mixedSelection(paths)) {
       event.preventDefault()
       deps.showToast('Drag local files and cloud files separately')
@@ -446,11 +461,7 @@ export const useExplorerDragDrop = (deps: Deps) => {
     }
     handleRowDragEnd()
     dragPaths = paths
-    if (paths.some(isCloudPath)) {
-      const sourcePaths = new Set(paths)
-      sourceEntries = new Map((deps.getEntries?.() ?? []).filter(item => sourcePaths.has(item.path)).map(item => [item.path, item]))
-      sourceEntries.set(entry.path, entry)
-    }
+    if (paths.some(isCloudPath)) sourceEntries = new Map(dragged.map(item => [item.path, item]))
     sourceMode = paths.some(isCloudPath) ? null : fileDragStartMode(event)
     modifiers = event
     if (paths.every(isCloudPath) && hasNativeFileDragBridge()) {
@@ -522,7 +533,7 @@ export const useExplorerDragDrop = (deps: Deps) => {
       && event?.dataTransfer?.dropEffect !== undefined
     const completed = successful ? { paths: [...dragPaths], dest, point: { ...lastPoint! },
       mode: sourceMode ?? (modifiers.ctrlKey || modifiers.metaKey ? 'copy' : modifiers.shiftKey ? 'cut'
-        : resolvedModes.get(JSON.stringify([dragPaths, dest])) ?? null), expires: Date.now() + 2000,
+        : resolvedModes.get(JSON.stringify([dragPaths, dest])) ?? null), expires: Date.now() + DUPLICATE_DROP_MS,
       cloudToken: cloudSource?.token,
       canTrash: dest === wastebasketDropPath && dragPaths.some(isCloudPath)
         ? dragPaths.every(path => sourceEntries.get(path)?.capabilities?.canTrash === true)

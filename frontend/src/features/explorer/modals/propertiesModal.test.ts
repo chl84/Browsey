@@ -108,6 +108,86 @@ describe('properties Hidden rename synchronization', () => {
   })
 })
 
+describe('properties changes that fail', () => {
+  beforeEach(() => { vi.clearAllMocks(); invokeMock.mockReset() })
+  const create = (onHiddenChanged = vi.fn(async () => {})) =>
+    createPropertiesModal({ computeDirStats: computeDirStatsMock, showToast: showToastMock, onHiddenChanged })
+  const pendingInvoke = () => {
+    let reject!: (error: unknown) => void
+    invokeMock.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
+    return (error: unknown) => reject(error)
+  }
+  const permissions = {
+    accessSupported: true, ownershipSupported: true, ownerName: 'chris', groupName: 'chris',
+    owner: { read: false, write: true, exec: false }, group: null, other: null,
+  }
+
+  it.each(['closed', 'replaced'])('reports a permission change that fails after its dialog is %s', async how => {
+    const fail = pendingInvoke()
+    const modal = create()
+    modal.state.set({ ...makeOpenState(makeEntry('/owned/report.txt')), permissions })
+    modal.toggleAccess('owner', 'read', true)
+    modal.close()
+    const next = { ...makeOpenState(makeEntry('/owned/next.txt')), permissions: { ...permissions, ownerName: 'other' } }
+    if (how === 'replaced') modal.state.set(next)
+    fail({ code: 'permission_denied', message: 'Permission denied' })
+    await vi.waitFor(() => expect(showToastMock).toHaveBeenCalledExactlyOnceWith('Permissions update failed for report.txt: Permission denied'))
+    if (how === 'replaced') expect(get(modal.state)).toEqual(next)
+    else expect(get(modal.state).permissions).toBeNull()
+  })
+
+  it('reports an ownership change that fails after its dialog is closed', async () => {
+    const fail = pendingInvoke()
+    const modal = create()
+    const targets = ['a', 'b', 'c', 'd', 'e'].map(name => makeEntry(`/owned/${name}`))
+    modal.state.set({ ...makeOpenState(targets[0], targets.length), targets, permissions })
+    const pending = modal.setOwnership('root', '')
+    modal.close()
+    fail({ code: 'authentication_cancelled', message: 'Cancelled' })
+    await pending
+    expect(showToastMock).toHaveBeenCalledExactlyOnceWith('Ownership change failed for a, b, c and 2 more: Authentication was cancelled.')
+    expect(get(modal.state).ownershipError).toBeNull()
+  })
+
+  it.each([
+    ['the command', () => { invokeMock.mockRejectedValueOnce(new Error('Read-only file system')) }, 'Could not hide notes.txt: Read-only file system'],
+    ['the item', () => {
+      invokeMock.mockResolvedValueOnce({ per_item: [{ path: '/owned/notes.txt', ok: false, new_path: '/owned/notes.txt',
+        error: { code: 'target_exists', message: 'Target already exists: /owned/.notes.txt' } }], failures: 1, unexpected_failures: 0 })
+    }, 'Could not hide notes.txt: Target already exists: /owned/.notes.txt'],
+  ])('clears the Hidden box again when %s fails', async (_what, arrange, message) => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    arrange()
+    const onHiddenChanged = vi.fn(async () => {})
+    const modal = create(onHiddenChanged)
+    modal.state.set({ ...makeOpenState({ ...makeEntry('/owned/notes.txt'), hidden: false }), hidden: false })
+    const shown: unknown[] = []
+    const stop = modal.state.subscribe(state => shown.push(state.hidden))
+    await modal.toggleHidden(true)
+    stop()
+    // The box follows the click first, or the page would see no change to undo.
+    expect(shown).toContain(true)
+    expect(get(modal.state).hidden).toBe(false)
+    expect(showToastMock).toHaveBeenCalledExactlyOnceWith(message)
+    expect(onHiddenChanged).not.toHaveBeenCalled()
+    consoleError.mockRestore()
+  })
+
+  it('reports a failed Hidden change after its dialog is closed', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const fail = pendingInvoke()
+    const modal = create()
+    modal.state.set({ ...makeOpenState(makeEntry('/owned/.notes.txt')), hidden: true })
+    const pending = modal.toggleHidden(false)
+    modal.close()
+    fail(new Error('Read-only file system'))
+    await pending
+    expect(showToastMock).toHaveBeenCalledExactlyOnceWith('Could not unhide .notes.txt: Read-only file system')
+    expect(get(modal.state)).toMatchObject({ open: false, hidden: null })
+    consoleError.mockRestore()
+  })
+})
+
 describe('properties modal copyParentFolder', () => {
   beforeEach(() => {
     vi.clearAllMocks()

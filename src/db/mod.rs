@@ -1,4 +1,5 @@
 use crate::entry::normalize_key_for_db;
+use crate::errors::{api_error::ApiResult, domain::DomainError};
 use crate::fs_utils::FileIdentity;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -6,17 +7,33 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::{debug, warn};
 
+mod damaged;
 mod error;
+mod journal;
 
 pub use error::{DbError, DbErrorCode, DbResult};
 
 const MAX_RECENT: i64 = 50;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
-fn initialized_db_paths() -> &'static Mutex<HashMap<PathBuf, Option<FileIdentity>>> {
-    static INITIALIZED: OnceLock<Mutex<HashMap<PathBuf, Option<FileIdentity>>>> = OnceLock::new();
+fn initialized_db_paths() -> &'static Mutex<HashMap<PathBuf, FileIdentity>> {
+    static INITIALIZED: OnceLock<Mutex<HashMap<PathBuf, FileIdentity>>> = OnceLock::new();
     INITIALIZED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Never opens the file: closing another handle to it would drop the locks that
+/// SQLite holds in this process.
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        FileIdentity::from_metadata(&std::fs::metadata(path).ok()?)
+    }
+    #[cfg(not(unix))]
+    {
+        FileIdentity::capture(path)
+    }
 }
 
 fn map_db_io(
@@ -66,6 +83,10 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS starred_cloud_kinds (
+            path TEXT PRIMARY KEY,
+            is_dir INTEGER NOT NULL
         );",
     )
     .map_err(map_db_sqlite(DbErrorCode::SchemaInitFailed, || {
@@ -126,39 +147,96 @@ fn normalize_starred_paths(conn: &mut Connection) -> DbResult<()> {
 }
 
 pub fn open() -> DbResult<Connection> {
-    let path = db_path()?;
-    let mut conn = Connection::open(&path)
+    open_at(&db_path()?)
+}
+
+fn open_at(path: &Path) -> DbResult<Connection> {
+    match connect(path) {
+        Err(error) if error.code() == DbErrorCode::Damaged => damaged::replace(path),
+        Err(error) => journal::open_snapshot(path, &error).ok_or(error),
+        connection => connection,
+    }
+}
+
+fn connect(path: &Path) -> DbResult<Connection> {
+    let mut conn = Connection::open(path)
         .map_err(map_db_sqlite(DbErrorCode::OpenFailed, || {
             "Failed to open db".to_string()
         }))?;
+    journal::leave_wal_mode(&conn)?;
     conn.busy_timeout(DB_BUSY_TIMEOUT)
         .map_err(map_db_sqlite(DbErrorCode::OpenFailed, || {
             "Failed to configure db busy timeout".to_string()
         }))?;
-    // Per-connection synchronous setting; ignore failures on read-only handles.
-    let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
 
-    let current_id = FileIdentity::capture(&path);
+    let identity = file_identity(path);
     let already_initialized = initialized_db_paths()
         .lock()
-        .ok()
-        .and_then(|guard| guard.get(&path).cloned())
-        .is_some_and(|recorded| recorded.is_some() && recorded == current_id);
-
+        .is_ok_and(|paths| identity.is_some() && paths.get(path) == identity.as_ref());
     if !already_initialized {
-        // WAL enables concurrent readers and writers across Browsey windows/tasks.
-        // Ignore failures when opening a read-only database.
-        let _ = conn.execute_batch("PRAGMA journal_mode = WAL;");
-        ensure_schema(&conn)?;
-        normalize_starred_paths(&mut conn)?;
-        if let Ok(mut guard) = initialized_db_paths().lock() {
-            let final_id = FileIdentity::capture(&path);
-            guard.insert(path, final_id);
+        damaged::check(&conn)?;
+        match ensure_schema(&conn).and_then(|()| normalize_starred_paths(&mut conn)) {
+            Ok(()) => {
+                let identity = file_identity(path);
+                if let (Ok(mut paths), Some(identity)) = (initialized_db_paths().lock(), identity) {
+                    paths.insert(path.to_path_buf(), identity);
+                }
+            }
+            Err(error) if error.code() == DbErrorCode::Damaged => return Err(error),
+            // The disk can be full or read-only. What is stored can still be read.
+            Err(error) => debug!(%error, "database not brought up to date"),
         }
     }
     Ok(conn)
 }
 
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs a database command away from the main thread, in the order the commands
+/// arrive: when a setting changes several times quickly, the last value stays.
+pub async fn run_in_order<T, E>(
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    E: DomainError + Send + 'static,
+{
+    let _turn = TURN.lock().await;
+    crate::tasks::run_blocking(work).await
+}
+
+/// Waits until the database commands that arrived before are done, so that a setting
+/// changed just now is in effect.
+pub async fn earlier_commands() {
+    drop(TURN.lock().await);
+}
+
+/// Stars only decorate a listing. A database that cannot be read must not keep
+/// anyone from their files.
+pub fn stars_or_none() -> HashSet<String> {
+    open()
+        .and_then(|conn| starred_set(&conn))
+        .unwrap_or_else(|error| {
+            warn!(%error, "stars are unavailable");
+            HashSet::new()
+        })
+}
+
+/// Remembers an opened file. Not being able to must not keep it from opening.
+pub fn record_recent(path: &Path) {
+    if let Err(error) = open().and_then(|conn| touch_recent(&conn, &path.to_string_lossy())) {
+        warn!(%error, "opened file is not added to Recent");
+    }
+}
+
+/// The value to look up in `starred_set`. Others can rename a Google Drive item or a folder
+/// above it, and its address holds all those names, so there the item's ID decides.
+pub fn star_key(path: &Path) -> String {
+    let key = normalize_key_for_db(path);
+    crate::commands::cloud::path::drive_item_key(&key).unwrap_or(key)
+}
+
+/// The star keys of all starred items.
 pub fn starred_set(conn: &Connection) -> DbResult<HashSet<String>> {
     let mut stmt = conn
         .prepare("SELECT path FROM starred")
@@ -172,31 +250,25 @@ pub fn starred_set(conn: &Connection) -> DbResult<HashSet<String>> {
         }))?;
     let mut set = HashSet::new();
     for p in rows.flatten() {
-        set.insert(normalize_key_for_db(Path::new(&p)));
+        set.insert(star_key(Path::new(&p)));
     }
     Ok(set)
 }
 
 pub fn toggle_star(conn: &Connection, path: &str) -> DbResult<bool> {
     let norm = normalize_key_for_db(Path::new(path));
-    let mut stmt = conn
-        .prepare("SELECT 1 FROM starred WHERE path = ?1")
-        .map_err(map_db_sqlite(DbErrorCode::ReadFailed, || {
-            "Failed to prepare starred exists".to_string()
-        }))?;
-    let exists = stmt
-        .exists(params![norm.as_str()])
-        .map_err(map_db_sqlite(DbErrorCode::ReadFailed, || {
-            "Failed to query starred existence".to_string()
-        }))?;
-    if exists {
-        conn.execute(
-            "DELETE FROM starred WHERE path = ?1",
-            params![norm.as_str()],
-        )
-        .map_err(map_db_sqlite(DbErrorCode::WriteFailed, || {
-            "Failed to delete star".to_string()
-        }))?;
+    let key = star_key(Path::new(path));
+    // A Google Drive item may have been starred while it had another name.
+    let mut starred = starred_paths(conn)?;
+    starred.retain(|starred| star_key(Path::new(starred)) == key);
+    if !starred.is_empty() {
+        for path in starred {
+            conn.execute("DELETE FROM starred WHERE path = ?1", params![path])
+                .map_err(map_db_sqlite(DbErrorCode::WriteFailed, || {
+                    "Failed to delete star".to_string()
+                }))?;
+        }
+        forget_unused_cloud_kinds(conn);
         return Ok(false);
     }
     let now = SystemTime::now()
@@ -211,6 +283,40 @@ pub fn toggle_star(conn: &Connection, path: &str) -> DbResult<bool> {
         "Failed to insert star".to_string()
     }))?;
     Ok(true)
+}
+
+/// Keeps whether a starred cloud item is a folder, so Starred can show it without
+/// asking the provider.
+pub fn remember_cloud_kind(conn: &Connection, path: &str, is_dir: bool) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO starred_cloud_kinds (path, is_dir) VALUES (?1, ?2)",
+        params![normalize_key_for_db(Path::new(path)), is_dir],
+    )
+    .map_err(map_db_sqlite(DbErrorCode::WriteFailed, || {
+        "Failed to store cloud star kind".to_string()
+    }))?;
+    Ok(())
+}
+
+pub fn starred_cloud_kinds(conn: &Connection) -> DbResult<HashMap<String, bool>> {
+    conn.prepare("SELECT path, is_dir FROM starred_cloud_kinds")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .map_err(map_db_sqlite(DbErrorCode::ReadFailed, || {
+            "Failed to read cloud star kinds".to_string()
+        }))
+}
+
+fn forget_unused_cloud_kinds(conn: &Connection) {
+    let removed = conn.execute(
+        "DELETE FROM starred_cloud_kinds WHERE path NOT IN (SELECT path FROM starred)",
+        [],
+    );
+    if let Err(error) = removed {
+        debug!(%error, "unused cloud star kinds are kept");
+    }
 }
 
 pub fn recent_paths(conn: &Connection) -> DbResult<Vec<String>> {
@@ -231,16 +337,14 @@ pub fn recent_paths(conn: &Connection) -> DbResult<Vec<String>> {
     Ok(res)
 }
 
-pub fn starred_entries(conn: &Connection) -> DbResult<Vec<(String, i64)>> {
+pub fn starred_paths(conn: &Connection) -> DbResult<Vec<String>> {
     let mut stmt = conn
-        .prepare("SELECT path, starred_at FROM starred ORDER BY starred_at DESC")
+        .prepare("SELECT path FROM starred ORDER BY starred_at DESC")
         .map_err(map_db_sqlite(DbErrorCode::ReadFailed, || {
             "Failed to query starred".to_string()
         }))?;
     let rows = stmt
-        .query_map([], |row: &Row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })
+        .query_map([], |row: &Row| row.get::<_, String>(0))
         .map_err(map_db_sqlite(DbErrorCode::ReadFailed, || {
             "Failed to read starred".to_string()
         }))?;
@@ -336,10 +440,13 @@ pub fn delete_bookmark(conn: &Connection, path: &str) -> DbResult<()> {
 }
 
 pub fn delete_all_starred(conn: &Connection) -> DbResult<usize> {
-    conn.execute("DELETE FROM starred", [])
+    let removed = conn
+        .execute("DELETE FROM starred", [])
         .map_err(map_db_sqlite(DbErrorCode::WriteFailed, || {
             "Failed to clear stars".to_string()
-        }))
+        }))?;
+    forget_unused_cloud_kinds(conn);
+    Ok(removed)
 }
 
 pub fn delete_all_recent(conn: &Connection) -> DbResult<usize> {
@@ -456,3 +563,6 @@ pub fn get_setting_string(conn: &Connection, key: &str) -> DbResult<Option<Strin
         }))?;
     Ok(val)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

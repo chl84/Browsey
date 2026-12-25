@@ -2,6 +2,14 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::fmt;
 
+/// Only Windows reads a backslash in a file name as a separator. Elsewhere it is an
+/// ordinary character, which providers allow and rclone passes on unchanged.
+const FORBIDDEN_IN_NAMES: &[char] = if cfg!(windows) {
+    &['/', '\\', '\0']
+} else {
+    &['/', '\0']
+};
+
 // Match rclone's config-name alphabet (fs/fspath), using Unicode letter/number
 // categories rather than Rust's broader alphabetic property or Unicode `\w`.
 static REMOTE_NAME_CHARACTERS: Lazy<Regex> =
@@ -100,7 +108,7 @@ impl CloudPath {
                 "Cloud entry name must not be empty",
             ));
         }
-        if name.contains(['/', '\\', '\0']) {
+        if name.contains(FORBIDDEN_IN_NAMES) {
             return Err(CloudPathParseError::new(
                 "Cloud entry name must not contain path separators or NUL",
             ));
@@ -296,6 +304,17 @@ impl fmt::Display for CloudPathParseError {
 
 impl std::error::Error for CloudPathParseError {}
 
+/// What stays the same for a Google Drive item when it, or a folder above it, gets another
+/// name or place. `None` for every other path.
+pub(crate) fn drive_item_key(raw: &str) -> Option<String> {
+    if !raw.contains("//gdrive/") {
+        return None;
+    }
+    let path = CloudPath::parse(raw).ok()?;
+    let id = path.drive_object_id()?;
+    Some(format!("rclone://{}//gdrive-id/{id}", path.remote()))
+}
+
 fn validate_remote(remote: &str) -> Result<(), CloudPathParseError> {
     if remote.is_empty() {
         return Err(CloudPathParseError::new("Missing remote name"));
@@ -349,7 +368,7 @@ fn normalize_rel_path(input: &str) -> Result<String, CloudPathParseError> {
                 "Cloud path must not contain relative segments",
             ));
         }
-        if segment.contains(['\\', '\0']) {
+        if segment.contains(FORBIDDEN_IN_NAMES) {
             return Err(CloudPathParseError::new(
                 "Cloud path contains forbidden character",
             ));
@@ -382,7 +401,7 @@ fn decode_drive_name(encoded: &str) -> Result<String, CloudPathParseError> {
         .next()
         .map(|(_, v)| v.into_owned())
         .ok_or_else(|| CloudPathParseError::new("Invalid Google Drive object name"))?;
-    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+    if name.is_empty() || name.contains(FORBIDDEN_IN_NAMES) {
         return Err(CloudPathParseError::new("Invalid Google Drive object name"));
     }
     Ok(name)
@@ -530,8 +549,27 @@ mod tests {
             "rclone://work/base/report #1 (draft).txt"
         );
         assert!(root.child_path("nested/name").is_err());
-        assert!(root.child_path(r"nested\\name").is_err());
         assert!(root.child_path("invalid\0name").is_err());
+        assert_eq!(root.child_path(r"nested\name").is_err(), cfg!(windows));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_backslash_is_an_ordinary_character_in_a_cloud_name() {
+        let folder = CloudPath::parse(r"rclone://work/Music\2026").expect("folder");
+        assert_eq!(folder.rel_path(), r"Music\2026");
+        assert_eq!(folder.parent_dir_path().unwrap().rel_path(), "");
+        let song = folder.child_path(r"AC\DC.mp3").expect("child");
+        assert_eq!(song.leaf_name().unwrap(), r"AC\DC.mp3");
+        assert_eq!(song.to_rclone_remote_spec(), r"work:Music\2026/AC\DC.mp3");
+        assert_eq!(CloudPath::parse(&song.to_string()).unwrap(), song);
+        let address = song.with_drive_id("fileA").unwrap();
+        assert_eq!(CloudPath::parse(&address.to_string()).unwrap(), address);
+        // It never separates: these are names, not ways out of the folder.
+        for name in [r"..\escape.txt", r"\", r"a\..\b"] {
+            let child = folder.child_path(name).expect("ordinary name");
+            assert_eq!(child.parent_dir_path().unwrap(), folder);
+        }
     }
 
     #[test]
@@ -647,12 +685,19 @@ mod drive_address_tests {
             "rclone://work//gdrive/id~%2e%2e",
             "rclone://work//gdrive/id~a%2Fb",
             "rclone://work//gdrive/id~a%00b",
-            "rclone://work//gdrive/id~a%5Cb",
             "rclone://work//gdrive/id::other~file",
+            "rclone://work/docs/../escape.txt",
+            "rclone://work/nested\0file.txt",
+            "rclone://work\\docs/file.txt",
+        ] {
+            assert!(CloudPath::parse(path).is_err(), "{path}");
+        }
+        for path in [
+            "rclone://work//gdrive/id~a%5Cb",
             "rclone://work/docs\\..\\escape.txt",
             "rclone://work/nested\\file.txt",
         ] {
-            assert!(CloudPath::parse(path).is_err(), "{path}");
+            assert_eq!(CloudPath::parse(path).is_err(), cfg!(windows), "{path}");
         }
     }
 }

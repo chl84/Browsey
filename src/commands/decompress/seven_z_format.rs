@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
-    io::{self, BufWriter, Read, Seek, SeekFrom},
+    fs::File,
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -9,9 +10,9 @@ use super::error::{DecompressError, DecompressResult};
 use super::password::{is_password_read_error, PasswordReader};
 use super::util::ScanControl;
 use super::util::{
-    clean_relative_path, copy_with_progress, ensure_dir_nofollow, first_component, is_cancelled,
-    open_unique_file, path_exists_nofollow, restore_file_mode, sevenz_mode, CreatedPaths,
-    ExtractBudget, ProgressEmitter, SkipStats, CHUNK, EXTRACT_TOTAL_ENTRIES_CAP,
+    clean_relative_path, copy_with_progress, entry_destination, first_component,
+    from_windows_ticks, is_cancelled, restore_file_mode, restore_modified, sevenz_mode,
+    CreatedPaths, ExtractBudget, ProgressEmitter, SkipStats, CHUNK, EXTRACT_TOTAL_ENTRIES_CAP,
 };
 use crate::errors::domain::DomainError;
 use sevenz_rust2::{
@@ -20,19 +21,30 @@ use sevenz_rust2::{
 };
 
 const SEVENZ_SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
-const SEVENZ_START_HEADER_SIZE: u64 = 32;
-/// Cap 7z header (raw or decompressed encoded header) at 64 MiB before decoding.
-const MAX_SEVENZ_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+const SEVENZ_START_HEADER_SIZE: usize = 32;
+/// Cap the header, packed or not, at a size that the largest allowed archive needs: name, dates,
+/// attributes, size and checksum take about 140 bytes for a path of 60 characters.
+const MAX_SEVENZ_HEADER_BYTES: u64 = EXTRACT_TOTAL_ENTRIES_CAP * 256;
 /// Cap per-coder LZMA/LZMA2 dictionary and PPMd memory at 256 MiB to block OOM bombs.
 const MAX_SEVENZ_CODER_MEMORY_BYTES: u32 = 256 * 1024 * 1024;
+/// 7-Zip itself refuses more coders or streams than this in one block.
+const MAX_SEVENZ_BLOCK_STREAMS: u64 = 64;
+const MAX_SEVENZ_CODER_PROPERTIES: u64 = 1024;
 
 const K_END: u8 = 0x00;
+const K_HEADER: u8 = 0x01;
+const K_ARCHIVE_PROPERTIES: u8 = 0x02;
+const K_MAIN_STREAMS_INFO: u8 = 0x04;
+const K_FILES_INFO: u8 = 0x05;
 const K_PACK_INFO: u8 = 0x06;
 const K_UNPACK_INFO: u8 = 0x07;
+const K_SUB_STREAMS_INFO: u8 = 0x08;
 const K_SIZE: u8 = 0x09;
 const K_CRC: u8 = 0x0A;
 const K_FOLDER: u8 = 0x0B;
 const K_CODERS_UNPACK_SIZE: u8 = 0x0C;
+const K_NUM_UNPACK_STREAM: u8 = 0x0D;
+const K_NAME: u8 = 0x11;
 const K_ENCODED_HEADER: u8 = 0x17;
 
 fn sevenz_error(error: SevenZError) -> DecompressError {
@@ -106,252 +118,385 @@ fn validate_7z_blocks(archive: &SevenZArchive) -> DecompressResult<()> {
     Ok(())
 }
 
-fn read_u8_slice(input: &mut &[u8]) -> Option<u8> {
-    let (&b, rest) = input.split_first()?;
-    *input = rest;
-    Some(b)
+struct StreamLimits {
+    pack_streams: u64,
+    blocks: u64,
+    files: u64,
+    unpack_size: u64,
 }
 
-fn read_var_u64_slice(input: &mut &[u8]) -> Option<u64> {
-    let first = read_u8_slice(input)? as u64;
-    let mut mask = 0x80_u64;
-    let mut value = 0u64;
-    for i in 0..8 {
-        if (first & mask) == 0 {
-            return Some(value | ((first & (mask - 1)) << (8 * i)));
-        }
-        let b = read_u8_slice(input)? as u64;
-        value |= b << (8 * i);
-        mask >>= 1;
-    }
-    Some(value)
+const CONTENT_LIMITS: StreamLimits = StreamLimits {
+    // The BCJ2 filter stores four streams per block.
+    pack_streams: EXTRACT_TOTAL_ENTRIES_CAP * 4,
+    blocks: EXTRACT_TOTAL_ENTRIES_CAP,
+    files: EXTRACT_TOTAL_ENTRIES_CAP,
+    unpack_size: u64::MAX,
+};
+
+const PACKED_HEADER_LIMITS: StreamLimits = StreamLimits {
+    pack_streams: MAX_SEVENZ_BLOCK_STREAMS,
+    blocks: 1,
+    files: 1,
+    unpack_size: MAX_SEVENZ_HEADER_BYTES,
+};
+
+/// Reads the counts that a header declares. `sevenz-rust2` allocates memory for each counted item
+/// before it reads the first one, and a few kilobytes can unpack to a header that declares
+/// hundreds of millions. Anything that it would reject later is rejected here as well.
+struct HeaderReader<R>(R);
+
+fn damaged_header() -> DecompressError {
+    DecompressError::from_external_message("Failed to read 7z: damaged or unsupported header")
 }
 
-fn skip_slice(input: &mut &[u8], len: usize) -> Option<()> {
-    if input.len() < len {
-        return None;
+impl<R: Read> HeaderReader<R> {
+    fn bytes(&mut self, count: u64) -> DecompressResult<Vec<u8>> {
+        let mut bytes = vec![0; count as usize];
+        self.0
+            .read_exact(&mut bytes)
+            .map_err(|_| damaged_header())?;
+        Ok(bytes)
     }
-    *input = &input[len..];
-    Some(())
-}
 
-fn skip_all_or_bits(input: &mut &[u8], count: usize) -> Option<usize> {
-    let all = read_u8_slice(input)?;
-    if all != 0 {
-        return Some(count);
+    fn byte(&mut self) -> DecompressResult<u8> {
+        let mut byte = [0];
+        self.0.read_exact(&mut byte).map_err(|_| damaged_header())?;
+        Ok(byte[0])
     }
-    let byte_len = count.div_ceil(8);
-    if input.len() < byte_len {
-        return None;
-    }
-    let bytes = &input[..byte_len];
-    *input = &input[byte_len..];
-    let mut defined = 0usize;
-    for i in 0..count {
-        if (bytes[i / 8] & (0x80 >> (i % 8))) != 0 {
-            defined += 1;
-        }
-    }
-    Some(defined)
-}
 
-fn preflight_encoded_header(mut buf: &[u8]) -> DecompressResult<()> {
-    let limit = buf.len();
-    let Some(mut nid) = read_u8_slice(&mut buf) else {
-        return Ok(());
-    };
-    if nid == K_PACK_INFO {
-        let _pack_pos = match read_var_u64_slice(&mut buf) {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-        let Some(num_pack_streams) = read_var_u64_slice(&mut buf) else {
-            return Ok(());
-        };
-        if num_pack_streams > limit as u64 {
-            return Err(DecompressError::from_external_message(
-                "Failed to read 7z: invalid encoded header pack stream count",
-            ));
-        }
-        let num_pack_streams = num_pack_streams as usize;
-        let Some(mut pack_nid) = read_u8_slice(&mut buf) else {
-            return Ok(());
-        };
-        if pack_nid == K_SIZE {
-            for _ in 0..num_pack_streams {
-                if read_var_u64_slice(&mut buf).is_none() {
-                    return Ok(());
-                }
+    fn expect(&mut self, expected: u8) -> DecompressResult<()> {
+        (self.byte()? == expected)
+            .then_some(())
+            .ok_or_else(damaged_header)
+    }
+
+    fn skip(&mut self, count: u64) -> DecompressResult<()> {
+        let skipped = io::copy(&mut self.0.by_ref().take(count), &mut io::sink());
+        matches!(skipped, Ok(skipped) if skipped == count)
+            .then_some(())
+            .ok_or_else(damaged_header)
+    }
+
+    /// The number of leading one bits in the first byte tells how many bytes follow.
+    fn number(&mut self) -> DecompressResult<u64> {
+        let first = u64::from(self.byte()?);
+        let mut mask = 0x80_u64;
+        let mut value = 0;
+        for index in 0..8 {
+            if first & mask == 0 {
+                return Ok(value | ((first & (mask - 1)) << (8 * index)));
             }
-            let Some(next) = read_u8_slice(&mut buf) else {
-                return Ok(());
-            };
-            pack_nid = next;
+            value |= u64::from(self.byte()?) << (8 * index);
+            mask >>= 1;
         }
-        if pack_nid == K_CRC {
-            let Some(defined) = skip_all_or_bits(&mut buf, num_pack_streams) else {
-                return Ok(());
-            };
-            if skip_slice(&mut buf, defined.saturating_mul(4)).is_none() {
-                return Ok(());
-            }
-            let Some(next) = read_u8_slice(&mut buf) else {
-                return Ok(());
-            };
-            pack_nid = next;
-        }
-        if pack_nid != K_END {
-            return Ok(());
-        }
-        let Some(next) = read_u8_slice(&mut buf) else {
-            return Ok(());
-        };
-        nid = next;
+        Ok(value)
     }
 
-    if nid != K_UNPACK_INFO {
-        return Ok(());
-    }
-    let Some(folder_nid) = read_u8_slice(&mut buf) else {
-        return Ok(());
-    };
-    if folder_nid != K_FOLDER {
-        return Ok(());
-    }
-    let Some(num_blocks) = read_var_u64_slice(&mut buf) else {
-        return Ok(());
-    };
-    if num_blocks > limit as u64 {
-        return Err(DecompressError::from_external_message(
-            "Failed to read 7z: invalid encoded header block count",
-        ));
-    }
-    let num_blocks = num_blocks as usize;
-    let Some(external) = read_u8_slice(&mut buf) else {
-        return Ok(());
-    };
-    if external != 0 {
-        return Ok(());
+    fn count(&mut self, limit: u64, items: &str) -> DecompressResult<u64> {
+        let count = self.number()?;
+        if count > limit {
+            return Err(DecompressError::from_external_message(format!(
+                "Archive exceeds extraction size cap: 7z header declares {count} {items} (limit {limit})"
+            )));
+        }
+        Ok(count)
     }
 
-    let mut block_out_streams = Vec::with_capacity(num_blocks);
-    for _ in 0..num_blocks {
-        let Some(num_coders) = read_var_u64_slice(&mut buf) else {
-            return Ok(());
+    /// Passes over optional checksums and tells which items have one.
+    fn checksums(&mut self, count: u64) -> DecompressResult<Vec<bool>> {
+        let defined: Vec<bool> = if self.byte()? != 0 {
+            vec![true; count as usize]
+        } else {
+            let bits = self.bytes(count.div_ceil(8))?;
+            (0..count as usize)
+                .map(|index| bits[index / 8] & (0x80 >> (index % 8)) != 0)
+                .collect()
         };
-        if num_coders > limit as u64 {
-            return Err(DecompressError::from_external_message(
-                "Failed to read 7z: invalid encoded header coder count",
-            ));
-        }
-        let mut total_in = 0u64;
-        let mut total_out = 0u64;
-        for _ in 0..num_coders {
-            let Some(bits) = read_u8_slice(&mut buf) else {
-                return Ok(());
-            };
-            let id_size = (bits & 0x0F) as usize;
-            let is_simple = (bits & 0x10) == 0;
-            let has_attributes = (bits & 0x20) != 0;
-            if buf.len() < id_size {
-                return Ok(());
-            }
-            let method_id = &buf[..id_size];
-            buf = &buf[id_size..];
-            let (in_s, out_s) = if is_simple {
-                (1u64, 1u64)
+        self.skip(4 * defined.iter().filter(|defined| **defined).count() as u64)?;
+        Ok(defined)
+    }
+
+    /// Returns the number of output streams of the block.
+    fn block(&mut self) -> DecompressResult<u64> {
+        let coders = self.count(MAX_SEVENZ_BLOCK_STREAMS, "coders")?;
+        let (mut inputs, mut outputs) = (0, 0);
+        for _ in 0..coders {
+            let bits = self.byte()?;
+            let method_id = self.bytes(u64::from(bits & 0x0F))?;
+            let (coder_inputs, coder_outputs) = if bits & 0x10 == 0 {
+                (1, 1)
             } else {
-                let Some(i) = read_var_u64_slice(&mut buf) else {
-                    return Ok(());
-                };
-                let Some(o) = read_var_u64_slice(&mut buf) else {
-                    return Ok(());
-                };
-                (i, o)
+                (
+                    self.count(MAX_SEVENZ_BLOCK_STREAMS, "streams")?,
+                    self.count(MAX_SEVENZ_BLOCK_STREAMS, "streams")?,
+                )
             };
-            total_in = total_in.saturating_add(in_s);
-            total_out = total_out.saturating_add(out_s);
-            if total_in > limit as u64 || total_out > limit as u64 {
-                return Err(DecompressError::from_external_message(
-                    "Failed to read 7z: encoded header coder streams exceed input",
-                ));
-            }
-            let props = if has_attributes {
-                let Some(props_size) = read_var_u64_slice(&mut buf) else {
-                    return Ok(());
-                };
-                if props_size > buf.len() as u64 {
-                    return Ok(());
-                }
-                let p = &buf[..props_size as usize];
-                buf = &buf[props_size as usize..];
-                p
+            inputs += coder_inputs;
+            outputs += coder_outputs;
+            let properties = if bits & 0x20 == 0 {
+                Vec::new()
             } else {
-                &[]
+                let size = self.count(MAX_SEVENZ_CODER_PROPERTIES, "property bytes")?;
+                self.bytes(size)?
             };
-            validate_coder_memory(method_id, props)?;
+            validate_coder_memory(&method_id, &properties)?;
         }
-        if total_out == 0 {
-            return Ok(());
+        if outputs == 0 {
+            return Err(damaged_header());
         }
-        let num_bind_pairs = (total_out - 1) as usize;
-        for _ in 0..num_bind_pairs {
-            if read_var_u64_slice(&mut buf).is_none() || read_var_u64_slice(&mut buf).is_none() {
-                return Ok(());
+        let bind_pairs = outputs - 1;
+        for _ in 0..2 * bind_pairs {
+            self.number()?;
+        }
+        let packed = inputs.checked_sub(bind_pairs).ok_or_else(damaged_header)?;
+        if packed > 1 {
+            for _ in 0..packed {
+                self.number()?;
             }
         }
-        let num_packed = total_in.saturating_sub(num_bind_pairs as u64);
-        if num_packed > 1 {
-            for _ in 0..num_packed {
-                if read_var_u64_slice(&mut buf).is_none() {
-                    return Ok(());
-                }
-            }
-        }
-        block_out_streams.push(total_out as usize);
+        Ok(outputs)
     }
 
-    let Some(sizes_nid) = read_u8_slice(&mut buf) else {
-        return Ok(());
-    };
-    if sizes_nid == K_CODERS_UNPACK_SIZE {
-        for tos in block_out_streams {
-            for _ in 0..tos {
-                let Some(unpack_size) = read_var_u64_slice(&mut buf) else {
-                    return Ok(());
-                };
-                if unpack_size > MAX_SEVENZ_HEADER_BYTES {
+    /// Returns whether the block contents are described by sub-streams.
+    fn streams_info(&mut self, limits: &StreamLimits) -> DecompressResult<bool> {
+        let mut id = self.byte()?;
+        if id == K_PACK_INFO {
+            self.number()?;
+            let streams = self.count(limits.pack_streams, "packed streams")?;
+            id = self.byte()?;
+            if id == K_SIZE {
+                for _ in 0..streams {
+                    self.number()?;
+                }
+                id = self.byte()?;
+            }
+            if id == K_CRC {
+                self.checksums(streams)?;
+                id = self.byte()?;
+            }
+            if id != K_END {
+                return Err(damaged_header());
+            }
+            id = self.byte()?;
+        }
+        let mut blocks_with_checksum = Vec::new();
+        if id == K_UNPACK_INFO {
+            self.expect(K_FOLDER)?;
+            let blocks = self.count(limits.blocks, "blocks")?;
+            self.expect(0)?;
+            let outputs = (0..blocks)
+                .map(|_| self.block())
+                .collect::<DecompressResult<Vec<u64>>>()?;
+            self.expect(K_CODERS_UNPACK_SIZE)?;
+            for _ in 0..outputs.iter().sum::<u64>() {
+                let size = self.number()?;
+                if size > limits.unpack_size {
                     return Err(DecompressError::from_external_message(format!(
-                        "Archive exceeds extraction size cap: 7z encoded header size ({unpack_size} bytes) exceeds limit ({MAX_SEVENZ_HEADER_BYTES} bytes)"
+                        "Archive exceeds extraction size cap: 7z encoded header size ({size} bytes) exceeds limit ({} bytes)",
+                        limits.unpack_size
                     )));
                 }
             }
+            id = self.byte()?;
+            blocks_with_checksum = if id == K_CRC {
+                let defined = self.checksums(blocks)?;
+                id = self.byte()?;
+                defined
+            } else {
+                vec![false; blocks as usize]
+            };
+            if id != K_END {
+                return Err(damaged_header());
+            }
+            id = self.byte()?;
         }
+        let has_sub_streams = id == K_SUB_STREAMS_INFO;
+        if has_sub_streams {
+            let mut files = vec![1; blocks_with_checksum.len()];
+            id = self.byte()?;
+            if id == K_NUM_UNPACK_STREAM {
+                let mut left = limits.files;
+                for files in &mut files {
+                    *files = self.count(left, "files")?;
+                    left -= *files;
+                }
+                id = self.byte()?;
+            }
+            if id == K_SIZE {
+                // The size of the last file in a block follows from the size of the block.
+                for _ in 0..files
+                    .iter()
+                    .map(|files| files.saturating_sub(1))
+                    .sum::<u64>()
+                {
+                    self.number()?;
+                }
+                id = self.byte()?;
+            }
+            if id == K_CRC {
+                let missing = files
+                    .iter()
+                    .zip(&blocks_with_checksum)
+                    .filter(|(files, known)| **files != 1 || !**known)
+                    .map(|(files, _)| *files)
+                    .sum();
+                self.checksums(missing)?;
+                id = self.byte()?;
+            }
+            if id != K_END {
+                return Err(damaged_header());
+            }
+            id = self.byte()?;
+        }
+        if id != K_END {
+            return Err(damaged_header());
+        }
+        Ok(has_sub_streams)
     }
-    Ok(())
+
+    /// Reads up to the number of entries. What follows takes at least one byte per item, so it
+    /// is bounded by the size of the header.
+    fn main_header(&mut self) -> DecompressResult<()> {
+        self.expect(K_HEADER)?;
+        let mut id = self.byte()?;
+        if id == K_ARCHIVE_PROPERTIES {
+            while self.byte()? != K_END {
+                let size = self.number()?;
+                self.skip(size)?;
+            }
+            id = self.byte()?;
+        }
+        if id == K_MAIN_STREAMS_INFO {
+            self.streams_info(&CONTENT_LIMITS)?;
+            id = self.byte()?;
+        }
+        if id == K_FILES_INFO {
+            self.count(EXTRACT_TOTAL_ENTRIES_CAP, "entries")?;
+        }
+        Ok(())
+    }
 }
 
-/// Validate 7z start header and any encoded-header coder memory/unpack limits
-/// before passing the file to `sevenz-rust2` (which has no built-in memory cap).
-fn preflight_7z_file(path: &Path) -> DecompressResult<()> {
-    let mut file = crate::fs_utils::open_regular_file_nofollow(path).map_err(|e| {
-        DecompressError::from_external_message(format!("Failed to open 7z archive: {e}"))
-    })?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| {
-            DecompressError::from_external_message(format!("Failed to read 7z metadata: {e}"))
-        })?
-        .len();
-    if file_len < SEVENZ_START_HEADER_SIZE {
+/// Offers the packed header of an archive as the only file in it, so that `sevenz-rust2` unpacks
+/// and decrypts it without interpreting the content.
+struct PackedHeader<'a> {
+    archive: BufReader<&'a File>,
+    archive_position: u64,
+    archive_len: u64,
+    start: [u8; SEVENZ_START_HEADER_SIZE],
+    listing: Vec<u8>,
+    position: u64,
+}
+
+impl<'a> PackedHeader<'a> {
+    fn new(
+        archive: &'a File,
+        archive_len: u64,
+        mut start: [u8; SEVENZ_START_HEADER_SIZE],
+        streams: &[u8],
+    ) -> DecompressResult<Self> {
+        let mut rest = streams;
+        let has_sub_streams = HeaderReader(&mut rest).streams_info(&PACKED_HEADER_LIMITS)?;
+        let streams = &streams[..streams.len() - rest.len() - 1];
+        let mut listing = vec![K_HEADER, K_MAIN_STREAMS_INFO];
+        listing.extend_from_slice(streams);
+        if !has_sub_streams {
+            listing.extend_from_slice(&[K_SUB_STREAMS_INFO, K_END]);
+        }
+        listing.push(K_END);
+        // One file named "h": five bytes of names, stored in this header as UTF-16.
+        listing.extend_from_slice(&[K_FILES_INFO, 1, K_NAME, 5, 0, b'h', 0, 0, 0, K_END, K_END]);
+
+        let listing_offset = archive_len - SEVENZ_START_HEADER_SIZE as u64;
+        start[12..20].copy_from_slice(&listing_offset.to_le_bytes());
+        start[20..28].copy_from_slice(&(listing.len() as u64).to_le_bytes());
+        start[28..32].copy_from_slice(&crc32(&listing).to_le_bytes());
+        let start_crc = crc32(&start[12..]);
+        start[8..12].copy_from_slice(&start_crc.to_le_bytes());
+        Ok(Self {
+            archive: BufReader::new(archive),
+            archive_position: u64::MAX,
+            archive_len,
+            start,
+            listing,
+            position: 0,
+        })
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum()
+}
+
+impl Read for PackedHeader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = if let Some(offset) = self.position.checked_sub(self.archive_len) {
+            let mut listing = self.listing.get(offset as usize..).unwrap_or_default();
+            listing.read(buf)?
+        } else if self.position < self.start.len() as u64 {
+            (&self.start[self.position as usize..]).read(buf)?
+        } else {
+            if self.archive_position != self.position {
+                self.archive.seek(SeekFrom::Start(self.position))?;
+            }
+            let left = self.archive_len - self.position;
+            let count = (&mut self.archive).take(left).read(buf)?;
+            self.archive_position = self.position + count as u64;
+            count
+        };
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for PackedHeader<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let (base, offset) = match position {
+            SeekFrom::Start(offset) => (offset, 0),
+            SeekFrom::End(offset) => (self.archive_len + self.listing.len() as u64, offset),
+            SeekFrom::Current(offset) => (self.position, offset),
+        };
+        self.position = base
+            .checked_add_signed(offset)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+}
+
+struct CountedReader<R> {
+    inner: R,
+    read: u64,
+}
+
+impl<R: Read> Read for CountedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.read += count as u64;
+        Ok(count)
+    }
+}
+
+/// Validate the header and its coders before `sevenz-rust2` reads them. It has no memory cap.
+fn preflight(mut file: &File, password: Option<&str>) -> DecompressResult<()> {
+    let read_error = |e: io::Error| {
+        DecompressError::from_external_message(format!("Failed to read 7z header: {e}"))
+    };
+    let file_len = file.metadata().map_err(read_error)?.len();
+    if file_len < SEVENZ_START_HEADER_SIZE as u64 {
         return Ok(());
     }
-    let mut start = [0u8; SEVENZ_START_HEADER_SIZE as usize];
-    file.read_exact(&mut start).map_err(|e| {
-        DecompressError::from_external_message(format!("Failed to read 7z header: {e}"))
-    })?;
+    let mut start = [0u8; SEVENZ_START_HEADER_SIZE];
+    file.read_exact(&mut start).map_err(read_error)?;
     if start[..6] != SEVENZ_SIGNATURE {
         return Ok(());
+    }
+    if start[8..].iter().all(|byte| *byte == 0) {
+        // 7-Zip writes this part last. Without it, the decoder would guess where the header is.
+        return Err(DecompressError::from_external_message(
+            "Failed to read 7z: the archive is incomplete",
+        ));
     }
     let next_header_offset = u64::from_le_bytes(start[12..20].try_into().unwrap());
     let next_header_size = u64::from_le_bytes(start[20..28].try_into().unwrap());
@@ -360,30 +505,46 @@ fn preflight_7z_file(path: &Path) -> DecompressResult<()> {
             "Archive exceeds extraction size cap: 7z header size ({next_header_size} bytes) exceeds limit ({MAX_SEVENZ_HEADER_BYTES} bytes)"
         )));
     }
-    let Some(header_pos) = SEVENZ_START_HEADER_SIZE.checked_add(next_header_offset) else {
-        return Err(DecompressError::from_external_message(
-            "Failed to read 7z: header offset overflow",
-        ));
-    };
-    let Some(header_end) = header_pos.checked_add(next_header_size) else {
-        return Err(DecompressError::from_external_message(
-            "Failed to read 7z: header size overflow",
-        ));
-    };
+    let header_pos = (SEVENZ_START_HEADER_SIZE as u64)
+        .checked_add(next_header_offset)
+        .ok_or("Failed to read 7z: header offset overflow")?;
+    let header_end = header_pos
+        .checked_add(next_header_size)
+        .ok_or("Failed to read 7z: header size overflow")?;
     if header_end > file_len || next_header_size == 0 {
         return Ok(());
     }
-    file.seek(SeekFrom::Start(header_pos)).map_err(|e| {
-        DecompressError::from_external_message(format!("Failed to seek 7z header: {e}"))
-    })?;
-    let mut next_header = vec![0u8; next_header_size as usize];
-    file.read_exact(&mut next_header).map_err(|e| {
-        DecompressError::from_external_message(format!("Failed to read 7z next header: {e}"))
-    })?;
-    if next_header.first().copied() == Some(K_ENCODED_HEADER) {
-        preflight_encoded_header(&next_header[1..])?;
+    file.seek(SeekFrom::Start(header_pos)).map_err(read_error)?;
+    let mut header = vec![0u8; next_header_size as usize];
+    file.read_exact(&mut header).map_err(read_error)?;
+    if header.first() != Some(&K_ENCODED_HEADER) {
+        return HeaderReader(header.as_slice()).main_header();
     }
-    Ok(())
+
+    let packed = PackedHeader::new(file, file_len, start, &header[1..])?;
+    let mut reader = ArchiveReader::new(packed, Password::new(password.unwrap_or_default()))
+        .map_err(sevenz_error)?;
+    reader.set_thread_count(1);
+    let mut checked = Ok(());
+    reader
+        .for_each_entries(|entry, header| {
+            let mut header = CountedReader {
+                inner: header,
+                read: 0,
+            };
+            checked = HeaderReader(BufReader::new(&mut header)).main_header();
+            if checked.is_err() {
+                // A wrong password unpacks to garbage, which only the checksum at the end can
+                // tell from a damaged header.
+                io::copy(&mut header, &mut io::sink())?;
+                if header.read != entry.size {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+            }
+            Ok(false)
+        })
+        .map_err(sevenz_error)?;
+    checked
 }
 
 fn is_encrypted(archive: &SevenZArchive) -> bool {
@@ -430,10 +591,18 @@ fn drain_skipped_7z_entry(
     Ok(())
 }
 
+fn open_checked(path: &Path, password: Option<&str>) -> DecompressResult<File> {
+    let file = crate::fs_utils::open_regular_file_nofollow(path).map_err(|e| {
+        DecompressError::from_external_message(format!("Failed to open 7z archive: {e}"))
+    })?;
+    preflight(&file, password)?;
+    Ok(file)
+}
+
 fn open_archive(path: &Path, control: ScanControl<'_>) -> DecompressResult<SevenZArchive> {
-    preflight_7z_file(path)?;
-    let archive = SevenZArchive::open_with_password(
-        path,
+    let mut file = open_checked(path, control.password)?;
+    let archive = SevenZArchive::read(
+        &mut file,
         &Password::new(control.password.unwrap_or_default()),
     )
     .map_err(sevenz_error)?;
@@ -502,11 +671,10 @@ pub(super) fn extract_7z(
     budget: &ExtractBudget,
     password: Option<&str>,
 ) -> DecompressResult<()> {
-    preflight_7z_file(archive_path)?;
+    let file = open_checked(archive_path, password)?;
     let mut buf = vec![0u8; CHUNK];
-    let mut archive =
-        ArchiveReader::open(archive_path, Password::new(password.unwrap_or_default()))
-            .map_err(sevenz_error)?;
+    let mut archive = ArchiveReader::new(file, Password::new(password.unwrap_or_default()))
+        .map_err(sevenz_error)?;
     validate_7z_blocks(archive.archive())?;
     let encrypted = is_encrypted(archive.archive());
     archive
@@ -521,112 +689,49 @@ pub(super) fn extract_7z(
                 ));
             }
 
-            if entry.is_anti_item {
-                stats.skip_unsupported(&entry.name, "anti-item entry");
-                drain_skipped_7z_entry(entry, reader, encrypted, cancel, budget, &mut buf)?;
-                return Ok(true);
-            }
-
-            let raw_name = entry.name.clone();
+            let raw_name = entry.name.as_str();
             let mode = sevenz_mode(entry.has_windows_attributes, entry.windows_attributes);
-            if is_unix_symlink(mode) {
-                stats.skip_symlink(&raw_name);
-                drain_skipped_7z_entry(entry, reader, encrypted, cancel, budget, &mut buf)?;
-                return Ok(true);
-            }
-
-            let clean_rel = match clean_relative_path(Path::new(&raw_name)) {
-                Ok(p) => p,
-                Err(err) => {
-                    stats.skip_unsupported(&raw_name, &err.to_string());
-                    drain_skipped_7z_entry(entry, reader, encrypted, cancel, budget, &mut buf)?;
-                    return Ok(true);
-                }
-            };
-            let clean_rel = if let Some(prefix) = strip_prefix {
-                match clean_rel.strip_prefix(prefix) {
-                    Ok(stripped) => stripped.to_path_buf(),
-                    Err(_) => clean_rel,
-                }
+            let modified = entry
+                .has_last_modified_date
+                .then(|| from_windows_ticks(entry.last_modified_date.into()))
+                .flatten();
+            let file = if entry.is_anti_item {
+                stats.skip_unsupported(raw_name, "anti-item entry");
+                None
+            } else if is_unix_symlink(mode) {
+                stats.skip_symlink(raw_name);
+                None
             } else {
-                clean_rel
+                match entry_destination(dest_dir, Path::new(raw_name), strip_prefix) {
+                    Ok(Some(path)) if entry.is_directory => {
+                        if created.create_dirs(&path, raw_name, stats) {
+                            created.defer_dir_metadata(path, mode, modified);
+                        }
+                        None
+                    }
+                    Ok(Some(path)) => created
+                        .create_file(&path, raw_name, stats)
+                        .map_err(|e| SevenZError::Other(Cow::Owned(e.message().to_owned())))?,
+                    Ok(None) => {
+                        if entry.is_directory {
+                            created.defer_dir_metadata(dest_dir.to_path_buf(), mode, modified);
+                        }
+                        None
+                    }
+                    Err(err) => {
+                        stats.skip_unsupported(raw_name, &err.to_string());
+                        None
+                    }
+                }
             };
-            if clean_rel.as_os_str().is_empty() {
-                if entry.is_directory {
-                    created.defer_directory_mode(dest_dir.to_path_buf(), mode);
-                }
+            let Some(file) = file else {
                 drain_skipped_7z_entry(entry, reader, encrypted, cancel, budget, &mut buf)?;
+                if let Some(p) = progress {
+                    p.add(entry.size);
+                }
                 return Ok(true);
-            }
-            let dest_path = dest_dir.join(clean_rel);
+            };
 
-            if entry.is_directory {
-                created.defer_directory_mode(dest_path.clone(), mode);
-                match ensure_dir_nofollow(&dest_path) {
-                    Ok(created_dirs) => {
-                        for dir in created_dirs {
-                            created.record_dir(dir);
-                        }
-                    }
-                    Err(e) => {
-                        stats.skip_unsupported(&raw_name, &format!("create dir failed: {e}"));
-                    }
-                }
-                drain_skipped_7z_entry(entry, reader, encrypted, cancel, budget, &mut buf)?;
-                return Ok(true);
-            }
-
-            if let Some(parent) = dest_path.parent() {
-                match ensure_dir_nofollow(parent) {
-                    Ok(created_dirs) => {
-                        for dir in created_dirs {
-                            created.record_dir(dir);
-                        }
-                    }
-                    Err(e) => {
-                        stats.skip_unsupported(&raw_name, &format!("create parent failed: {e}"));
-                        drain_skipped_7z_entry(entry, reader, encrypted, cancel, budget, &mut buf)?;
-                        return Ok(true);
-                    }
-                }
-            }
-
-            if !entry.has_stream {
-                match path_exists_nofollow(&dest_path) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
-                    Err(e) => {
-                        stats.skip_unsupported(&raw_name, &format!("stat destination failed: {e}"));
-                        return Ok(true);
-                    }
-                }
-                let (file, dest_actual) = open_unique_file(&dest_path)
-                    .map_err(|e| SevenZError::Other(Cow::Owned(e.message().to_owned())))?;
-                created.record_file(dest_actual);
-                restore_file_mode(&file, mode)
-                    .map_err(|e| SevenZError::Other(Cow::Owned(e.to_string())))?;
-                return Ok(true);
-            }
-
-            match path_exists_nofollow(&dest_path) {
-                Ok(true) => {
-                    drain_skipped_7z_entry(entry, reader, encrypted, cancel, budget, &mut buf)?;
-                    if let Some(p) = progress {
-                        p.add(entry.size.max(1));
-                    }
-                    return Ok(true);
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    stats.skip_unsupported(&raw_name, &format!("stat destination failed: {e}"));
-                    drain_skipped_7z_entry(entry, reader, encrypted, cancel, budget, &mut buf)?;
-                    return Ok(true);
-                }
-            }
-
-            let (file, dest_actual) = open_unique_file(&dest_path)
-                .map_err(|e| SevenZError::Other(Cow::Owned(e.message().to_owned())))?;
-            created.record_file(dest_actual);
             let mut out = BufWriter::with_capacity(CHUNK, file);
             copy_with_progress(
                 &mut PasswordReader { reader, encrypted },
@@ -644,6 +749,7 @@ pub(super) fn extract_7z(
             })?;
             restore_file_mode(out.get_ref(), mode)
                 .map_err(|e| SevenZError::Other(Cow::Owned(e.to_string())))?;
+            restore_modified(out.get_ref(), modified);
             Ok(true)
         })
         .map_err(sevenz_error)
@@ -677,11 +783,17 @@ pub(super) fn sevenz_uncompressed_total(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_7z, validate_coder_memory};
-    use crate::commands::decompress::util::{CreatedPaths, ExtractBudget, SkipStats};
+    use super::{
+        crc32, extract_7z, open_archive, validate_coder_memory, K_END, K_FILES_INFO, K_HEADER,
+        MAX_SEVENZ_HEADER_BYTES, SEVENZ_SIGNATURE,
+    };
+    use crate::commands::decompress::util::{
+        CreatedPaths, ExtractBudget, ScanControl, SkipStats, EXTRACT_TOTAL_ENTRIES_CAP,
+    };
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod, SourceReader};
     use std::{
         fs::{self, File},
+        io::Write,
         path::PathBuf,
         sync::atomic::Ordering,
         time::{SystemTime, UNIX_EPOCH},
@@ -746,7 +858,8 @@ mod tests {
         created.disarm();
 
         assert_eq!(stats.symlinks.load(Ordering::Relaxed), 1);
-        assert_eq!(stats.unsupported.load(Ordering::Relaxed), 1);
+        // The unsafe name, and the file that was already there.
+        assert_eq!(stats.unsupported.load(Ordering::Relaxed), 2);
         assert!(!dest.join("link.txt").exists());
         assert_eq!(fs::read(dest.join("existing.txt")).unwrap(), b"original");
         assert_eq!(
@@ -772,5 +885,86 @@ mod tests {
         let mut ppmd_props = [8u8, 0, 0, 0, 0];
         ppmd_props[1..5].copy_from_slice(&(1024u32 * 1024 * 1024).to_le_bytes());
         assert!(validate_coder_memory(EncoderMethod::ID_PPMD, &ppmd_props).is_err());
+    }
+
+    /// Wraps a header in an archive without content, optionally packed as 7-Zip does it.
+    fn archive_with_header(header: &[u8], packed: bool) -> Vec<u8> {
+        let (content, header) = if packed {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(header).unwrap();
+            let content = encoder.finish().unwrap();
+            let mut description = vec![0x17, 0x06, 0, 1, 0x09];
+            description.extend(number(content.len() as u64));
+            // One block with one coder, Deflate.
+            description.extend([0, 0x07, 0x0B, 1, 0, 1, 3, 4, 1, 8, 0x0C]);
+            description.extend(number(header.len() as u64));
+            description.extend([0x0A, 1]);
+            description.extend(crc32(header).to_le_bytes());
+            description.extend([0, 0]);
+            (content, description)
+        } else {
+            (Vec::new(), header.to_vec())
+        };
+        let mut start = Vec::new();
+        start.extend((content.len() as u64).to_le_bytes());
+        start.extend((header.len() as u64).to_le_bytes());
+        start.extend(crc32(&header).to_le_bytes());
+        let mut archive = SEVENZ_SIGNATURE.to_vec();
+        archive.extend([0, 4]);
+        archive.extend(crc32(&start).to_le_bytes());
+        archive.extend(start);
+        archive.extend(content);
+        archive.extend(header);
+        archive
+    }
+
+    fn number(value: u64) -> Vec<u8> {
+        // The longest form is always valid.
+        let mut bytes = vec![0xFF];
+        bytes.extend(value.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn declared_entry_counts_are_checked_before_memory_is_allocated() {
+        let root = unique_temp_dir("header-counts");
+        let path = root.join("crafted.7z");
+        for packed in [false, true] {
+            for (entries, allowed) in [(0, true), (EXTRACT_TOTAL_ENTRIES_CAP + 1, false)] {
+                let mut header = vec![K_HEADER, K_FILES_INFO];
+                header.extend(number(entries));
+                header.extend([K_END, K_END]);
+                // The decoder accepts any count that is not larger than the header.
+                header.resize(header.len() + entries as usize, 0);
+                fs::write(&path, archive_with_header(&header, packed)).unwrap();
+                match open_archive(&path, ScanControl::default()) {
+                    Ok(archive) => assert!(allowed && archive.files.is_empty()),
+                    Err(error) => assert!(
+                        !allowed && error.to_string().contains("entries"),
+                        "{entries} packed {packed}: {error}"
+                    ),
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unfinished_archives_are_refused_instead_of_guessed() {
+        let root = unique_temp_dir("unfinished");
+        let path = root.join("unfinished.7z");
+        let mut archive = archive_with_header(&[K_HEADER, K_END], false);
+        archive[8..32].fill(0);
+        fs::write(&path, archive).unwrap();
+        let error = open_archive(&path, ScanControl::default()).unwrap_err();
+        assert!(error.to_string().contains("incomplete"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn header_limit_leaves_room_for_the_promised_number_of_entries() {
+        // Measured with paths of 60 characters: name, date, attributes, size and checksum.
+        const { assert!(MAX_SEVENZ_HEADER_BYTES >= EXTRACT_TOTAL_ENTRIES_CAP * 141) };
     }
 }

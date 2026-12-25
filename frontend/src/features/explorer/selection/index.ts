@@ -1,5 +1,6 @@
 export { createSelectionBox } from './createSelectionBox'
 export { hitTestGridVirtualized } from './lassoHitTest'
 export { applyClickSelection, clearSelection } from './selectionController'
-export { selectAllPaths, selectRange, clampIndex } from './selection'
+export { selectAllPaths, selectRange, clampIndex, selectedEntries, entriesForAction } from './selection'
+export { createSelectionPruner } from './createSelectionPruner'
 export { createSelectionMemory } from './selectionMemory'

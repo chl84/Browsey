@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex, MutexGuard, TryLockError,
     },
+    time::SystemTime,
 };
 
 #[cfg(any(target_os = "linux", target_os = "netbsd"))]
@@ -20,15 +21,17 @@ use zeroize::Zeroizing;
 use super::error::{DecompressError, DecompressResult};
 use super::util::ScanControl;
 use super::util::{
-    check_cancel, clean_relative_path, ensure_dir_nofollow, first_component, open_unique_file,
-    path_exists_nofollow, restore_file_mode, CreatedPaths, ExtractBudget, ProgressEmitter,
-    SkipStats, CHUNK, EXTRACT_TOTAL_ENTRIES_CAP,
+    check_cancel, clean_relative_path, copy_with_progress, entry_destination, first_component,
+    from_windows_ticks, map_copy_err, restore_file_mode, restore_modified, CreatedPaths,
+    ExtractBudget, ProgressEmitter, SkipStats, CHUNK, EXTRACT_TOTAL_ENTRIES_CAP,
 };
 
 const FSREDIR_NONE: u32 = 0;
 const FSREDIR_UNIXSYMLINK: u32 = 1;
 const FSREDIR_WINSYMLINK: u32 = 2;
 const FSREDIR_JUNCTION: u32 = 3;
+const FSREDIR_HARDLINK: u32 = 4;
+const FSREDIR_FILECOPY: u32 = 5;
 
 #[derive(Clone, Debug)]
 pub(super) struct RarEntry {
@@ -36,7 +39,9 @@ pub(super) struct RarEntry {
     length: u64,
     is_dir: bool,
     mode: Option<u32>,
+    modified: Option<SystemTime>,
     redir_type: u32,
+    redir_name: PathBuf,
     is_split_before: bool,
 }
 
@@ -48,8 +53,14 @@ impl RarEntry {
         ) || self.mode.is_some_and(|m| (m & 0o170000) == 0o120000)
     }
 
-    fn is_other_redirect(&self) -> bool {
-        self.redir_type != FSREDIR_NONE && !self.is_symlink()
+    /// The entry has no content of its own and refers to an earlier file with the same content.
+    fn same_content_as(&self) -> Option<&Path> {
+        matches!(self.redir_type, FSREDIR_HARDLINK | FSREDIR_FILECOPY)
+            .then_some(self.redir_name.as_path())
+    }
+
+    fn is_unknown_redirect(&self) -> bool {
+        self.redir_type != FSREDIR_NONE && !self.is_symlink() && self.same_content_as().is_none()
     }
 }
 
@@ -244,13 +255,19 @@ impl RarArchive {
     fn read_header(&self) -> DecompressResult<Option<RarEntry>> {
         self.password.requested.store(false, Ordering::SeqCst);
         let mut header = unrar::HeaderDataEx::default();
+        // As long as the entry name can be. A longer target cannot match an extracted file.
+        let mut redir_name: [unrar::WCHAR; 1024] = [0; 1024];
+        header.redir_name = redir_name.as_mut_ptr();
+        header.redir_name_size = redir_name.len() as unrar::UINT;
         match unsafe { unrar::RARReadHeaderEx(self.handle, &mut header) } {
             unrar::ERAR_SUCCESS => Ok(Some(RarEntry {
                 name: header_path(&header),
-                length: unpack_size(header.unp_size, header.unp_size_high),
+                length: join_u64(header.unp_size, header.unp_size_high),
                 is_dir: header.flags & unrar::RHDF_DIRECTORY != 0,
                 mode: (header.host_os == 3).then_some(header.file_attr),
+                modified: from_windows_ticks(join_u64(header.mtime_low, header.mtime_high)),
                 redir_type: header.redir_type,
+                redir_name: wide_path(&redir_name),
                 is_split_before: header.flags & unrar::RHDF_SPLITBEFORE != 0,
             })),
             unrar::ERAR_END_ARCHIVE => Ok(None),
@@ -466,6 +483,7 @@ pub(super) fn extract_rar(
     password: Option<&str>,
 ) -> DecompressResult<()> {
     let archive = RarArchive::open(archive_path, unrar::RAR_OM_EXTRACT, password, cancel)?;
+    let mut copy_buffer = Vec::new();
     while let Some(entry) = archive.read_header()? {
         check_cancel(cancel).map_err(|error| {
             DecompressError::from_external_message(format!("Extraction cancelled: {error}"))
@@ -486,68 +504,68 @@ pub(super) fn extract_rar(
             archive.skip_entry()?;
             continue;
         }
-        if entry.is_other_redirect() {
+        if entry.is_unknown_redirect() {
             stats.skip_unsupported(&raw_name, "redirected RAR entry");
             archive.skip_entry()?;
             continue;
         }
-        let clean = match clean_relative_path(&entry.name) {
-            Ok(path) => path,
+        let dest_path = match entry_destination(dest_dir, &entry.name, strip_prefix) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                if entry.is_dir {
+                    created.defer_dir_metadata(dest_dir.to_path_buf(), entry.mode, entry.modified);
+                }
+                archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
+                continue;
+            }
             Err(error) => {
                 stats.skip_unsupported(&raw_name, &error.to_string());
                 archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
                 continue;
             }
         };
-        let clean = strip_prefix
-            .and_then(|prefix| clean.strip_prefix(prefix).ok().map(Path::to_path_buf))
-            .unwrap_or(clean);
-        if clean.as_os_str().is_empty() {
-            if entry.is_dir {
-                created.defer_directory_mode(dest_dir.to_path_buf(), entry.mode);
-            }
-            archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
-            continue;
-        }
-        let dest_path = dest_dir.join(clean);
         if entry.is_dir {
-            created.defer_directory_mode(dest_path.clone(), entry.mode);
-            match ensure_dir_nofollow(&dest_path) {
-                Ok(dirs) => dirs.into_iter().for_each(|dir| created.record_dir(dir)),
-                Err(error) => {
-                    stats.skip_unsupported(&raw_name, &format!("create dir failed: {error}"))
-                }
+            if created.create_dirs(&dest_path, &raw_name, stats) {
+                created.defer_dir_metadata(dest_path, entry.mode, entry.modified);
             }
             archive.skip_entry()?;
             continue;
         }
-        match path_exists_nofollow(&dest_path) {
-            Ok(true) => {
-                if let Some(progress) = progress {
-                    progress.add(entry.length.max(1));
-                }
-                archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
+        if let Some(target) = entry.same_content_as() {
+            archive.skip_entry()?;
+            let source = entry_destination(dest_dir, target, strip_prefix)
+                .ok()
+                .flatten()
+                .filter(|target| *target != dest_path)
+                .and_then(|target| created.open_own_file(&target));
+            let Some(mut source) = source else {
+                stats.skip_unsupported(&raw_name, "copy of a file that was not extracted");
                 continue;
-            }
-            Ok(false) => {}
-            Err(error) => {
-                stats.skip_unsupported(&raw_name, &format!("stat destination failed: {error}"));
-                archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
+            };
+            let Some(file) = created.create_file(&dest_path, &raw_name, stats)? else {
                 continue;
-            }
+            };
+            let mut writer = BufWriter::with_capacity(CHUNK, file);
+            let progress = progress.filter(|_| entry.length > 0);
+            copy_buffer.resize(CHUNK, 0);
+            let buf = &mut copy_buffer;
+            copy_with_progress(&mut source, &mut writer, progress, cancel, budget, buf).map_err(
+                |e| {
+                    let context = format!("Failed to write RAR entry {raw_name}");
+                    DecompressError::from_external_message(map_copy_err(&context, e))
+                },
+            )?;
+            restore_file_mode(writer.get_ref(), entry.mode)?;
+            restore_modified(writer.get_ref(), entry.modified);
+            continue;
         }
-        if let Some(parent) = dest_path.parent() {
-            match ensure_dir_nofollow(parent) {
-                Ok(dirs) => dirs.into_iter().for_each(|dir| created.record_dir(dir)),
-                Err(error) => {
-                    stats.skip_unsupported(&raw_name, &format!("create parent failed: {error}"));
-                    archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
-                    continue;
-                }
+        let Some(file) = created.create_file(&dest_path, &raw_name, stats)? else {
+            if let Some(progress) = progress {
+                progress.add(entry.length);
             }
-        }
-        let (file, actual_path) = open_unique_file(&dest_path)?;
-        created.record_file(actual_path);
+            archive.skip_entry_checked(&entry, &raw_name, cancel, budget)?;
+            continue;
+        };
         let mut writer = BufWriter::with_capacity(CHUNK, file);
         archive.stream_entry(&mut StreamState {
             password: &archive.password,
@@ -559,6 +577,7 @@ pub(super) fn extract_rar(
             failure: None,
         })?;
         restore_file_mode(writer.get_ref(), entry.mode)?;
+        restore_modified(writer.get_ref(), entry.modified);
     }
     Ok(())
 }
@@ -568,19 +587,25 @@ pub(super) fn parse_rar_entries(
     control: ScanControl<'_>,
 ) -> DecompressResult<Vec<RarEntry>> {
     control.check()?;
-    // Listing mode excludes continuation headers of split entries, so a
-    // multi-volume archive contributes one logical entry per file.
-    let archive = RarArchive::open(path, unrar::RAR_OM_LIST, control.password, control.cancel)?;
+    // `RAR_OM_LIST` leaves out continuation headers itself, but calls itself again for each of
+    // them. A small archive with thousands in a row would overflow the stack.
+    let mode = unrar::RAR_OM_LIST_INCSPLIT;
+    let archive = RarArchive::open(path, mode, control.password, control.cancel)?;
     let mut entries = Vec::new();
+    let mut headers = 0u64;
     while let Some(entry) = archive.read_header()? {
         control.check()?;
-        if entries.len() as u64 >= EXTRACT_TOTAL_ENTRIES_CAP {
+        headers += 1;
+        if headers > EXTRACT_TOTAL_ENTRIES_CAP {
             return Err(DecompressError::from_external_message(format!(
                 "Archive exceeds entry cap (more than {} entries)",
                 EXTRACT_TOTAL_ENTRIES_CAP
             )));
         }
-        entries.push(entry);
+        // A multi-volume archive contributes one logical entry per file.
+        if !entry.is_split_before {
+            entries.push(entry);
+        }
         archive.skip_entry()?;
     }
     Ok(entries)
@@ -592,31 +617,28 @@ pub(super) fn rar_uncompressed_total_from_entries(entries: &[RarEntry]) -> Decom
         .fold(0u64, |total, entry| total.saturating_add(entry.length)))
 }
 
-fn unpack_size(low: u32, high: u32) -> u64 {
+fn join_u64(low: u32, high: u32) -> u64 {
     ((high as u64) << 32) | low as u64
 }
 
-#[cfg(windows)]
 fn header_path(header: &unrar::HeaderDataEx) -> PathBuf {
     // The native DLL ABI packs structures to one-byte alignment. Copy the
     // array before borrowing it so no unaligned Rust references are created.
     let filename = header.filename_w;
-    let end = filename
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(filename.len());
-    PathBuf::from(std::ffi::OsString::from_wide(&filename[..end]))
+    wide_path(&filename)
+}
+
+#[cfg(windows)]
+fn wide_path(name: &[unrar::WCHAR]) -> PathBuf {
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    PathBuf::from(std::ffi::OsString::from_wide(&name[..end]))
 }
 
 #[cfg(not(windows))]
-fn header_path(header: &unrar::HeaderDataEx) -> PathBuf {
-    let filename = header.filename_w;
-    let end = filename
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(filename.len());
+fn wide_path(name: &[unrar::WCHAR]) -> PathBuf {
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
     PathBuf::from(
-        filename[..end]
+        name[..end]
             .iter()
             .map(|&c| char::from_u32(c as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect::<String>(),
@@ -932,5 +954,172 @@ mod tests {
         drop(created);
         assert!(fs::read_dir(&output).expect("read output").next().is_none());
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Builds RAR5 archives block by block: https://www.rarlab.com/technote.htm
+    mod rar5 {
+        pub fn vint(mut value: u64) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            loop {
+                let more = value >> 7 != 0;
+                bytes.push((value & 0x7F) as u8 | (u8::from(more) << 7));
+                value >>= 7;
+                if !more {
+                    return bytes;
+                }
+            }
+        }
+
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = flate2::Crc::new();
+            crc.update(bytes);
+            crc.sum()
+        }
+
+        fn block(kind: u64, flags: u64, fields: &[u8], extra: &[u8], data: &[u8]) -> Vec<u8> {
+            let mut header = vint(kind);
+            let has_extra = u64::from(!extra.is_empty());
+            let has_data = u64::from(!data.is_empty());
+            header.extend(vint(flags | has_extra | (has_data << 1)));
+            if has_extra == 1 {
+                header.extend(vint(extra.len() as u64));
+            }
+            if has_data == 1 {
+                header.extend(vint(data.len() as u64));
+            }
+            header.extend(fields);
+            header.extend(extra);
+            let sized = [vint(header.len() as u64), header].concat();
+            [&crc32(&sized).to_le_bytes(), sized.as_slice(), data].concat()
+        }
+
+        pub struct Entry<'a> {
+            pub name: &'a str,
+            pub content: &'a [u8],
+            /// Type and target of an entry without content of its own.
+            pub redirect: Option<(u64, &'a str)>,
+            pub split_before: bool,
+        }
+
+        pub const MODIFIED: u32 = 1_000_000_000;
+
+        pub fn archive<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> Vec<u8> {
+            let mut archive = b"Rar!\x1A\x07\x01\x00".to_vec();
+            archive.extend(block(1, 0, &vint(0), &[], &[]));
+            for entry in entries {
+                // The entry has a date and a checksum, is stored, and comes from Unix.
+                let mut fields = [
+                    vint(0x2 | 0x4),
+                    vint(entry.content.len() as u64),
+                    vint(0o100640),
+                ]
+                .concat();
+                fields.extend(MODIFIED.to_le_bytes());
+                fields.extend(crc32(entry.content).to_le_bytes());
+                fields.extend([vint(0), vint(1), vint(entry.name.len() as u64)].concat());
+                fields.extend(entry.name.as_bytes());
+                let mut extra = Vec::new();
+                if let Some((kind, target)) = entry.redirect {
+                    let record = [
+                        vint(5),
+                        vint(kind),
+                        vint(0),
+                        vint(target.len() as u64),
+                        target.as_bytes().to_vec(),
+                    ]
+                    .concat();
+                    extra = [vint(record.len() as u64), record].concat();
+                }
+                let flags = u64::from(entry.split_before) << 3;
+                archive.extend(block(2, flags, &fields, &extra, entry.content));
+            }
+            archive.extend(block(5, 0, &vint(0), &[], &[]));
+            archive
+        }
+    }
+
+    #[test]
+    fn linked_files_get_the_content_and_every_file_its_date() {
+        use super::{FSREDIR_FILECOPY, FSREDIR_HARDLINK, FSREDIR_UNIXSYMLINK};
+        use std::sync::atomic::Ordering;
+        let entry = |name, content, redirect| rar5::Entry {
+            name,
+            content,
+            redirect,
+            split_before: false,
+        };
+        let root = unique_temp_dir("linked");
+        let archive = root.join("linked.rar");
+        fs::write(
+            &archive,
+            rar5::archive([
+                entry("root/first.txt", b"content", None),
+                entry(
+                    "root/hard.txt",
+                    b"",
+                    Some((FSREDIR_HARDLINK.into(), "root/first.txt")),
+                ),
+                entry(
+                    "root/copy.txt",
+                    b"",
+                    Some((FSREDIR_FILECOPY.into(), "root/first.txt")),
+                ),
+                entry(
+                    "root/lost.txt",
+                    b"",
+                    Some((FSREDIR_FILECOPY.into(), "root/missing.txt")),
+                ),
+                entry(
+                    "root/link.txt",
+                    b"",
+                    Some((FSREDIR_UNIXSYMLINK.into(), "first.txt")),
+                ),
+            ]),
+        )
+        .unwrap();
+        let output = root.join("out");
+        fs::create_dir(&output).unwrap();
+        let stats = SkipStats::default();
+        let mut created = CreatedPaths::default();
+        extract_rar(
+            &archive,
+            &output,
+            Some(Path::new("root")),
+            &stats,
+            None,
+            &mut created,
+            None,
+            &ExtractBudget::new(1_000_000, 100),
+            None,
+        )
+        .unwrap();
+        created.disarm();
+        let modified = UNIX_EPOCH + std::time::Duration::from_secs(rar5::MODIFIED.into());
+        for name in ["first.txt", "hard.txt", "copy.txt"] {
+            assert_eq!(fs::read(output.join(name)).unwrap(), b"content", "{name}");
+            let metadata = fs::metadata(output.join(name)).unwrap();
+            assert_eq!(metadata.modified().unwrap(), modified, "{name}");
+        }
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 3);
+        assert_eq!(stats.symlinks.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.unsupported.load(Ordering::Relaxed), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn many_continuation_headers_do_not_overflow_the_stack() {
+        let root = unique_temp_dir("continuations");
+        let archive = root.join("crafted.rar");
+        let continuation = |_| rar5::Entry {
+            name: "part",
+            content: b"",
+            redirect: None,
+            split_before: true,
+        };
+        fs::write(&archive, rar5::archive((0..100_000).map(continuation))).unwrap();
+        // A decoder that calls itself for each of these headers aborts the whole test run.
+        let entries = parse_rar_entries(&archive, ScanControl::default()).unwrap();
+        assert!(entries.is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,7 +1,4 @@
-use crate::errors::{
-    api_error::ApiResult,
-    domain::{self, DomainError, ErrorCode},
-};
+use crate::errors::domain::{DomainError, ErrorCode};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,10 +80,6 @@ impl From<crate::keymap::KeymapCoreError> for KeymapError {
 }
 
 pub(super) type KeymapResult<T> = Result<T, KeymapError>;
-
-pub(super) fn map_api_result<T>(result: KeymapResult<T>) -> ApiResult<T> {
-    domain::map_api_result(result)
-}
 
 #[cfg(test)]
 mod tests {

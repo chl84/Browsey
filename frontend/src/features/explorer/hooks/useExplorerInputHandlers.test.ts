@@ -10,7 +10,7 @@ import { createListState } from '../state/list.store'
 
 vi.mock('@/shared/lib/tauri', () => ({ invoke: vi.fn(), convertFileSrc: vi.fn() }))
 
-const makeDeps = (onClose: () => void): Parameters<typeof useExplorerInputHandlers>[0] => ({
+const makeDeps = (): Parameters<typeof useExplorerInputHandlers>[0] => ({
   getViewMode: () => 'list',
   getMode: () => 'address',
   setPathInput: vi.fn(),
@@ -51,27 +51,8 @@ const makeDeps = (onClose: () => void): Parameters<typeof useExplorerInputHandle
   canExtractPaths: vi.fn(async () => false),
   extractEntries: vi.fn(async () => {}),
   open: vi.fn(),
+  showToast: vi.fn(),
   isBlockingModalOpen: () => true,
-  isDeleteModalOpen: () => false,
-  closeDeleteModal: vi.fn(),
-  isRenameModalOpen: () => false,
-  closeRenameModal: vi.fn(),
-  isAdvancedRenameModalOpen: () => false,
-  closeAdvancedRenameModal: vi.fn(),
-  isOpenWithModalOpen: () => false,
-  closeOpenWithModal: vi.fn(),
-  isPropertiesModalOpen: () => true,
-  closePropertiesModal: onClose,
-  isCompressModalOpen: () => false,
-  closeCompressModal: vi.fn(),
-  isCheckDuplicatesModalOpen: () => false,
-  closeCheckDuplicatesModal: vi.fn(),
-  isNewFolderModalOpen: () => false,
-  closeNewFolderModal: vi.fn(),
-  isNewFileModalOpen: () => false,
-  closeNewFileModal: vi.fn(),
-  isBookmarkModalOpen: () => false,
-  closeBookmarkModal: vi.fn(),
   isContextMenuOpen: () => false,
   closeContextMenu: vi.fn(),
   isBlankMenuOpen: () => false,
@@ -87,7 +68,7 @@ const listingHarness = (view: 'list' | 'grid' = 'list') => {
   const list = [old, created]
   const state = createListState()
   state.selected.set(new Set([created.path]))
-  const deps = makeDeps(vi.fn())
+  const deps = makeDeps()
   Object.assign(deps, {
     getViewMode: () => view,
     getRowsEl: () => rows,
@@ -100,8 +81,8 @@ const listingHarness = (view: 'list' | 'grid' = 'list') => {
   const handlers = useExplorerInputHandlers(deps)
   rows.addEventListener('keydown', handlers.handleRowsKeydownCombined)
   document.addEventListener('keydown', handlers.handleDocumentKeydown, true)
-  const enter = () => {
-    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+  const enter = (init: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init })
     document.activeElement!.dispatchEvent(event)
     return event
   }
@@ -192,7 +173,7 @@ it('ArrowUp from outside the list still transfers focus and navigates through th
 })
 
 it('a context gesture breaks the double-click sequence while preserving the next genuine double click', () => {
-  const deps = makeDeps(vi.fn()), select = vi.fn()
+  const deps = makeDeps(), select = vi.fn()
   deps.getRowSelectionHandler = () => select
   const handlers = useExplorerInputHandlers(deps)
   const entry = { name: 'sample.txt', path: '/owned/sample.txt', kind: 'file' as const, iconId: 0 }
@@ -216,7 +197,7 @@ it('a context gesture breaks the double-click sequence while preserving the next
 it('lets the searchable Properties dropdown consume Escape before the document capture handler', async () => {
   const onClose = vi.fn()
   const onSetOwnership = vi.fn()
-  const { handleDocumentKeydown } = useExplorerInputHandlers(makeDeps(onClose))
+  const { handleDocumentKeydown } = useExplorerInputHandlers(makeDeps())
   document.addEventListener('keydown', handleDocumentKeydown, true)
   const component = mount(PropertiesModal, {
     target: document.body,
@@ -243,7 +224,7 @@ it('lets the searchable Properties dropdown consume Escape before the document c
     button.click()
     await tick()
     const search = document.querySelector<HTMLInputElement>('.combo-search')!
-    expect(document.activeElement).toBe(search)
+    await vi.waitFor(() => expect(document.activeElement).toBe(search))
     search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     await tick()
     expect(onClose).not.toHaveBeenCalled()
@@ -258,4 +239,122 @@ it('lets the searchable Properties dropdown consume Escape before the document c
     await unmount(component)
     document.body.innerHTML = ''
   }
+})
+
+it.each(['focused button', 'stale selection'])('Enter outside the list never opens a listed entry (%s)', async reason => {
+  const h = listingHarness()
+  const button = document.createElement('button')
+  document.body.append(button)
+  try {
+    if (reason === 'focused button') button.focus()
+    else h.state.selected.set(new Set(['/owned/just-trashed.txt']))
+    const event = h.enter()
+    await Promise.resolve()
+    expect(h.deps.open).not.toHaveBeenCalled()
+    expect(h.deps.loadDir).not.toHaveBeenCalled()
+    if (reason === 'focused button') expect(event.defaultPrevented).toBe(false)
+  } finally { button.remove(); h.cleanup() }
+})
+
+it('returns the path bar to the listed folder when an opened folder fails to load', async () => {
+  let pathBar = '/'
+  const deps = makeDeps()
+  deps.setPathInput = value => { pathBar = value }
+  deps.transitionToAddressMode = vi.fn(async options => { pathBar = options?.path ?? deps.getCurrentPath() })
+  await useExplorerInputHandlers(deps).handleOpenEntry({ name: 'private', path: '/private', kind: 'dir', iconId: 0 })
+  expect(pathBar).toBe('/')
+})
+
+it('Enter with nothing focused opens the selected item although the caret points at another one', () => {
+  const h = listingHarness()
+  try {
+    h.state.selected.set(new Set([h.old.path]))
+    h.deps.getCaretIndex = () => 1
+    expect(h.enter().defaultPrevented).toBe(true)
+    expect(h.deps.open).toHaveBeenCalledExactlyOnceWith(h.old)
+    expect(h.deps.loadDir).not.toHaveBeenCalled()
+    expect(h.deps.setCaretIndex).toHaveBeenLastCalledWith(0)
+    expect(h.deps.setAnchorIndex).toHaveBeenLastCalledWith(0)
+  } finally { h.cleanup() }
+})
+
+it.each([['list', 'the list'], ['grid', 'the list'], ['list', 'nothing'], ['grid', 'nothing']] as const)(
+  'opens once while Enter is held down in the %s with focus on %s', (view, focus) => {
+    const h = listingHarness(view)
+    try {
+      if (focus === 'the list') h.rows.focus()
+      h.enter()
+      for (let i = 0; i < 5; i += 1) expect(h.enter({ repeat: true }).defaultPrevented).toBe(true)
+      expect(h.deps.loadDir).toHaveBeenCalledExactlyOnceWith(h.created.path)
+    } finally { h.cleanup() }
+  })
+
+it('runs a shortcut on Enter without also opening the selection', () => {
+  const h = listingHarness()
+  try {
+    h.deps.hasAppShortcut = event => event.altKey && event.key === 'Enter'
+    h.rows.focus()
+    const event = h.enter({ altKey: true })
+    expect(h.deps.handleGlobalKeydown).toHaveBeenCalledExactlyOnceWith(event)
+    expect(event.defaultPrevented).toBe(true)
+    expect(h.deps.loadDir).not.toHaveBeenCalled()
+  } finally { h.cleanup() }
+})
+
+it('leaves the path bar and a search alone when a folder is opened, because it may fail', async () => {
+  const deps = makeDeps()
+  deps.isSearchSessionEnabled = () => true
+  await useExplorerInputHandlers(deps).handleOpenEntry({ name: 'private', path: '/private', kind: 'dir', iconId: 0 })
+  expect(deps.loadDir).toHaveBeenCalledExactlyOnceWith('/private')
+  expect(deps.setPathInput).not.toHaveBeenCalled()
+  expect(deps.transitionToAddressMode).not.toHaveBeenCalled()
+})
+
+it('asks for an archive in the Wastebasket to be restored instead of extracting it there', async () => {
+  const deps = makeDeps()
+  deps.currentView = () => 'trash'
+  deps.canExtractPaths = vi.fn(async () => true)
+  const { handleOpenEntry } = useExplorerInputHandlers(deps)
+  await handleOpenEntry({ name: 'photos.tar.gz', path: '/trash/files/photos.tar.gz', kind: 'file', iconId: 0 })
+  expect(deps.showToast).toHaveBeenCalledExactlyOnceWith('Restore this archive before extracting it.')
+  expect(deps.extractEntries).not.toHaveBeenCalled()
+  expect(deps.open).not.toHaveBeenCalled()
+  await handleOpenEntry({ name: 'photo.jpg', path: '/trash/files/photo.jpg', kind: 'file', iconId: 0 })
+  expect(deps.open).toHaveBeenCalledOnce()
+})
+
+it('Escape closes the focused dialog, or the one on top when focus was lost to the page', () => {
+  const closed: string[] = []
+  document.body.innerHTML = '<div role="dialog" id="below"><button></button></div><div role="dialog" id="top"></div>'
+  for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+    dialog.addEventListener('keydown', () => closed.push(dialog.id))
+  }
+  const deps = makeDeps()
+  const { handleDocumentKeydown } = useExplorerInputHandlers(deps)
+  document.addEventListener('keydown', handleDocumentKeydown, true)
+  const escape = (target: Element) =>
+    target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  try {
+    escape(document.body)
+    expect(closed).toEqual(['top'])
+    escape(document.querySelector('#below button')!)
+    expect(closed).toEqual(['top', 'below'])
+    expect(deps.transitionToAddressMode).not.toHaveBeenCalled()
+  } finally {
+    document.removeEventListener('keydown', handleDocumentKeydown, true)
+    document.body.innerHTML = ''
+  }
+})
+
+it('connects a starred server before it is opened, and opens other folders directly', async () => {
+  const deps = { ...makeDeps(), currentView: () => 'starred' as const }
+  const { handleOpenEntry } = useExplorerInputHandlers(deps)
+  await handleOpenEntry({ name: 'SMB (nas/docs)', path: 'smb://nas/docs', kind: 'dir', iconId: 0 })
+  expect(deps.openPartition).toHaveBeenCalledWith('smb://nas/docs')
+  expect(deps.loadDir).not.toHaveBeenCalled()
+  for (const path of ['/home/me', 'rclone://work/docs']) {
+    await handleOpenEntry({ name: 'folder', path, kind: 'dir', iconId: 0 })
+    expect(deps.loadDir).toHaveBeenLastCalledWith(path)
+  }
+  expect(deps.openPartition).toHaveBeenCalledTimes(1)
 })

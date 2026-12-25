@@ -2,6 +2,7 @@
 import { tick } from 'svelte'
 import BinarySlider from '../../../../shared/ui/BinarySlider.svelte'
 import CheckboxIndicator from '../../../../shared/ui/CheckboxIndicator.svelte'
+import { DEFAULT_SHORTCUTS, shortcutFor, type ShortcutBinding, type ShortcutCommandId } from '@/features/shortcuts'
 
   type TopbarActionId =
     | 'open-settings'
@@ -16,6 +17,7 @@ import CheckboxIndicator from '../../../../shared/ui/CheckboxIndicator.svelte'
   export let y = 0
   export let gridMode = false
   export let showHidden = false
+  export let shortcuts: ShortcutBinding[] = DEFAULT_SHORTCUTS
   export let onClose: () => void = () => {}
   export let onSelect: (id: TopbarActionId) => void = () => {}
   export let onToggleViewMode: (nextGridMode: boolean) => void = () => {}
@@ -41,37 +43,55 @@ import CheckboxIndicator from '../../../../shared/ui/CheckboxIndicator.svelte'
     })
   }
 
-  const actions: Array<{ id: TopbarActionId; label: string; shortcut?: string }> = [
-    { id: 'open-settings', label: 'Settings…', shortcut: 'Ctrl+S' },
+  const acceleratorFor = (bindings: ShortcutBinding[], commandId: ShortcutCommandId) =>
+    shortcutFor(bindings, commandId)?.accelerator ?? ''
+
+  let actions: Array<{ id: TopbarActionId; label: string; shortcut?: string }> = []
+  $: actions = [
+    { id: 'open-settings', label: 'Settings…', shortcut: acceleratorFor(shortcuts, 'open_settings') },
     { id: 'open-shortcuts', label: 'Keyboard Shortcuts…' },
-    { id: 'search', label: 'Search', shortcut: 'Ctrl+F' },
-    { id: 'toggle-hidden', label: 'Show Hidden Files' },
+    { id: 'search', label: 'Search', shortcut: acceleratorFor(shortcuts, 'search') },
+    { id: 'toggle-hidden', label: 'Show Hidden Files', shortcut: acceleratorFor(shortcuts, 'toggle_hidden') },
     { id: 'refresh', label: 'Refresh' },
     { id: 'about', label: 'About Browsey' },
   ]
+
+  const moveFocus = (event: KeyboardEvent) => {
+    const items = Array.from(menuEl?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
+    const index = items.indexOf(document.activeElement as HTMLButtonElement)
+    const next = event.key === 'ArrowDown' ? (index + 1) % items.length
+      : event.key === 'ArrowUp' ? (index <= 0 ? items.length : index) - 1
+        : event.key === 'Home' ? 0
+          : event.key === 'End' ? items.length - 1 : null
+    if (next === null) return
+    event.preventDefault()
+    event.stopPropagation()
+    items[next]?.focus()
+  }
 
   const select = (id: TopbarActionId) => {
     if (restoreTarget?.isConnected) restoreTarget.focus()
     onSelect(id)
   }
 
+  const place = () => {
+    if (!open || !menuEl) return
+    const rect = menuEl.getBoundingClientRect()
+    const margin = 8
+    const maxX = Math.max(margin, window.innerWidth - rect.width - margin)
+    const maxY = Math.max(margin, window.innerHeight - rect.height - margin)
+    posX = Math.max(margin, Math.min(x, maxX))
+    posY = Math.max(margin, Math.min(y, maxY))
+  }
+
   $: {
-    if (open) {
-      void tick().then(() => {
-        if (!menuEl || typeof window === 'undefined') return
-        const rect = menuEl.getBoundingClientRect()
-        const margin = 8
-        const maxX = Math.max(margin, window.innerWidth - rect.width - margin)
-        const maxY = Math.max(margin, window.innerHeight - rect.height - margin)
-        posX = Math.max(margin, Math.min(x, maxX))
-        posY = Math.max(margin, Math.min(y, maxY))
-      })
-    } else {
-      posX = x
-      posY = y
-    }
+    posX = x
+    posY = y
+    if (open) void tick().then(place)
   }
 </script>
+
+<svelte:window on:resize={place} />
 
 {#if open}
   <div
@@ -100,6 +120,8 @@ import CheckboxIndicator from '../../../../shared/ui/CheckboxIndicator.svelte'
           e.preventDefault()
           e.stopPropagation()
           onClose()
+        } else {
+          moveFocus(e)
         }
       }}
     >
@@ -220,6 +242,9 @@ import CheckboxIndicator from '../../../../shared/ui/CheckboxIndicator.svelte'
 
   .menu {
     position: absolute;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     min-width: var(--ctx-width);
     background: var(--bg);
     border: 1px solid var(--border);
@@ -229,6 +254,10 @@ import CheckboxIndicator from '../../../../shared/ui/CheckboxIndicator.svelte'
     flex-direction: column;
     padding: var(--ctx-padding);
     gap: var(--ctx-gap);
+  }
+
+  .menu > * {
+    flex-shrink: 0;
   }
 
   button {
@@ -251,7 +280,6 @@ import CheckboxIndicator from '../../../../shared/ui/CheckboxIndicator.svelte'
   button:focus-visible {
     background: var(--bg-raised);
     border-color: var(--border);
-    outline: none;
   }
 
   .label {
@@ -305,7 +333,6 @@ import CheckboxIndicator from '../../../../shared/ui/CheckboxIndicator.svelte'
   .check-row:focus-visible {
     background: var(--bg-raised);
     border-color: var(--border);
-    outline: none;
   }
 
   .check-meta {

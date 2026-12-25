@@ -5,6 +5,7 @@
 
   import ModalShell from '../../../shared/ui/ModalShell.svelte'
   import Checkbox from '../../../shared/ui/Checkbox.svelte'
+  import { visibleText } from '../../../shared/ui/visibleText'
 
   export let open = false
   export let apps: OpenWithApp[] = []
@@ -68,6 +69,7 @@
         id="open-with-filter"
         autocomplete="off"
         disabled={busy}
+        aria-label="Filter apps"
         placeholder="Filter apps"
         bind:value={filter}
         on:keydown={(e) => {
@@ -82,7 +84,7 @@
           {#if progress}
             <div role="status">{progress.label}</div>
             <ProgressBar percent={progress.percent} label={progress.label} />
-            {#if progress.detail}<div class="muted">{progress.detail}</div>{/if}
+            {#if progress.detail}<div class="muted">{visibleText(progress.detail)}</div>{/if}
             {#if progress.percent !== null}<div class="muted">{progress.percent}%</div>{/if}
           {:else}
             <div class="muted">Loading apps…</div>
@@ -94,6 +96,7 @@
             <button
               type="button"
               class:selected={selected === app.id}
+              aria-pressed={selected === app.id}
               on:click={() => {
                 selected = app.id
               }}
@@ -122,7 +125,7 @@
     {/if}
 
     {#if error}
-      <div class="pill error" role="alert">{error}</div>
+      <div class="pill error" role="alert">{visibleText(error)}</div>
     {/if}
 
     <div slot="actions" class="open-with-actions">

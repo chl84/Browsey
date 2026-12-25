@@ -5,7 +5,9 @@
   import { formatSize } from '@/shared/lib/formatSize'
   import { invoke } from '@/shared/lib/tauri'
   import { getErrorMessage } from '@/shared/lib/error'
-  import { cloudWorkingCopyOverview, removeCloudWorkingCopies, uploadCloudWorkingCopy, type CloudWorkingCopy, type CloudWorkingCopyDetails } from '@/features/network'
+  import { visibleText } from '@/shared/ui/visibleText'
+  import { parentPath } from '@/features/explorer'
+  import { cloudWorkingCopyOverview, discardCloudWorkingCopy, removeCloudWorkingCopies, uploadCloudWorkingCopy, type CloudWorkingCopy, type CloudWorkingCopyDetails } from '@/features/network'
   import type { ActivityApi } from '@/features/explorer'
   import { onMount } from 'svelte'
   import { listen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -26,6 +28,7 @@
   let cleanupIds: string[] = []
   let cleanupDescription = ''
   let cleanupSkipped: Array<{ id: string; sourcePath: string; reason: string }> = []
+  let discarding: CloudWorkingCopyDetails | null = null
   const removed = new Set<string>()
   let uploading = false
   let cancelling = false
@@ -60,6 +63,7 @@
 
   const canRemove = (copy: CloudWorkingCopyDetails) => !copy.dirty && !copy.cleanupBlockedReason
     && !['pending', 'uploading', 'conflict', 'error'].includes(copy.saveStatus ?? 'manual')
+  $: confirming = cleanupIds.length > 0 || discarding !== null
   $: savedCopies = copies.filter(copy => copy.saveStatus === 'saved' && canRemove(copy))
   const copyOptions = (copy: CloudWorkingCopyDetails): ComboOption[] => [
     { value: 'open', label: 'Open copy' },
@@ -68,9 +72,10 @@
     { value: 'upload', label: 'Save as new file', disabled: !copy.dirty },
     { value: 'automatic', label: copy.autoSave ? 'Pause automatic saving' : 'Resume automatic saving', disabled: copy.saveStatus === 'unsupported' },
     { value: 'remove', label: 'Remove local copy…', disabled: !canRemove(copy) },
+    { value: 'discard', label: 'Discard local copy…', disabled: canRemove(copy) || copy.saveStatus === 'uploading' },
   ]
   const runCopyAction = (copy: CloudWorkingCopyDetails, action: string) => {
-    if (uploading || loading || cleanupIds.length || copyOptions(copy).find(option => option.value === action)?.disabled) return
+    if (uploading || loading || confirming || copyOptions(copy).find(option => option.value === action)?.disabled) return
     switch (action) {
       case 'open': void openCopy(copy); break
       case 'folder': void openCopy(copy, true); break
@@ -78,6 +83,7 @@
       case 'upload': void upload(copy); break
       case 'automatic': void toggleAutomatic(copy); break
       case 'remove': requestCleanup([copy]); break
+      case 'discard': discarding = copy; break
     }
   }
   $: storageOptions = [
@@ -86,7 +92,7 @@
     { value: 'refresh', label: 'Refresh' },
   ] satisfies ComboOption[]
   const runStorageAction = (action: string) => {
-    if (uploading || loading || cleanupIds.length) return
+    if (uploading || loading || confirming) return
     switch (action) {
       case 'cleanup': if (savedCopies.length) requestCleanup(savedCopies); break
       case 'storage': void showStorage(); break
@@ -110,6 +116,19 @@
       await refresh()
     } catch (err) { error = getErrorMessage(err); await refresh() }
     finally { uploading = false; cleanupIds = [] }
+  }
+  const discard = async () => {
+    if (uploading || !discarding) return
+    const { id } = discarding
+    uploading = true; error = ''; message = ''; cleanupSkipped = []
+    try {
+      await discardCloudWorkingCopy(id)
+      removed.add(id); latest.delete(id)
+      copies = copies.filter(copy => copy.id !== id)
+      message = 'Local copy moved to the trash. The cloud file was kept.'
+      await refresh()
+    } catch (err) { error = getErrorMessage(err); await refresh() }
+    finally { uploading = false; discarding = null }
   }
 
   const cancelActiveUpload = () => {
@@ -184,43 +203,43 @@
   const openCopy = async (copy: CloudWorkingCopy, folder = false) => {
     error = ''
     try {
-      await invoke('open_entry', { path: folder ? copy.localPath.replace(/[/\\][^/\\]+$/, '') : copy.localPath })
+      await invoke('open_entry', { path: folder ? parentPath(copy.localPath) : copy.localPath })
     } catch (err) { error = getErrorMessage(err) }
   }
 </script>
 
 {#if showTrigger}<button type="button" class="secondary" on:click={show}>Working copies…</button>{/if}
-<ModalShell {open} title="Cloud working copies" onClose={() => { if (!uploading && !cleanupIds.length) open = false }} closeOnEscape={!uploading && !cleanupIds.length} closeOnOverlay={!uploading && !cleanupIds.length} modalWidth="760px">
+<ModalShell {open} title="Cloud working copies" onClose={() => { if (!uploading && !confirming) open = false }} closeOnEscape={!uploading && !confirming} closeOnOverlay={!uploading && !confirming} modalWidth="760px">
   <p>Newly opened cloud files save changes back to the original automatically after the editor finishes saving.
     Keep Browsey running and wait for “Saved to cloud” before closing it.</p>
   <p>Conflicts stop automatic saving and keep your local edits. Earlier working copies stay manual until you choose otherwise.
     Local copies survive restart and cache clearing. Pause automatic saving before editing if you want to upload only a new file.</p>
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
-  {#if message}<p role="status">{message}</p>{/if}
+  {#if error}<p class="error" role="alert">{visibleText(error)}</p>{/if}
+  {#if message}<p role="status">{visibleText(message)}</p>{/if}
   <p class="storage" role="status">Local storage: {storageIncomplete ? 'at least ' : ''}{formatSize(storageBytes)} of file contents.
     Removed copies go to the trash; empty the trash separately to reclaim disk space.</p>
   {#if retainedEntries}<p>{retainedEntries} staging or recovery {retainedEntries === 1 ? 'entry is' : 'entries are'} also included and kept. Use “Show storage folder” to inspect them.</p>{/if}
   {#if cleanupSkipped.length}
-    <div role="alert"><p>These copies were kept:</p><ul>{#each cleanupSkipped as row}<li>{row.sourcePath}: {row.reason}</li>{/each}</ul></div>
+    <div role="alert"><p>These copies were kept:</p><ul>{#each cleanupSkipped as row}<li>{visibleText(`${row.sourcePath}: ${row.reason}`)}</li>{/each}</ul></div>
   {/if}
   <div class="copies" aria-busy={loading}>
     {#each copies as copy (copy.id)}
       <section>
         <div class="copy-heading">
           <div class="copy-details">
-            <div class="source">{copy.sourcePath}</div>
+            <div class="source">{visibleText(copy.sourcePath)}</div>
             <small>{copy.dirty ? 'Locally modified' : 'Unchanged'} · {formatSize(copy.storageBytes)} · {new Date(copy.createdAt * 1000).toLocaleString()}</small>
             <div class="save-state" role="status">{cloudSaveLabel(copy.saveStatus)}</div>
           </div>
           <div class="copy-actions">
-            <ComboBox options={copyOptions(copy)} value="" placeholder="Actions…" ariaLabel={`Actions for ${copy.sourcePath}`}
-              resetOnSelect fixedDropdown disabled={loading || uploading || cleanupIds.length > 0}
+            <ComboBox options={copyOptions(copy)} value="" placeholder="Actions…" ariaLabel={`Actions for ${visibleText(copy.sourcePath)}`}
+              resetOnSelect fixedDropdown disabled={loading || uploading || confirming}
               on:change={event => runCopyAction(copy, event.detail)} />
           </div>
         </div>
         {#if copy.saveMessage}<p>{copy.saveMessage}</p>{/if}
         {#if copy.cleanupBlockedReason}<small>Kept: {copy.cleanupBlockedReason}</small>{/if}
-        {#if copy.uploadedPath}<small>Last uploaded: {copy.uploadedPath}</small>{/if}
+        {#if copy.uploadedPath}<small>Last uploaded: {visibleText(copy.uploadedPath)}</small>{/if}
       </section>
     {:else}
       <p>{loading ? 'Loading…' : 'No working copies yet.'}</p>
@@ -229,13 +248,13 @@
   <div slot="actions" class="footer">
     <div class="storage-actions">
       <ComboBox options={storageOptions} value="" placeholder="Storage actions…" ariaLabel="Storage actions"
-        resetOnSelect fixedDropdown disabled={loading || uploading || cleanupIds.length > 0}
+        resetOnSelect fixedDropdown disabled={loading || uploading || confirming}
         on:change={event => runStorageAction(event.detail)} />
     </div>
     {#if uploading && activeEvent}
       <button type="button" class="secondary" disabled={cancelling} on:click={cancelActiveUpload}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
     {:else}
-      <button type="button" class="secondary" disabled={uploading || cleanupIds.length > 0} on:click={() => { open = false }}>Close</button>
+      <button type="button" class="secondary" disabled={uploading || confirming} on:click={() => { open = false }}>Close</button>
     {/if}
   </div>
 </ModalShell>
@@ -243,6 +262,10 @@
   message={`Close these files in your editor before continuing: ${cleanupDescription}. Browsey will recheck each copy and move only unchanged copies without save problems to the trash. Cloud files are kept.`}
   confirmLabel="Files closed — move to trash" danger busy={uploading}
   onConfirm={() => void cleanup()} onCancel={() => { cleanupIds = [] }} />
+<ConfirmActionModal open={discarding !== null} title="Discard local copy?"
+  message={`Close this file in your editor before continuing: ${discarding?.sourcePath ?? ''}. Edits that were not saved to the cloud are not uploaded. The local copy moves to the trash, and the cloud file is kept.`}
+  confirmLabel="Discard local copy" danger busy={uploading}
+  onConfirm={() => void discard()} onCancel={() => { discarding = null }} />
 
 <style>
   p { line-height: 1.5; }

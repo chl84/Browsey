@@ -53,6 +53,15 @@ pub(crate) fn cloud_trash_policy_args(kind: CloudProviderKind) -> Option<&'stati
     }
 }
 
+/// `cloud_trash_policy_args` for one RC call, as an rclone connection string option.
+pub(crate) fn cloud_trash_connection_option(kind: CloudProviderKind) -> Option<&'static str> {
+    match kind {
+        CloudProviderKind::Onedrive => Some("hard_delete=false"),
+        CloudProviderKind::Gdrive => Some("use_trash=true"),
+        CloudProviderKind::Nextcloud => None,
+    }
+}
+
 /// Retry backoff windows used when `mkdir` reports transient `destination_exists`.
 ///
 /// This remains provider-tunable through the hook signature even when values are shared.

@@ -12,6 +12,8 @@ pub(crate) struct ScanControl<'a> {
     pub(crate) cancel: Option<&'a AtomicBool>,
     pub(crate) max_bytes: u64,
     pub(crate) password: Option<&'a str>,
+    /// Shown while a compressed archive is read to find out what it holds.
+    pub(crate) progress: Option<&'a super::ProgressEmitter>,
 }
 
 impl Default for ScanControl<'_> {
@@ -20,6 +22,7 @@ impl Default for ScanControl<'_> {
             cancel: None,
             max_bytes: EXTRACT_TOTAL_BYTES_CAP,
             password: None,
+            progress: None,
         }
     }
 }

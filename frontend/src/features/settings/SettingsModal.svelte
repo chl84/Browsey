@@ -112,6 +112,7 @@
   let lastAppliedCloudEnabledValue = DEFAULT_SETTINGS.cloudEnabled
   let lastAppliedRclonePathValue = DEFAULT_SETTINGS.rclonePath
   let wasOpen = false
+  let destroyed = false
 
   const patchSettings = (patch: Partial<Settings>) => {
     settings = { ...settings, ...patch }
@@ -146,7 +147,7 @@
   const rclonePathBlurRefresh = createDebouncedAsyncRunner(async (value: string) => {
     await onChangeRclonePath(value)
     lastAppliedRclonePathValue = value
-    await refreshCloudSetupStatus()
+    if (open && !destroyed) void refreshCloudSetupStatus()
   })
 
   const handleRclonePathBlur = (value: string) => {
@@ -154,10 +155,10 @@
   }
 
   const handleCloudEnabledChange = async (value: boolean) => {
+    if (!value) await rclonePathBlurRefresh.flush()
     await onToggleCloudEnabled(value)
     lastAppliedCloudEnabledValue = value
     if (!value) {
-      rclonePathBlurRefresh.cancel()
       cloudSetupStatusBusy = false
       cloudSetupStatusError = ''
       cloudProbeBusy = false
@@ -227,6 +228,7 @@
     shortcutCaptureBusy,
     shortcutCaptureError,
     beginShortcutCapture,
+    cancelShortcutCapture,
     handleWindowKeydown,
     buildFilterModel,
   } = createSettingsModalViewModel({
@@ -345,7 +347,7 @@
     if (open && !wasOpen) {
       void refreshCloudSetupStatus()
     } else if (!open && wasOpen) {
-      rclonePathBlurRefresh.cancel()
+      void rclonePathBlurRefresh.flush()
     }
     wasOpen = open
   }
@@ -380,7 +382,8 @@
     }
     window.addEventListener('keydown', listener, { capture: true })
     return () => {
-      rclonePathBlurRefresh.cancel()
+      destroyed = true
+      void rclonePathBlurRefresh.flush()
       window.removeEventListener('keydown', listener, { capture: true } as any)
     }
   })
@@ -402,6 +405,7 @@
         <TextField
           className="settings-filter"
           type="search"
+          aria-label="Filter settings"
           placeholder="Filter settings"
           bind:value={$filter}
         />
@@ -486,6 +490,7 @@
           shortcutCaptureBusy={$shortcutCaptureBusy}
           shortcutCaptureError={$shortcutCaptureError}
           onBeginShortcutCapture={beginShortcutCapture}
+          onCancelShortcutCapture={cancelShortcutCapture}
         />
 
         <PerformanceSection
@@ -574,7 +579,7 @@
     message={$restoreDefaultsDialogMessage}
     confirmLabel={restoreDefaultsCopy.confirmLabel}
     cancelLabel="Cancel"
-    danger={false}
+    danger={true}
     busy={$restoreDefaultsBusy}
     onConfirm={() => void handleConfirmRestoreDefaults()}
     onCancel={cancelRestoreDefaults}

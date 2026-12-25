@@ -54,9 +54,10 @@
   {/if}
 
   {#if showFfmpegPathRow}
-    <div class="form-label">FFmpeg path</div>
+    <label class="form-label" for="settings-ffmpeg-path">FFmpeg path</label>
     <div class="form-control">
       <input
+        id="settings-ffmpeg-path"
         type="text"
         value={settings.ffmpegPath}
         placeholder="auto-detect if empty"
@@ -71,9 +72,10 @@
   {/if}
 
   {#if showThumbCacheRow}
-    <div class="form-label">Cache size</div>
+    <label class="form-label" for="settings-thumb-cache">Cache size</label>
     <div class="form-control">
       <Slider
+        id="settings-thumb-cache"
         min="50"
         max="1000"
         step="50"

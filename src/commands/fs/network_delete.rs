@@ -1,7 +1,65 @@
 //! Linux remote deletion never downloads contents into local undo storage.
 use super::error::{map_api_result, FsError, FsErrorCode, FsResult};
 use crate::errors::api_error::ApiResult;
+#[cfg(not(target_os = "windows"))]
+use crate::fs_utils::mounts::{mounted_filesystems, MountEntry};
 use std::path::{Component, Path};
+
+/// The mount table as one operation found it, so a large selection reads it only once.
+#[cfg(not(target_os = "windows"))]
+pub(super) struct MountTable(Vec<MountEntry>);
+
+#[cfg(not(target_os = "windows"))]
+impl MountTable {
+    pub(super) fn read() -> FsResult<Self> {
+        mounted_filesystems().map(Self).map_err(|error| {
+            FsError::from_io_error(
+                FsErrorCode::TaskFailed,
+                "the list of mounted drives cannot be read",
+                error,
+            )
+        })
+    }
+
+    fn holding(&self, path: &Path) -> Option<&MountEntry> {
+        // Of two mounts at one place, the last is on top.
+        self.0
+            .iter()
+            .filter(|mount| path.starts_with(&mount.mount_point))
+            .max_by_key(|mount| mount.mount_point.components().count())
+    }
+
+    /// The top folder of the filesystem that holds `path`.
+    pub(super) fn top_of(&self, path: &Path) -> Option<&Path> {
+        self.holding(path).map(|mount| mount.mount_point.as_path())
+    }
+
+    /// Whether `path` is on a mount that may stop answering.
+    pub(super) fn may_block(&self, path: &Path) -> bool {
+        self.holding(path).is_some_and(MountEntry::may_block)
+    }
+
+    /// Renaming a folder takes along what is mounted inside it, and deleting the folder
+    /// would empty that filesystem too. Refuses both and says what is mounted where.
+    pub(super) fn refuse_mounts_in(&self, path: &Path) -> FsResult<()> {
+        let inside = |mount: &&MountEntry| mount.mount_point.starts_with(path);
+        let Some(mount) = self.0.iter().find(inside) else {
+            return Ok(());
+        };
+        let place = if mount.mount_point == path {
+            "it is the top folder of a mounted filesystem".to_owned()
+        } else {
+            format!(
+                "another filesystem is mounted inside it at {}",
+                mount.mount_point.display()
+            )
+        };
+        Err(FsError::new(
+            FsErrorCode::InvalidInput,
+            format!("{place} ({}). Unmount it first", mount.fs_type),
+        ))
+    }
+}
 
 fn validate_path(path: &Path) -> FsResult<()> {
     if !path.is_absolute()
@@ -126,11 +184,13 @@ pub async fn can_trash_paths(paths: Vec<String>) -> ApiResult<bool> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn network_delete_entries(
     app: tauri::AppHandle,
     paths: Vec<String>,
     trash: bool,
     confirmed: bool,
+    without_undo: Option<bool>,
     progress_event: Option<String>,
     cancel: tauri::State<'_, super::CancelState>,
     undo: tauri::State<'_, super::UndoState>,
@@ -142,7 +202,18 @@ pub async fn network_delete_entries(
         map_api_result(
             async {
                 tauri::async_runtime::spawn_blocking(move || {
-                    linux::execute(app, paths, trash, confirmed, progress_event, cancel, undo)
+                    let _mutation = crate::tasks::mutations::begin(if trash {
+                        "Moving files to trash"
+                    } else {
+                        "Deleting files"
+                    });
+                    let request = linux::Request {
+                        paths,
+                        trash,
+                        confirmed,
+                        without_undo: without_undo.unwrap_or(false),
+                    };
+                    linux::execute(app, request, progress_event, cancel, undo)
                 })
                 .await
                 .map_err(|_| {
@@ -154,11 +225,69 @@ pub async fn network_delete_entries(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (app, paths, trash, confirmed, progress_event, cancel, undo);
+        let _ = (
+            app,
+            paths,
+            trash,
+            confirmed,
+            without_undo,
+            progress_event,
+            cancel,
+            undo,
+        );
         map_api_result(Err(FsError::new(
             FsErrorCode::DeleteFailed,
             "Native network deletion is only available on Linux.",
         )))
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod mount_tests {
+    use super::*;
+
+    fn table() -> MountTable {
+        let mount = |top: &str, fs_type: &str| MountEntry {
+            mount_point: top.into(),
+            fs_type: fs_type.into(),
+            source: "source".into(),
+        };
+        MountTable(vec![
+            mount("/", "btrfs"),
+            mount("/home", "btrfs"),
+            mount("/home/u/projects/server", "fuse.sshfs"),
+        ])
+    }
+
+    #[test]
+    fn folders_with_a_mount_inside_are_refused_by_name() {
+        let refusal = |path: &str| table().refuse_mounts_in(Path::new(path)).err();
+        let error = refusal("/home/u/projects").unwrap().to_string();
+        assert!(
+            error.contains("/home/u/projects/server (fuse.sshfs)"),
+            "{error}"
+        );
+        let error = refusal("/home/u/projects/server").unwrap().to_string();
+        assert!(
+            error.contains("top folder of a mounted filesystem"),
+            "{error}"
+        );
+        for path in [
+            "/home/u/proj",
+            "/home/u/projects/server/file",
+            "/home/u/other",
+        ] {
+            assert!(refusal(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_belongs_to_the_innermost_mount() {
+        let table = table();
+        assert_eq!(table.top_of(Path::new("/homework")), Some(Path::new("/")));
+        assert_eq!(table.top_of(Path::new("/home/u")), Some(Path::new("/home")));
+        assert!(!table.may_block(Path::new("/home/u/projects")));
+        assert!(table.may_block(Path::new("/home/u/projects/server/file")));
     }
 }
 
@@ -335,6 +464,57 @@ mod linux {
         Local(std::path::PathBuf),
     }
 
+    /// Deletes for good. The local items come first, as one step that is taken back when it
+    /// fails, so nothing is gone yet when one of them turns out not to fit in undo storage.
+    fn delete_all(
+        targets: Vec<Target>,
+        confirmed: bool,
+        without_undo: bool,
+        undo: &super::super::UndoState,
+        cancel: &gio::Cancellable,
+        mut progress: impl FnMut(u64, bool),
+    ) -> FsResult<()> {
+        if !confirmed {
+            return Err(confirmation_required());
+        }
+        let mut local = Vec::new();
+        let mut remote = Vec::new();
+        for target in targets {
+            match target {
+                Target::Local(path) => local.push(path.to_string_lossy().into_owned()),
+                target => remote.push(target),
+            }
+        }
+        let before = local.len();
+        if before > 0 {
+            super::super::delete_ops::delete_local_items(
+                local,
+                undo.clone(),
+                without_undo,
+                || cancel.is_cancelled(),
+                |done| progress(done, false),
+            )
+            .map_err(|error| match error.code() {
+                FsErrorCode::UndoConfirmationRequired | FsErrorCode::Cancelled => error,
+                code => {
+                    let reason = error.to_string();
+                    let reason = reason.trim_end_matches('.');
+                    FsError::new(
+                        code,
+                        format!("{reason}. Nothing was deleted on the server or device."),
+                    )
+                }
+            })?;
+        }
+        let backend = GioBackend {
+            targets: &remote,
+            cancel,
+            undo,
+        };
+        let abort = || cancel.is_cancelled();
+        run(&backend, before, remote.len(), false, true, abort, progress)
+    }
+
     struct GioBackend<'a> {
         targets: &'a [Target],
         cancel: &'a gio::Cancellable,
@@ -357,6 +537,7 @@ mod linux {
                         path.to_str().ok_or_else(|| {
                             FsError::new(FsErrorCode::InvalidPath, "Invalid local path encoding.")
                         })?,
+                        &mut || self.cancel.is_cancelled(),
                     )?;
                     let _ = self.undo.record_applied(action);
                     Ok(())
@@ -366,19 +547,19 @@ mod linux {
         fn delete(&self, index: usize) -> FsResult<()> {
             match &self.targets[index] {
                 Target::Remote(file) => delete_tree(file, self.cancel),
-                Target::Local(path) => {
-                    let _backup_operation =
-                        crate::undo::backup_operation().map_err(FsError::from)?;
-                    let action = super::super::delete_ops::delete_with_backup(path)?;
-                    let _ = self.undo.record_applied(action);
-                    Ok(())
-                }
+                // `delete_all` has taken care of these, and the local trash takes the rest.
+                Target::Local(_) => Err(FsError::new(
+                    FsErrorCode::DeleteFailed,
+                    "Local items are not deleted together with server items.",
+                )),
             }
         }
     }
 
+    /// `before` items of the same request are finished already.
     fn run(
         backend: &impl Backend,
+        before: usize,
         count: usize,
         trash: bool,
         confirmed: bool,
@@ -404,7 +585,7 @@ mod linux {
             }
             trashable.push(supported);
         }
-        let mut done = 0;
+        let mut done = before as u64;
         let result = (|| {
             for (index, supported) in trashable.into_iter().enumerate() {
                 if abort() {
@@ -427,8 +608,14 @@ mod linux {
         progress(done, true);
         result.map_err(|error: FsError| {
             // Confirmation-required is only safe before any mutation. A mount
-            // changing mid-batch must not invite retrying the complete batch.
-            let code = if error.code() == FsErrorCode::NetworkConfirmationRequired { FsErrorCode::DeleteFailed } else { error.code() };
+            // changing mid-batch, or a local item that cannot be kept for undo,
+            // must not invite retrying the complete batch.
+            let code = match error.code() {
+                FsErrorCode::NetworkConfirmationRequired
+                | FsErrorCode::UndoConfirmationRequired => FsErrorCode::DeleteFailed,
+                code => code,
+            };
+            let count = before + count;
             FsError::new(code, format!("{error} {done} of {count} items completed; the current item may be partially affected. Completed network operations cannot be rolled back by Browsey. Refresh before retrying."))
         })
     }
@@ -446,15 +633,28 @@ mod linux {
         }
     }
 
+    pub(super) struct Request {
+        pub paths: Vec<String>,
+        pub trash: bool,
+        /// The user accepted direct deletion on a server or device.
+        pub confirmed: bool,
+        /// The user accepted deletion of local items that cannot be kept for undo.
+        pub without_undo: bool,
+    }
+
     pub(super) fn execute(
         app: tauri::AppHandle,
-        paths: Vec<String>,
-        trash: bool,
-        confirmed: bool,
+        request: Request,
         event: Option<String>,
         cancel_state: super::super::CancelState,
         undo: super::super::UndoState,
     ) -> FsResult<()> {
+        let Request {
+            paths,
+            trash,
+            confirmed,
+            without_undo,
+        } = request;
         if paths.is_empty() {
             return Ok(());
         }
@@ -491,6 +691,7 @@ mod linux {
             done,
             thread: Some(thread),
         };
+        let mounts = MountTable::read()?;
         let mut targets = Vec::with_capacity(paths.len());
         for raw in &paths {
             let path = Path::new(raw);
@@ -502,6 +703,12 @@ mod linux {
                 crate::fs_utils::check_no_symlink_components(&path).map_err(FsError::from)?;
                 targets.push(Target::Local(path));
             }
+            mounts.refuse_mounts_in(path).map_err(|error| {
+                FsError::new(
+                    error.code(),
+                    format!("Cannot remove {}: {error}", path.display()),
+                )
+            })?;
         }
         if !targets
             .iter()
@@ -512,37 +719,34 @@ mod linux {
                 "No network targets in this request.",
             ));
         }
-        let backend = GioBackend {
-            targets: &targets,
-            cancel: &cancel,
-            undo: &undo,
-        };
         let mut last_emit = Instant::now();
-        let result = run(
-            &backend,
-            targets.len(),
-            trash,
-            confirmed,
-            || cancel.is_cancelled(),
-            |items, finished| {
-                if let Some(event) = &event {
-                    let now = Instant::now();
-                    if !finished && now.duration_since(last_emit) < Duration::from_millis(100) {
-                        return;
-                    }
-                    last_emit = now;
-                    crate::runtime_lifecycle::emit_if_running(
-                        &app,
-                        event,
-                        super::super::DeleteProgressPayload {
-                            items,
-                            total: targets.len() as u64,
-                            finished,
-                        },
-                    );
+        let total = targets.len() as u64;
+        let progress = |items: u64, finished: bool| {
+            if let Some(event) = &event {
+                let now = Instant::now();
+                if !finished && now.duration_since(last_emit) < Duration::from_millis(100) {
+                    return;
                 }
-            },
-        );
+                last_emit = now;
+                let payload = super::super::DeleteProgressPayload {
+                    items,
+                    total,
+                    finished,
+                };
+                crate::runtime_lifecycle::emit_if_running(&app, event, payload);
+            }
+        };
+        let result = if trash {
+            let backend = GioBackend {
+                targets: &targets,
+                cancel: &cancel,
+                undo: &undo,
+            };
+            let abort = || cancel.is_cancelled();
+            run(&backend, 0, targets.len(), true, confirmed, abort, progress)
+        } else {
+            delete_all(targets, confirmed, without_undo, &undo, &cancel, progress)
+        };
         if trash {
             crate::runtime_lifecycle::emit_if_running(&app, "trash-changed", ());
         }
@@ -614,14 +818,14 @@ mod linux {
                 fail_trash: false,
             };
             assert_eq!(
-                run(&backend, 2, true, false, || false, |_, _| {})
+                run(&backend, 0, 2, true, false, || false, |_, _| {})
                     .unwrap_err()
                     .code(),
                 FsErrorCode::NetworkConfirmationRequired
             );
-            assert!(run(&backend, 2, false, false, || false, |_, _| {}).is_err());
+            assert!(run(&backend, 0, 2, false, false, || false, |_, _| {}).is_err());
             assert!(backend.operations.borrow().is_empty());
-            run(&backend, 2, true, true, || false, |_, _| {}).unwrap();
+            run(&backend, 0, 2, true, true, || false, |_, _| {}).unwrap();
             assert_eq!(*backend.operations.borrow(), vec![(0, true), (1, false)]);
         }
         #[test]
@@ -631,7 +835,7 @@ mod linux {
                 operations: RefCell::new(vec![]),
                 fail_trash: true,
             };
-            assert!(run(&backend, 1, true, true, || false, |_, _| {}).is_err());
+            assert!(run(&backend, 0, 1, true, true, || false, |_, _| {}).is_err());
             assert!(backend.operations.borrow().is_empty());
         }
         #[test]
@@ -643,6 +847,7 @@ mod linux {
             };
             let error = run(
                 &backend,
+                0,
                 2,
                 true,
                 false,
@@ -694,34 +899,82 @@ mod linux {
             let remote = fixture.join("remote-test-surrogate");
             std::fs::write(&local, b"local undo").unwrap();
             std::fs::write(&remote, b"remote surrogate").unwrap();
-            let targets = vec![
-                Target::Local(local.clone()),
-                Target::Remote(gio::File::for_path(&remote)),
-            ];
+            let targets = |remote_first: bool| {
+                let mut targets = vec![
+                    Target::Local(local.clone()),
+                    Target::Remote(gio::File::for_path(&remote)),
+                ];
+                if remote_first {
+                    targets.reverse();
+                }
+                targets
+            };
             let undo = super::super::super::UndoState::default();
             let cancel = gio::Cancellable::new();
-            let backend = GioBackend {
-                targets: &targets,
-                cancel: &cancel,
-                undo: &undo,
-            };
+            let error =
+                delete_all(targets(false), false, false, &undo, &cancel, |_, _| {}).unwrap_err();
+            assert_eq!(error.code(), FsErrorCode::NetworkConfirmationRequired);
+            assert!(local.exists() && remote.exists());
             let progress = RefCell::new(Vec::new());
-            run(
-                &backend,
-                2,
-                false,
+            delete_all(
+                targets(true),
                 true,
-                || false,
+                false,
+                &undo,
+                &cancel,
                 |done, finished| progress.borrow_mut().push((done, finished)),
             )
             .unwrap();
             assert!(!local.exists() && !remote.exists());
-            assert_eq!(*progress.borrow(), vec![(1, false), (2, false), (2, true)]);
+            // The local part reports each item and its own end.
+            assert_eq!(
+                *progress.borrow(),
+                vec![(1, false), (1, false), (2, false), (2, true)]
+            );
             undo.undo().unwrap();
             assert_eq!(std::fs::read(&local).unwrap(), b"local undo");
             assert!(!remote.exists());
             assert!(!undo.clone_inner().lock().unwrap().can_undo());
             std::fs::remove_dir_all(fixture).unwrap();
+        }
+
+        #[test]
+        fn a_local_item_without_room_for_undo_asks_before_anything_is_gone() {
+            let fixture = fixture();
+            let remote = fixture.join("remote-test-surrogate");
+            let small = fixture.join("small");
+            // On another filesystem than undo storage, and far too large for it. It is sparse,
+            // so it takes no room here.
+            let big = Path::new("/dev/shm").join(fixture.file_name().unwrap());
+            for path in [&remote, &small] {
+                std::fs::write(path, b"kept").unwrap();
+            }
+            std::fs::File::create(&big)
+                .and_then(|file| file.set_len(1 << 42))
+                .unwrap();
+            let targets = || {
+                vec![
+                    Target::Remote(gio::File::for_path(&remote)),
+                    Target::Local(small.clone()),
+                    Target::Local(big.clone()),
+                ]
+            };
+            let undo = super::super::super::UndoState::default();
+            let cancel = gio::Cancellable::new();
+            let asked = delete_all(targets(), true, false, &undo, &cancel, |_, _| {});
+            let kept = remote.exists() && small.exists() && big.exists();
+            let agreed = delete_all(targets(), true, true, &undo, &cancel, |_, _| {});
+            let left = [&remote, &small, &big].map(|path| path.exists());
+            let _ = std::fs::remove_file(&big);
+            std::fs::remove_dir_all(fixture).unwrap();
+            assert_eq!(
+                asked.unwrap_err().code(),
+                FsErrorCode::UndoConfirmationRequired
+            );
+            assert!(kept, "nothing may be gone when the question is asked");
+            agreed.unwrap();
+            assert_eq!(left, [false; 3]);
+            assert!(!undo.clone_inner().lock().unwrap().can_undo());
         }
 
         #[test]
@@ -850,7 +1103,7 @@ mod linux {
                 FsErrorCode::NetworkConfirmationRequired
             );
             assert_eq!(
-                run(&backend, 2, false, false, || false, |_, _| {})
+                run(&backend, 0, 2, false, false, || false, |_, _| {})
                     .unwrap_err()
                     .code(),
                 FsErrorCode::NetworkConfirmationRequired
@@ -858,14 +1111,14 @@ mod linux {
             let trash_supported = backend.can_trash(0).unwrap();
             if !trash_supported {
                 assert_eq!(
-                    run(&backend, 2, true, false, || false, |_, _| {})
+                    run(&backend, 0, 2, true, false, || false, |_, _| {})
                         .unwrap_err()
                         .code(),
                     FsErrorCode::NetworkConfirmationRequired
                 );
             }
             assert_eq!(
-                run(&backend, 2, false, true, || true, |_, _| {})
+                run(&backend, 0, 2, false, true, || true, |_, _| {})
                     .unwrap_err()
                     .code(),
                 FsErrorCode::Cancelled
@@ -877,6 +1130,7 @@ mod linux {
             // trash outside the approved test directory.
             run(
                 &backend,
+                0,
                 2,
                 false,
                 true,

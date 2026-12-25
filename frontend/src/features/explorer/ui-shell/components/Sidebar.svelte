@@ -77,7 +77,8 @@ import type { Partition } from '../../model/types'
     transition:
       max-width 600ms cubic-bezier(0.4, 0.0, 0.2, 1),
       padding 600ms cubic-bezier(0.4, 0.0, 0.2, 1),
-      border-right-width 600ms cubic-bezier(0.4, 0.0, 0.2, 1);
+      border-right-width 600ms cubic-bezier(0.4, 0.0, 0.2, 1),
+      visibility 600ms;
   }
 
   .sidebar::-webkit-scrollbar {
@@ -90,6 +91,8 @@ import type { Partition } from '../../model/types'
     padding-right: 0;
     border-right-width: 0;
     pointer-events: none;
+    /* Out of reach of Tab too, or the focus would disappear into it. */
+    visibility: hidden;
   }
 
   .drag-top {

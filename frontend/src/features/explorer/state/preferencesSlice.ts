@@ -117,19 +117,21 @@ export const createPreferenceSlice = (
   } = stores
   const { clearFacetCache, refreshForSort } = options
 
+  // The list can already be in this order after a click on a column header. That
+  // changes only the current order, so the preference is stored either way.
   const setSortFieldPref = async (field: DefaultSortField) => {
-    if (get(sortField) === field) return
-    sortField.set(field)
     sortFieldPref.set(field)
     void storeSortField(field)
+    if (get(sortField) === field) return
+    sortField.set(field)
     await refreshForSort()
   }
 
   const setSortDirectionPref = async (dir: SortDirection) => {
-    if (get(sortDirection) === dir) return
-    sortDirection.set(dir)
     sortDirectionPref.set(dir)
     void storeSortDirection(dir)
+    if (get(sortDirection) === dir) return
+    sortDirection.set(dir)
     await refreshForSort()
   }
 

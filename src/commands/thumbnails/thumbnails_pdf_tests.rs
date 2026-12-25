@@ -1,4 +1,4 @@
-use super::render_pdf_thumbnail;
+use super::{Control, ThumbnailResult};
 use crate::metadata::providers::pdf::collect;
 use crate::pdfium_runtime::pdfium;
 use image::GenericImageView;
@@ -8,6 +8,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn resources() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("resources")
+}
+
+fn render_pdf_thumbnail(
+    path: &Path,
+    cache_path: &Path,
+    max_dim: u32,
+    resource_dir: Option<&Path>,
+) -> ThumbnailResult<(u32, u32)> {
+    let control = Control::new(Default::default(), std::time::Duration::from_secs(30));
+    super::render_pdf_thumbnail(path, cache_path, max_dim, resource_dir, &control)
 }
 
 struct Fixture(PathBuf);
@@ -224,4 +234,50 @@ fn pdfium_parallel_thumbnails_and_metadata_share_one_runtime() {
             });
         }
     });
+}
+
+fn nested_forms_pdf(levels: usize) -> Vec<u8> {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> >> >>".to_string(),
+        "<< /Length 5 >>\nstream\n/F Do\nendstream".to_string(),
+    ];
+    for level in 1..=levels {
+        let (resources, body) = if level == levels {
+            ("<< >>".to_string(), "0 0 5 5 re f")
+        } else {
+            (
+                format!("<< /XObject << /F {} 0 R >> >>", level + 5),
+                "/F Do /F Do",
+            )
+        };
+        objects.push(format!("<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources {resources} /Length {} >>\nstream\n{body}\nendstream", body.len()));
+    }
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for (index, object) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", bytes.len()));
+        bytes.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let start = bytes.len();
+    bytes.extend_from_slice(
+        format!(
+            "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    bytes
+}
+
+#[test]
+fn pdf_rendering_honours_the_thumbnail_deadline() {
+    use crate::commands::thumbnails::{control::Control, generate_thumbnail};
+    let fixture = Fixture::new();
+    let path = fixture.0.join("nested.pdf");
+    fs::write(&path, nested_forms_pdf(19)).unwrap();
+    let control = Control::new(Default::default(), std::time::Duration::from_millis(300));
+    let output = fixture.0.join("nested.png");
+    assert!(generate_thumbnail(&path, &output, 96, Some(&resources()), None, &control).is_err());
 }

@@ -2,7 +2,11 @@
   import { iconPath as assetIconPath } from '../utils'
   import { iconPath as iconPathById } from '../helpers/icons'
   import BrowseyIcon from '@/shared/icons/BrowseyIcon.svelte'
+  import { tooltip } from '@/shared/ui/tooltip'
+  import { visibleText } from '@/shared/ui/visibleText'
   import { fullNameTooltip } from '../helpers/fullNameTooltip'
+  import EntryFolder from './EntryFolder.svelte'
+  import { entryLocation, entryNameParts } from './entryLabels'
   import type { Entry } from '../model/types'
 
   const readOnlyIcon = assetIconPath('status/eye-svgrepo-com.svg')
@@ -13,7 +17,8 @@
   export let gridTemplate = ''
   export let hidden = false
   export let selected = false
-  export let displayName: (entry: Entry) => string = (e) => e.name
+  /** The folder to show beside the name, in views that collect items from several folders. */
+  export let folder: string | null = null
   export let formatSize: (size?: number | null) => string = () => ''
   export let formatItems: (count?: number | null) => string = () => ''
   export let onOpen: (entry: Entry) => void = () => {}
@@ -30,6 +35,13 @@
   export let dropAllowed = false
   export let cutting = false
   export let dragging = false
+
+  let stemEl: HTMLElement | null = null
+  $: name = entryNameParts(entry)
+  const fullName = () => {
+    if (folder !== null) return entryLocation(entry)
+    return stemEl && stemEl.scrollWidth > stemEl.clientWidth ? entry.name : ''
+  }
 </script>
 
 <button
@@ -45,6 +57,7 @@
   class:drop-target={dropActive}
   class:drop-blocked={dropActive && !dropAllowed}
   type="button"
+  aria-pressed={selected}
   draggable="true"
   on:keydown={(e) => {
     if (e.key === 'Enter') {
@@ -70,8 +83,8 @@
 >
   <div class="col-name">
     <BrowseyIcon className="icon" src={iconPathById(entry.iconId)} />
-    <span class="name">
-      {displayName(entry)}
+    <span class="name" use:tooltip={{ content: fullName, focusOwner: '.row' }}>
+      <span class="stem" bind:this={stemEl}>{name.stem}</span>{#if name.extension}<span class="extension">{name.extension}</span>{/if}
       {#if entry.readDenied}
         <span class="ro-icon" use:fullNameTooltip={'No read permission'}>
           <BrowseyIcon src={lockIcon} label="No read permission" />
@@ -83,6 +96,7 @@
         </span>
       {/if}
     </span>
+    {#if folder !== null}<EntryFolder path={folder} />{/if}
   </div>
   <div class="col-type">
     {entry.kind === 'dir'
@@ -90,7 +104,7 @@
       : entry.kind === 'link'
         ? 'Link'
         : entry.ext && entry.ext.length > 0
-          ? `.${entry.ext}`
+          ? `.${visibleText(entry.ext)}`
           : 'File'}
   </div>
   <div class="col-modified">
@@ -181,6 +195,11 @@
     box-shadow: none;
   }
 
+  /* The fill alone is hard to tell from other rows here. */
+  :global([data-high-contrast='true']) .row.selected {
+    border-color: var(--selection-border);
+  }
+
   .row.cut {
     opacity: 0.55;
   }
@@ -206,8 +225,9 @@
     box-shadow: none;
   }
 
+  /* Inside the row: the list clips what is drawn outside its first and last row. */
   .row:focus-visible {
-    outline: none;
+    outline-offset: calc(-1 * var(--focus-ring-width));
   }
 
   .col-name {
@@ -226,12 +246,26 @@
   }
 
   .name {
-    white-space: nowrap;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    white-space: pre;
+  }
+
+  .stem {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
+  }
+
+  .extension {
+    flex-shrink: 0;
+  }
+
+  /* The name gives way to the folder, but keeps the larger part of the column. */
+  .col-name :global(.folder) {
+    flex: 0 0 auto;
+    max-width: 45%;
   }
 
   .ro-icon {
@@ -239,11 +273,12 @@
     height: 18px;
     display: inline-block;
     flex-shrink: 0;
+    margin-left: 8px;
   }
 
   /* pull lock + eye closer together */
   .name .ro-icon + .ro-icon {
-    margin-left: -4px;
+    margin-left: 4px;
   }
 
   .col-type,

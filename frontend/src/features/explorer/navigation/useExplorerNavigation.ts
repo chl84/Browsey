@@ -1,4 +1,5 @@
 import { cloudLeafName } from '../cloudPaths'
+import { parentPath } from '../utils'
 import { tick } from 'svelte'
 import { get, type Readable, type Writable } from 'svelte/store'
 import { getErrorMessage } from '@/shared/lib/error'
@@ -23,6 +24,10 @@ type PendingNav = {
 }
 
 type PartitionTarget = { path: string | null; warning?: string | null; message?: string }
+
+// A folder on a mount that is gone may never answer, and must not hold up the
+// way out of it.
+const MAX_QUEUE_MS = 2_000
 
 type Deps = {
   current: Readable<string>
@@ -59,11 +64,16 @@ export const useExplorerNavigation = (deps: Deps) => {
   const isCloudPath = (path: string) => path.startsWith('rclone://')
 
   let pendingNav: PendingNav | null = null
+  let openingPath: string | undefined
   let navGeneration = 0
   const beginNavigation = () => {
     pendingNav = null
+    openingPath = undefined
     return ++navGeneration
   }
+  // Listing the same view again is no navigation and must not replace one.
+  const beginViewLoad = (recordHistory: boolean) =>
+    recordHistory ? beginNavigation() : navGeneration
 
   const viewFromPath = (value: string): CurrentView =>
     value === 'Recent'
@@ -168,19 +178,39 @@ export const useExplorerNavigation = (deps: Deps) => {
       deps.resetScrollPosition()
     }
     captureSelectionSnapshot()
+    openingPath = path
     await deps.loadRaw(path, opts)
+    if (generation === navGeneration) openingPath = undefined
     await finishNavigation(generation)
   }
 
   const loadDir = (path?: string, opts: LoadOpts = {}, navOpts: { resetScroll?: boolean } = {}) =>
     loadDirForRequest(beginNavigation(), path, opts, navOpts)
 
+  /** Opens the folder an item is in, with the item selected and in view. */
+  const openItemLocation = async (path: string) => {
+    const generation = beginNavigation()
+    deps.resetScrollPosition()
+    captureSelectionSnapshot()
+    await deps.loadRaw(parentPath(path))
+    if (generation !== navGeneration) return
+    const index = get(deps.filteredEntries).findIndex((entry) => entry.path === path)
+    if (index < 0) {
+      restoreSelectionForCurrent()
+    } else {
+      deps.selected.set(new Set([path]))
+      deps.anchorIndex.set(index)
+      deps.caretIndex.set(index)
+    }
+    await centerSelectionIfAny(generation)
+  }
+
   const loadRecent = async (
     recordHistory = true,
     applySort = false,
     navOpts: { resetScroll?: boolean } = {},
   ) => {
-    const generation = beginNavigation()
+    const generation = beginViewLoad(recordHistory)
     if (navOpts.resetScroll ?? true) {
       deps.resetScrollPosition()
     }
@@ -190,7 +220,7 @@ export const useExplorerNavigation = (deps: Deps) => {
   }
 
   const loadStarred = async (recordHistory = true, navOpts: { resetScroll?: boolean } = {}) => {
-    const generation = beginNavigation()
+    const generation = beginViewLoad(recordHistory)
     if (navOpts.resetScroll ?? true) {
       deps.resetScrollPosition()
     }
@@ -203,7 +233,7 @@ export const useExplorerNavigation = (deps: Deps) => {
     recordHistory = true,
     navOpts: { resetScroll?: boolean; forceRefresh?: boolean } = {},
   ) => {
-    const generation = beginNavigation()
+    const generation = beginViewLoad(recordHistory)
     if (navOpts.resetScroll ?? true) {
       deps.resetScrollPosition()
     }
@@ -213,7 +243,7 @@ export const useExplorerNavigation = (deps: Deps) => {
   }
 
   const loadTrash = async (recordHistory = true, navOpts: { resetScroll?: boolean } = {}) => {
-    const generation = beginNavigation()
+    const generation = beginViewLoad(recordHistory)
     if (navOpts.resetScroll ?? true) {
       deps.resetScrollPosition()
     }
@@ -259,21 +289,27 @@ export const useExplorerNavigation = (deps: Deps) => {
   const loadDirIfIdleForRequest = async (generation: number, path: string, opts: LoadOpts = {}) => {
     if (generation !== navGeneration) return
     if (get(deps.loading)) {
-      pendingNav = { path, opts, gen: generation }
+      const queued = { path, opts, gen: generation }
+      pendingNav = queued
+      setTimeout(() => {
+        if (pendingNav === queued) startPendingNavigation()
+      }, MAX_QUEUE_MS)
       return
     }
     await loadDirForRequest(generation, path, opts)
   }
 
   const loadDirIfIdle = (path: string, opts: LoadOpts = {}) => {
-    if (pendingNav?.path === path && pendingNav.gen === navGeneration) return Promise.resolve()
+    // Clicking a second time must not start a slow folder over.
+    if (get(deps.loading) && (pendingNav?.path ?? openingPath) === path) return Promise.resolve()
     return loadDirIfIdleForRequest(beginNavigation(), path, opts)
   }
 
   const resolvePartition = async (path: string): Promise<PartitionTarget> => {
     if (isUnmountedUsb(path)) {
       const mountedPath = await mountUsbVolume(path)
-      await deps.loadPartitions()
+      // The sidebar catches up by itself; an unreachable server can hold it up.
+      void deps.loadPartitions()
       return { path: mountedPath }
     }
     if (isCloudPath(path)) return { path }
@@ -283,7 +319,7 @@ export const useExplorerNavigation = (deps: Deps) => {
         return { path: null, warning: result.warning, message: 'Unsupported network protocol' }
       }
       if (result.kind === 'mountable') {
-        await deps.loadPartitions({ forceNetworkRefresh: true })
+        void deps.loadPartitions({ forceNetworkRefresh: true })
         return { path: result.mountedPath, warning: result.warning,
           message: result.mountedPath ? undefined : 'Mounted, but no mount path found' }
       }
@@ -406,15 +442,14 @@ export const useExplorerNavigation = (deps: Deps) => {
     }
   }
 
-  const flushPendingNavigation = () => {
-    if (get(deps.loading) || !pendingNav) return
-    if (pendingNav.gen === navGeneration) {
-      const next = pendingNav
-      pendingNav = null
-      void loadDirForRequest(next.gen, next.path, next.opts ?? {})
-      return
-    }
+  const startPendingNavigation = () => {
+    const next = pendingNav
     pendingNav = null
+    if (next?.gen === navGeneration) void loadDirForRequest(next.gen, next.path, next.opts ?? {})
+  }
+
+  const flushPendingNavigation = () => {
+    if (!get(deps.loading)) startPendingNavigation()
   }
 
   const dropPendingNavIfCurrent = () => {
@@ -426,6 +461,7 @@ export const useExplorerNavigation = (deps: Deps) => {
   return {
     viewFromPath,
     loadDir,
+    openItemLocation,
     loadRecent,
     loadStarred,
     loadNetwork,

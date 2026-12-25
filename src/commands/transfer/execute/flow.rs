@@ -19,6 +19,7 @@ pub(super) fn execute_mixed_entry_to_blocking_with_cli(
         dst,
         cloud_remote_for_error_mapping,
     } = pair;
+    preflight::check_source(cli, op, &src, &dst, cancel.as_deref())?;
     let invalidate_source = match (&src, op) {
         (LocalOrCloudArg::Cloud(path), MixedTransferOp::Move) => Some(path.clone()),
         _ => None,
@@ -31,7 +32,7 @@ pub(super) fn execute_mixed_entry_to_blocking_with_cli(
         LocalOrCloudArg::Local(path) => path.to_string_lossy().to_string(),
         LocalOrCloudArg::Cloud(path) => path.to_string(),
     };
-    execute_rclone_transfer(
+    let result = execute_rclone_transfer(
         RcloneTransferContext {
             cli,
             cloud_remote_for_error_mapping: cloud_remote_for_error_mapping.as_deref(),
@@ -42,12 +43,14 @@ pub(super) fn execute_mixed_entry_to_blocking_with_cli(
         src,
         dst,
         options,
-    )?;
+    );
+    // A transfer that failed or was cancelled can have changed the folder already.
     if let Some(path) = invalidate_target.as_ref() {
         cloud::invalidate_cloud_write_paths(std::slice::from_ref(path));
     } else if let Some(path) = invalidate_source.as_ref() {
         cloud::invalidate_cloud_write_paths(std::slice::from_ref(path));
     }
+    result?;
     Ok(out)
 }
 
@@ -62,6 +65,9 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
     let mut created = Vec::new();
     let result = match route {
         MixedTransferRoute::LocalToCloud { sources, dest_dir } => {
+            for src in &sources {
+                preflight::check_upload(src, Some(dest_dir.remote()), cancel.as_deref())?;
+            }
             let batch_source_count = sources.len();
             let progress_plan = if batch_source_count > 1 && progress.is_some() {
                 progress::build_local_to_cloud_batch_progress_plan(&sources)?
@@ -77,13 +83,12 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                     ));
                 }
                 let target = local_to_cloud_target_path(&dest_dir, &src)?;
-                if let Some(plan) = progress_plan.as_ref() {
+                let transferred = if let Some(plan) = progress_plan.as_ref() {
                     if !options.overwrite
                         && !options.prechecked
                         && mixed_target_exists(
                             cli,
                             &LocalOrCloudArg::Cloud(target.clone()),
-                            Some(dest_dir.remote()),
                             cancel.as_deref(),
                         )?
                     {
@@ -96,7 +101,6 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                         && mixed_target_exists(
                             cli,
                             &LocalOrCloudArg::Cloud(target.clone()),
-                            Some(dest_dir.remote()),
                             cancel.as_deref(),
                         )?
                         && transfer_source_is_directory(
@@ -123,8 +127,7 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                             file_size: plan.file_sizes[index],
                         },
                         options,
-                    )?;
-                    completed_bytes = completed_bytes.saturating_add(plan.file_sizes[index]);
+                    )
                 } else {
                     if let Some(progress) = &progress {
                         if let Some(app) = &progress.app {
@@ -150,14 +153,23 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                         LocalOrCloudArg::Local(src.clone()),
                         LocalOrCloudArg::Cloud(target.clone()),
                         options,
-                    )?;
-                }
+                    )
+                };
                 cloud::invalidate_cloud_write_paths(std::slice::from_ref(&target));
+                transferred?;
+                if let Some(plan) = progress_plan.as_ref() {
+                    completed_bytes = completed_bytes.saturating_add(plan.file_sizes[index]);
+                }
                 created.push(target.to_string());
             }
             Ok(())
         }
         MixedTransferRoute::CloudToLocal { sources, dest_dir } => {
+            if op == MixedTransferOp::Move {
+                for src in &sources {
+                    preflight::check_cloud_move(cli, src, cancel.as_deref())?;
+                }
+            }
             let batch_source_count = sources.len();
             let progress_plan = if batch_source_count > 1 && progress.is_some() {
                 progress::build_cloud_to_local_batch_progress_plan(cli, &sources)?
@@ -173,14 +185,13 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                     ));
                 }
                 let target = cloud_to_local_target_path(&dest_dir, &src)?;
-                if let Some(plan) = progress_plan.as_ref() {
-                    let effective_src = plan.resolved_sources.get(index).unwrap_or(&src);
+                let transferred = if let Some(plan) = progress_plan.as_ref() {
+                    let effective_src = &plan.resolved_sources[index];
                     if !options.overwrite
                         && !options.prechecked
                         && mixed_target_exists(
                             cli,
                             &LocalOrCloudArg::Local(target.clone()),
-                            Some(effective_src.remote()),
                             cancel.as_deref(),
                         )?
                     {
@@ -200,7 +211,7 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                     progress::execute_cloud_to_local_file_transfer_with_aggregate_progress(
                         cli,
                         op,
-                        effective_src,
+                        (effective_src, &plan.entries[index]),
                         &target,
                         progress::AggregateTransferProgress {
                             cancel: cancel.as_deref(),
@@ -210,8 +221,7 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                             file_size: plan.file_sizes[index],
                         },
                         options,
-                    )?;
-                    completed_bytes = completed_bytes.saturating_add(plan.file_sizes[index]);
+                    )
                 } else {
                     if let Some(progress) = &progress {
                         if let Some(app) = &progress.app {
@@ -237,10 +247,14 @@ pub(super) fn execute_mixed_entries_blocking_with_cli(
                         LocalOrCloudArg::Cloud(src.clone()),
                         LocalOrCloudArg::Local(target.clone()),
                         options,
-                    )?;
-                }
+                    )
+                };
                 if op == MixedTransferOp::Move {
                     cloud::invalidate_cloud_write_paths(std::slice::from_ref(&src));
+                }
+                transferred?;
+                if let Some(plan) = progress_plan.as_ref() {
+                    completed_bytes = completed_bytes.saturating_add(plan.file_sizes[index]);
                 }
                 created.push(target.to_string_lossy().to_string());
             }

@@ -6,7 +6,7 @@ const calls = (page: Page) => page.evaluate(() => (window as unknown as {
 
 const hoverWastebasket = async (page: Page, sourceName: string) => {
   const source = page.locator('.row, .card').filter({ has: page.getByText(sourceName, { exact: true }) }).first()
-  const wastebasket = page.getByRole('button', { name: 'Wastebasket', exact: true })
+  const wastebasket = page.getByRole('complementary').getByRole('button', { name: 'Wastebasket', exact: true })
   const bounds = await wastebasket.boundingBox()
   if (!bounds) throw new Error('Missing Wastebasket')
   const point = { clientX: bounds.x + bounds.width / 2, clientY: bounds.y + bounds.height / 2 }
@@ -92,7 +92,7 @@ for (const [remote, supported] of [['Google Disk', true], ['Onedrive', true], ['
 
 test('incoming native local files drop onto Wastebasket rather than a virtual paste directory', async ({ page }) => {
   await page.goto('/')
-  const target = page.getByRole('button', { name: 'Wastebasket', exact: true })
+  const target = page.getByRole('complementary').getByRole('button', { name: 'Wastebasket', exact: true })
   const bounds = await target.boundingBox()
   if (!bounds) throw new Error('Missing Wastebasket')
   await page.evaluate(bounds => {

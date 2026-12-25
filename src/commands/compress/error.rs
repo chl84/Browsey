@@ -140,6 +140,8 @@ impl From<crate::undo::UndoError> for CompressError {
             | UndoErrorCode::CrossDeviceMove
             | UndoErrorCode::AtomicRenameUnsupported
             | UndoErrorCode::SnapshotMismatch
+            | UndoErrorCode::BackupUnavailable
+            | UndoErrorCode::Cancelled
             | UndoErrorCode::UndoUnavailable
             | UndoErrorCode::RedoUnavailable
             | UndoErrorCode::IoError => CompressErrorCode::TaskFailed,

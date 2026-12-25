@@ -42,10 +42,26 @@ pub(crate) fn verify_copy_content(
     state: &FileState,
     copied: u64,
     expected: &blake3::Hash,
-    mut check: impl FnMut() -> io::Result<()>,
+    check: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
+    if read_content(file, path, state, copied, check)? != *expected {
+        return Err(io::Error::other(
+            "Copied content does not match the written stream",
+        ));
+    }
+    Ok(())
+}
+
+/// Hashes the `len` bytes of an open file, which must be and stay this version.
+pub(super) fn read_content(
+    file: &File,
+    path: &Path,
+    state: &FileState,
+    len: u64,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<blake3::Hash> {
     check()?;
-    state.verify_copied_file(file, path, copied)?;
+    state.verify_copied_file(file, path, len)?;
     let mut reader = file;
     reader.seek(SeekFrom::Start(0))?;
     let mut buf = vec![0_u8; 256 * 1024];
@@ -58,11 +74,11 @@ pub(crate) fn verify_copy_content(
         check()?;
         // One byte beyond the expected length detects growth without an
         // unbounded scan of a concurrently growing file.
-        let len = copied
+        let wanted = len
             .saturating_sub(read)
             .saturating_add(1)
             .min(buf.len() as u64) as usize;
-        let n = match reader.read(&mut buf[..len]) {
+        let n = match reader.read(&mut buf[..wanted]) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
@@ -72,21 +88,19 @@ pub(crate) fn verify_copy_content(
         read = read
             .checked_add(n as u64)
             .ok_or_else(|| io::Error::other("Readback length overflow"))?;
-        if read > copied {
-            return Err(io::Error::other(
-                "Copied content length changed during verification",
-            ));
+        if read > len {
+            break;
         }
         hash.update(&buf[..n]);
     }
-    check()?;
-    state.verify_copied_file(file, path, copied)?;
-    if read != copied || hash.finalize() != *expected {
+    if read != len {
         return Err(io::Error::other(
-            "Copied content does not match the written stream",
+            "Copied content length changed during verification",
         ));
     }
-    Ok(())
+    check()?;
+    state.verify_copied_file(file, path, len)?;
+    Ok(hash.finalize())
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-import type { ShortcutCommandId } from '@/features/shortcuts'
+import { DEFAULT_SHORTCUTS, type ShortcutCommandId } from '@/features/shortcuts'
 import type { Entry } from '../model/types'
 
 type ShortcutArgs = {
@@ -72,37 +72,32 @@ export const createGlobalShortcuts = ({
   }
 
   const handleGlobalKeydown = async (event: KeyboardEvent) => {
-    const key = typeof event.key === 'string' ? event.key.toLowerCase() : ''
     if (isBookmarkModalOpen()) return
     const editable = isEditableTarget(event.target)
 
     if (!event.ctrlKey && !event.metaKey && !event.altKey) {
       if (editable) return
-      let char = ''
-      let isDigit = false
-      if (/^[a-z0-9]$/i.test(key)) {
-        char = key
-        isDigit = /^[0-9]$/.test(key)
-      } else if (event.code?.startsWith('Digit')) {
-        char = event.code.slice(5)
-        isDigit = true
-      } else if (event.code?.startsWith('Key')) {
-        const base = event.code.slice(3)
-        char = event.shiftKey ? base.toUpperCase() : base.toLowerCase()
-      }
-
-      if (char) {
-        if (isDigit && event.shiftKey) {
-          // Ignore Shift + digit so it doesn't trigger filtering.
-          return
-        }
-        const handled = await onTypeChar(char)
+      // Go by the character typed, not by the key: its place differs between layouts.
+      if (/^[\p{L}\p{N}]$/u.test(event.key)) {
+        const handled = await onTypeChar(event.key)
         if (handled) {
           event.preventDefault()
           event.stopPropagation()
         }
         return
       }
+    }
+
+    const backShortcut = isShortcut(event, 'go_back')
+    const forwardShortcut = isShortcut(event, 'go_forward')
+    if (event.repeat && !backShortcut && !forwardShortcut) {
+      // Holding a key runs its command once, but the WebView must not see the
+      // repeats either: it reloads the page on F5.
+      if (!editable && DEFAULT_SHORTCUTS.some(({ commandId }) => isShortcut(event, commandId))) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+      return
     }
 
     if (isShortcut(event, 'open_settings') && onToggleSettings) {
@@ -276,18 +271,12 @@ export const createGlobalShortcuts = ({
       return
     }
 
-    const backShortcut = isShortcut(event, 'go_back')
-    const forwardShortcut = isShortcut(event, 'go_forward')
     if (backShortcut || forwardShortcut) {
       if (editable) return
-      const handled = await onRemoveChar()
-      if (handled) {
-        event.preventDefault()
-        event.stopPropagation()
-        return
-      }
       event.preventDefault()
       event.stopPropagation()
+      // Holding the key erases a filter or search, and then stops there.
+      if (await onRemoveChar() || event.repeat) return
       if (forwardShortcut) {
         void goForward()
       } else {

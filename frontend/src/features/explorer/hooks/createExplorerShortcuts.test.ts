@@ -172,4 +172,67 @@ describe('Explorer shortcut composition', () => {
     expect(deps[action]).toHaveBeenCalledOnce()
     expect(event.defaultPrevented).toBe(true)
   })
+
+  it('does not go Back while Backspace is held down to clear a filter', async () => {
+    const { shortcuts, deps } = setup({ mode: 'filter', input: 'ab' })
+    for (let i = 0; i < 5; i += 1) {
+      await shortcuts.handleGlobalKeydown(new KeyboardEvent('keydown', { key: 'go_back', repeat: i > 0, bubbles: true, cancelable: true }))
+    }
+    expect(deps.transitionToAddressMode).toHaveBeenCalledOnce()
+    expect(deps.goBack).not.toHaveBeenCalled()
+  })
+
+  it.each([['ø', 'Semicolon'], ['å', 'BracketLeft'], ['й', 'KeyQ'], ['1', 'Digit1'], ['١', 'Digit1'], ['漢', '']])(
+    'starts a filter with the typed letter %s', async (char, code) => {
+      const { shortcuts, ui } = setup()
+      await shortcuts.handleGlobalKeydown(new KeyboardEvent('keydown', { key: char, code, bubbles: true, cancelable: true }))
+      expect(ui).toMatchObject({ mode: 'filter', input: char })
+    })
+
+  it('goes by the typed character and not by Shift, because some layouts type digits with it', async () => {
+    const { shortcuts, ui, deps } = setup()
+    for (const [char, code] of [['!', 'Digit1'], ['&', 'Digit1'], ['/', 'Digit7'], ['Dead', 'KeyE'], ['Process', 'KeyA']]) {
+      await shortcuts.handleGlobalKeydown(new KeyboardEvent('keydown', { key: char, code, shiftKey: char === '!' }))
+    }
+    expect(deps.transitionToFilterMode).not.toHaveBeenCalled()
+    await shortcuts.handleGlobalKeydown(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', shiftKey: true }))
+    expect(ui).toMatchObject({ mode: 'filter', input: '1' })
+  })
+
+  it.each([
+    'copy', 'cut', 'paste', 'rename', 'undo', 'redo', 'refresh', 'delete_to_wastebasket', 'delete_permanently',
+    'go_forward', 'open_console', 'toggle_view', 'toggle_hidden', 'open_settings', 'search', 'bookmarks',
+  ])('runs %s once while its key is held down', async command => {
+    const { shortcuts, deps, fileActions } = setup()
+    const repeated = new KeyboardEvent('keydown', { key: command, repeat: true, bubbles: true, cancelable: true })
+    await shortcuts.handleGlobalKeydown(repeated)
+    // The WebView has defaults of its own, such as reloading the page on F5.
+    expect(repeated.defaultPrevented).toBe(true)
+    const called = [...Object.values(deps), ...Object.values(fileActions)]
+      .filter(value => vi.isMockFunction(value) && value.mock.calls.length > 0)
+    expect(called).toEqual([])
+  })
+
+  it.each([['с', 'KeyC', 'copy'], ['ψ', 'KeyC', 'copy'], ['ש', 'KeyA', 'selectAll'], ['м', 'KeyV', 'paste']] as const)(
+    'uses the Latin letter on the key when Ctrl is pressed with %s', async (key, code, action) => {
+      const { deps, fileActions } = setup()
+      const shortcuts = createExplorerShortcuts({ ...deps,
+        isShortcut: (event, id) => matchesShortcut(event, DEFAULT_SHORTCUTS, id),
+      })
+      await shortcuts.handleGlobalKeydown(new KeyboardEvent('keydown', { key, code, ctrlKey: true }))
+      expect(fileActions[action]).toHaveBeenCalledOnce()
+    })
+
+  it('never lets the place of a key override the Latin letter it types', async () => {
+    const { deps, fileActions } = setup()
+    const shortcuts = createExplorerShortcuts({ ...deps,
+      isShortcut: (event, id) => matchesShortcut(event, DEFAULT_SHORTCUTS, id),
+    })
+    // AZERTY types q where QWERTY has a; Dvorak types j where QWERTY has c.
+    await shortcuts.handleGlobalKeydown(new KeyboardEvent('keydown', { key: 'q', code: 'KeyA', ctrlKey: true }))
+    await shortcuts.handleGlobalKeydown(new KeyboardEvent('keydown', { key: 'j', code: 'KeyC', ctrlKey: true }))
+    await shortcuts.handleGlobalKeydown(new KeyboardEvent('keydown', { key: 'æ', code: 'KeyC', ctrlKey: true }))
+    expect(fileActions.selectAll).not.toHaveBeenCalled()
+    expect(fileActions.copy).not.toHaveBeenCalled()
+  })
 })

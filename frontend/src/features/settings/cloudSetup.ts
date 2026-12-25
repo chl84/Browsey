@@ -105,20 +105,26 @@ export const createDebouncedAsyncRunner = <T>(
   run: (value: T) => Promise<void> | void,
   delayMs = RCLONE_PATH_REFRESH_DEBOUNCE_MS,
 ) => {
-  let timer: ReturnType<typeof setTimeout> | null = null
+  let pending: { value: T; timer: ReturnType<typeof setTimeout> } | null = null
 
   const cancel = () => {
-    if (!timer) return
-    clearTimeout(timer)
-    timer = null
+    if (!pending) return
+    clearTimeout(pending.timer)
+    pending = null
+  }
+
+  /** Run a waiting value now rather than dropping it. */
+  const flush = async () => {
+    if (!pending) return
+    const { value } = pending
+    cancel()
+    await run(value)
   }
 
   const schedule = (value: T) => {
     cancel()
-    timer = setTimeout(() => {
-      void run(value)
-    }, delayMs)
+    pending = { value, timer: setTimeout(() => void flush(), delayMs) }
   }
 
-  return { schedule, cancel }
+  return { schedule, flush, cancel }
 }

@@ -21,6 +21,9 @@ type Deps = {
   parentPath: (path: string) => string
 }
 
+// Names may start or end with a space, so a path is never trimmed.
+const distinctPaths = (paths: string[]) => Array.from(new Set(paths.filter((path) => path.length > 0)))
+
 export const createCheckDuplicatesModal = ({ parentPath }: Deps) => {
   const state = writable<CheckDuplicatesState>({
     open: false,
@@ -64,14 +67,7 @@ export const createCheckDuplicatesModal = ({ parentPath }: Deps) => {
   }
 
   const setDuplicates = (candidates: DuplicateCandidate[]) => {
-    const deduped = Array.from(
-      new Set(
-        candidates
-          .filter((item) => item.kind !== 'link')
-          .map((item) => item.path.trim())
-          .filter((path) => path.length > 0),
-      ),
-    )
+    const deduped = distinctPaths(candidates.filter((item) => item.kind !== 'link').map((item) => item.path))
     state.update((s) => ({ ...s, duplicates: deduped }))
   }
 
@@ -101,13 +97,7 @@ export const createCheckDuplicatesModal = ({ parentPath }: Deps) => {
   }
 
   const finishScan = (paths: string[]) => {
-    const deduped = Array.from(
-      new Set(
-        paths
-          .map((path) => path.trim())
-          .filter((path) => path.length > 0),
-      ),
-    )
+    const deduped = distinctPaths(paths)
     const doneLabel = `Finished: ${deduped.length} identical ${deduped.length === 1 ? 'file' : 'files'}`
     state.update((s) => ({
       ...s,

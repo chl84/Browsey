@@ -78,4 +78,38 @@ describe('createGridKeyboardHandler', () => {
     expect(handleOpenEntry).toHaveBeenCalledTimes(1)
     expect(handleOpenEntry).toHaveBeenCalledWith(expect.objectContaining({ path: 'b' }))
   })
+
+  const pressEnter = (selected: string[], caret: number | null, target?: Element) => {
+    const handleOpenEntry = vi.fn()
+    const handler = createGridKeyboardHandler({
+      getFilteredEntries: () => [entry('a'), entry('b'), entry('c')],
+      selected: writable(new Set(selected)),
+      anchorIndex: writable<number | null>(null),
+      caretIndex: writable<number | null>(caret),
+      getGridCols: () => 2,
+      ensureGridVisible: vi.fn(),
+      handleOpenEntry,
+    })
+    const event = new KeyboardEvent('keydown', { key: 'Enter' })
+    if (target) Object.defineProperty(event, 'target', { value: target })
+    handler(event)
+    return handleOpenEntry.mock.calls.map(([opened]) => (opened as Entry).path)
+  }
+
+  it('opens the selected item and not the one that moved into the place of the caret', () => {
+    expect(pressEnter(['c'], 0)).toEqual(['c'])
+  })
+
+  it.each([{ selected: [] }, { selected: ['deleted'] }])('opens nothing when no listed item is selected ($selected)', ({ selected }) => {
+    expect(pressEnter(selected, 1)).toEqual([])
+  })
+
+  it('opens the focused card although another one is selected', () => {
+    const card = document.createElement('button')
+    card.className = 'card'
+    card.dataset.path = 'a'
+    expect(pressEnter(['b'], 1, card)).toEqual(['a'])
+    card.dataset.path = 'deleted'
+    expect(pressEnter(['b'], 1, card)).toEqual([])
+  })
 })

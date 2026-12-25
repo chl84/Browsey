@@ -1,19 +1,12 @@
-import { derived, writable } from 'svelte/store'
+import { derived, get, writable } from 'svelte/store'
 
-const openModalCount = writable(0)
+// Open dialogs, the topmost last.
+const openDialogs = writable<symbol[]>([])
 
-const incrementModalCount = () => {
-  openModalCount.update((count) => count + 1)
-}
-
-const decrementModalCount = () => {
-  openModalCount.update((count) => Math.max(0, count - 1))
-}
-
-export const anyModalOpen = derived(openModalCount, (count) => count > 0)
+export const anyModalOpen = derived(openDialogs, (dialogs) => dialogs.length > 0)
 
 export const modalOpenState = {
-  enter: incrementModalCount,
-  leave: decrementModalCount,
+  enter: (dialog: symbol) => openDialogs.update((dialogs) => [...dialogs, dialog]),
+  leave: (dialog: symbol) => openDialogs.update((dialogs) => dialogs.filter((open) => open !== dialog)),
+  isTopmost: (dialog: symbol) => get(openDialogs).at(-1) === dialog,
 }
-

@@ -1,4 +1,5 @@
 import { hitTestGridVirtualized } from '../selection/lassoHitTest'
+import { isServerAddress } from '../helpers/location'
 import { isScrollbarClick } from '../helpers/scrollbar'
 import { applyWheelScrollAssist } from '../helpers/wheelScrollHelper'
 import { blurTextEntryTargetOnEscape } from '@/shared/lib/escapeBlur'
@@ -81,27 +82,8 @@ type Deps = {
   canExtractPaths: (paths: string[]) => Promise<boolean>
   extractEntries: (entries: Entry[]) => Promise<void>
   open: (entry: Entry) => void | Promise<void>
+  showToast: (message: string) => void
   isBlockingModalOpen: () => boolean
-  isDeleteModalOpen: () => boolean
-  closeDeleteModal: () => void
-  isRenameModalOpen: () => boolean
-  closeRenameModal: () => void
-  isAdvancedRenameModalOpen: () => boolean
-  closeAdvancedRenameModal: () => void
-  isOpenWithModalOpen: () => boolean
-  closeOpenWithModal: () => void
-  isPropertiesModalOpen: () => boolean
-  closePropertiesModal: () => void
-  isCompressModalOpen: () => boolean
-  closeCompressModal: () => void
-  isCheckDuplicatesModalOpen: () => boolean
-  closeCheckDuplicatesModal: () => void
-  isNewFolderModalOpen: () => boolean
-  closeNewFolderModal: () => void
-  isNewFileModalOpen: () => boolean
-  closeNewFileModal: () => void
-  isBookmarkModalOpen: () => boolean
-  closeBookmarkModal: () => void
   isContextMenuOpen: () => boolean
   closeContextMenu: () => void
   isBlankMenuOpen: () => boolean
@@ -143,21 +125,36 @@ export const useExplorerInputHandlers = (deps: Deps) => {
 
   const handleOpenEntry = async (entry: Entry) => {
     pendingOpenCandidate = null
+    const view = deps.currentView()
     if (entry.kind === 'dir') {
-      if (deps.currentView() === 'network') {
-        await deps.transitionToAddressMode({ path: entry.path, reloadOnDisable: false })
-        await deps.openPartition(entry.path)
-      } else {
-        await deps.transitionToAddressMode({ path: entry.path, reloadOnDisable: false })
-        await deps.loadDir(entry.path)
-      }
+      // The path bar and any search or filter follow once the folder is listed.
+      // A starred server has to be connected first, like one in Network.
+      const connects = view === 'network' || isServerAddress(entry.path)
+      await (connects ? deps.openPartition(entry.path) : deps.loadDir(entry.path))
       return
     }
-    if (shouldAutoExtractOnOpen(entry) && (await deps.canExtractPaths([entry.path]))) {
-      await deps.extractEntries([entry])
-      return
+    if (shouldAutoExtractOnOpen(entry)) {
+      if (view === 'trash') {
+        // Extracted files would end up inside the trash folder, where nothing lists them.
+        deps.showToast('Restore this archive before extracting it.')
+        return
+      }
+      if (await deps.canExtractPaths([entry.path])) {
+        await deps.extractEntries([entry])
+        return
+      }
     }
     deps.open(entry)
+  }
+
+  /** Enter opens what the user can see is selected, never just any listed item. */
+  const selectedListedEntry = () => {
+    const list = deps.getFilteredEntries()
+    const selected = deps.getSelected()
+    const index = deps.getCaretIndex() ?? deps.getAnchorIndex()
+    const current = index === null ? undefined : list[index]
+    return current && selected.has(current.path)
+      ? current : list.find(entry => selected.has(entry.path))
   }
 
   const handleGridKeydown = createGridKeyboardHandler({
@@ -378,12 +375,7 @@ export const useExplorerInputHandlers = (deps: Deps) => {
       // when focus returns here after a dialog or a virtualized row disappears.
       if (event.key.toLowerCase() === 'enter' && event.target === deps.getRowsEl()) {
         if (event.defaultPrevented) return
-        const list = deps.getFilteredEntries()
-        const selected = deps.getSelected()
-        const index = deps.getCaretIndex() ?? deps.getAnchorIndex()
-        const currentEntry = index === null ? undefined : list[index]
-        const entry = currentEntry && selected.has(currentEntry.path)
-          ? currentEntry : list.find(item => selected.has(item.path))
+        const entry = selectedListedEntry()
         if (entry) {
           event.preventDefault()
           event.stopPropagation()
@@ -423,6 +415,17 @@ export const useExplorerInputHandlers = (deps: Deps) => {
     deps.handleRowsClick(event)
   }
 
+  // The dialog that has focus handles its own Escape. When focus is on the page
+  // instead, because a focused button was disabled or removed, the last dialog in
+  // the document is the one on top.
+  const passEscapeToTopDialog = (event: KeyboardEvent) => {
+    if (event.target instanceof Element && event.target.closest('[role="dialog"]')) return
+    event.preventDefault()
+    event.stopPropagation()
+    Array.from(document.querySelectorAll('[role="dialog"]')).at(-1)
+      ?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  }
+
   const handleDocumentKeydown = (event: KeyboardEvent) => {
     if (event.defaultPrevented) {
       return
@@ -443,27 +446,28 @@ export const useExplorerInputHandlers = (deps: Deps) => {
     const key = event.key.toLowerCase()
     const rowsEl = deps.getRowsEl()
     const inRows = rowsEl?.contains(event.target as Node) ?? false
-    const blockingModalOpen = deps.isBlockingModalOpen()
 
-    if (blockingModalOpen && key !== 'escape') {
+    if (deps.isBlockingModalOpen()) {
+      if (key === 'escape') passEscapeToTopDialog(event)
       return
     }
 
-    if ((event.ctrlKey || event.metaKey) && !deps.isEditableTarget(event.target)) {
+    const commandKey = event.ctrlKey || event.metaKey
+    if ((commandKey || event.altKey) && !deps.isEditableTarget(event.target)) {
       if (key === 'control' || key === 'meta' || key === 'alt' || key === 'shift') {
         return
       }
-      if (event.shiftKey && !event.altKey && key === 'i') {
+      if (commandKey && event.shiftKey && !event.altKey && key === 'i') {
         return
       }
       const hasAppShortcut = deps.hasAppShortcut(event)
-      if (!hasAppShortcut) {
+      if (commandKey || hasAppShortcut) {
         event.preventDefault()
         event.stopPropagation()
+        // A shortcut on Enter, Tab or an arrow must not also open or move.
+        if (hasAppShortcut) void deps.handleGlobalKeydown(event)
         return
       }
-      event.preventDefault()
-      event.stopPropagation()
     }
 
     if (
@@ -499,22 +503,28 @@ export const useExplorerInputHandlers = (deps: Deps) => {
       }
     }
 
-    if (key === 'enter' && !deps.isEditableTarget(event.target) && !inRows) {
-      const list = deps.getFilteredEntries()
-      if (list.length > 0 && deps.getSelected().size > 0) {
+    // A focused button or link owns Enter. With no focus it belongs to the selection.
+    const nothingFocused = event.target === document.body || event.target === document.documentElement
+    if (key === 'enter' && (inRows || nothingFocused)) {
+      if (event.repeat) {
+        // Holding Enter must not open a file again or walk down through folders.
         event.preventDefault()
         event.stopPropagation()
-        const selected = deps.getSelected()
-        let idx = list.findIndex((entry) => selected.has(entry.path))
-        if (idx < 0) idx = 0
-        deps.setAnchorIndex(idx)
-        deps.setCaretIndex(idx)
-        void handleOpenEntry(list[idx])
+        return
+      }
+      const entry = nothingFocused ? selectedListedEntry() : undefined
+      if (entry) {
+        event.preventDefault()
+        event.stopPropagation()
+        const index = deps.getFilteredEntries().indexOf(entry)
+        deps.setAnchorIndex(index)
+        deps.setCaretIndex(index)
+        void handleOpenEntry(entry)
         return
       }
     }
 
-    const arrowNav = key === 'arrowdown' || key === 'arrowup'
+    const arrowNav = ['arrowdown', 'arrowup', 'home', 'end'].includes(key)
     const arrowHoriz = key === 'arrowleft' || key === 'arrowright'
     if (
       (arrowNav || (arrowHoriz && deps.getViewMode() === 'grid')) &&
@@ -533,66 +543,6 @@ export const useExplorerInputHandlers = (deps: Deps) => {
     }
 
     if (key === 'escape') {
-      if (deps.isDeleteModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closeDeleteModal()
-        return
-      }
-      if (deps.isRenameModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closeRenameModal()
-        return
-      }
-      if (deps.isAdvancedRenameModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closeAdvancedRenameModal()
-        return
-      }
-      if (deps.isOpenWithModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closeOpenWithModal()
-        return
-      }
-      if (deps.isPropertiesModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closePropertiesModal()
-        return
-      }
-      if (deps.isCompressModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closeCompressModal()
-        return
-      }
-      if (deps.isCheckDuplicatesModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closeCheckDuplicatesModal()
-        return
-      }
-      if (deps.isNewFolderModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closeNewFolderModal()
-        return
-      }
-      if (deps.isNewFileModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closeNewFileModal()
-        return
-      }
-      if (deps.isBookmarkModalOpen()) {
-        event.preventDefault()
-        event.stopPropagation()
-        deps.closeBookmarkModal()
-        return
-      }
       if (deps.isContextMenuOpen()) {
         event.preventDefault()
         event.stopPropagation()
@@ -603,9 +553,6 @@ export const useExplorerInputHandlers = (deps: Deps) => {
         event.preventDefault()
         event.stopPropagation()
         deps.closeBlankContextMenu()
-        return
-      }
-      if (blockingModalOpen) {
         return
       }
       if (deps.getMode() === 'filter') {
@@ -638,9 +585,6 @@ export const useExplorerInputHandlers = (deps: Deps) => {
       }
     }
 
-    if (blockingModalOpen) {
-      return
-    }
     void deps.handleGlobalKeydown(event)
   }
 

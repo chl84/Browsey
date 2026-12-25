@@ -40,20 +40,26 @@
     if (typeof el.focus === 'function') el.focus()
   }
 
+  /** Copy the selected text of the focused field; false when no clipboard took it. */
+  const writeClipboard = async (text: string) => {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text)
+        return true
+      } catch {
+        // fall through to execCommand
+      }
+    }
+    return document.execCommand('copy')
+  }
+
   const copySelection = async (el: HTMLElement) => {
     if (isTextField(el)) {
       const { selectionStart, selectionEnd, value } = el
       if (selectionStart === null || selectionEnd === null) return
       const text = value.slice(selectionStart, selectionEnd)
-      if (text.length === 0) return
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(text)
-          return
-        } catch {
-          // fall through to execCommand
-        }
-      }
+      if (text.length > 0) await writeClipboard(text)
+      return
     }
     document.execCommand('copy')
   }
@@ -64,15 +70,8 @@
       if (readOnly || disabled || selectionStart === null || selectionEnd === null) return
       const text = value.slice(selectionStart, selectionEnd)
       if (text.length === 0) return
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(text)
-        } catch {
-          document.execCommand('copy')
-        }
-      } else {
-        document.execCommand('copy')
-      }
+      // Text that reached no clipboard stays in the field, or it would be lost.
+      if (!(await writeClipboard(text))) return
       const next = value.slice(0, selectionStart) + value.slice(selectionEnd)
       el.value = next
       const pos = selectionStart

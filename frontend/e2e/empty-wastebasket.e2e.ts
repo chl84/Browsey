@@ -19,7 +19,7 @@ test.beforeEach(async ({ page }) => {
 })
 
 test('only Wastebasket offers emptying, with warning and Cancel focused before deletion', async ({ page }) => {
-  const trash = page.getByRole('button', { name: 'Wastebasket', exact: true })
+  const trash = page.getByRole('complementary').getByRole('button', { name: 'Wastebasket', exact: true })
   await page.getByRole('button', { name: 'Home', exact: true }).click({ button: 'right' })
   await expect(page.getByRole('menuitem', { name: 'Empty Wastebasket…' })).toHaveCount(0)
   await trash.click({ button: 'right' })
@@ -41,7 +41,7 @@ test('only Wastebasket offers emptying, with warning and Cancel focused before d
 })
 
 test('keyboard context menu and Escape restore focus without deleting', async ({ page }) => {
-  const trash = page.getByRole('button', { name: 'Wastebasket', exact: true })
+  const trash = page.getByRole('complementary').getByRole('button', { name: 'Wastebasket', exact: true })
   for (const key of ['Shift+F10', 'ContextMenu']) {
     await trash.focus()
     await page.keyboard.press(key)
@@ -57,7 +57,7 @@ test('keyboard context menu and Escape restore focus without deleting', async ({
 
 test('confirmed emptying locks the modal then refreshes the Wastebasket listing', async ({ page }) => {
   await page.evaluate(() => { (window as unknown as { __BROWSEY_E2E__: Control }).__BROWSEY_E2E__.emptyTrashHold = true })
-  const trash = page.getByRole('button', { name: 'Wastebasket', exact: true })
+  const trash = page.getByRole('complementary').getByRole('button', { name: 'Wastebasket', exact: true })
   await trash.click()
   await expect(page.locator('.row').filter({ hasText: 'discarded' })).toBeVisible()
   await trash.click({ button: 'right' })
@@ -80,7 +80,7 @@ test('confirmed emptying locks the modal then refreshes the Wastebasket listing'
 
 test('emptying failures report partial-outcome warning and refresh without retry', async ({ page }) => {
   await page.evaluate(() => { (window as unknown as { __BROWSEY_E2E__: Control }).__BROWSEY_E2E__.failCommands = ['empty_trash'] })
-  const trash = page.getByRole('button', { name: 'Wastebasket', exact: true })
+  const trash = page.getByRole('complementary').getByRole('button', { name: 'Wastebasket', exact: true })
   await trash.click()
   await trash.click({ button: 'right' })
   await page.getByRole('menuitem', { name: 'Empty Wastebasket…' }).click()
@@ -96,7 +96,7 @@ test('emptying failures report partial-outcome warning and refresh without retry
 
 test('already-empty Wastebasket succeeds without affecting the current folder', async ({ page }) => {
   await page.evaluate(() => { (window as unknown as { __BROWSEY_E2E__: Control }).__BROWSEY_E2E__.trashEntries = [] })
-  await page.getByRole('button', { name: 'Wastebasket', exact: true }).click({ button: 'right' })
+  await page.getByRole('complementary').getByRole('button', { name: 'Wastebasket', exact: true }).click({ button: 'right' })
   await page.getByRole('menuitem', { name: 'Empty Wastebasket…' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Empty Wastebasket', exact: true }).click()
   await expect(page.getByText('Wastebasket emptied', { exact: true })).toBeVisible()
@@ -105,7 +105,7 @@ test('already-empty Wastebasket succeeds without affecting the current folder', 
 })
 
 test('listing refresh failures do not mislabel successful deletion', async ({ page }) => {
-  const trash = page.getByRole('button', { name: 'Wastebasket', exact: true })
+  const trash = page.getByRole('complementary').getByRole('button', { name: 'Wastebasket', exact: true })
   await trash.click()
   await expect(page.locator('.row').filter({ hasText: 'discarded' })).toBeVisible()
   await page.evaluate(() => { (window as unknown as { __BROWSEY_E2E__: Control }).__BROWSEY_E2E__.failCommands = ['list_trash'] })

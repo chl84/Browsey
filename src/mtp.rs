@@ -16,6 +16,7 @@ impl Device {
             path: self.mounted_path.as_ref().unwrap_or(&self.uri).clone(),
             fs: "mtp".into(),
             removable: true,
+            formattable: false,
             size_bytes: None,
         }
     }
@@ -115,6 +116,9 @@ pub(crate) fn start(app: tauri::AppHandle) {
         watch!(connect_mount_added);
         watch!(connect_mount_removed);
         watch!(connect_mount_changed);
+        signals.push(monitor.connect_mount_removed(|_, mount| {
+            crate::commands::network::native_mount::forget_typed_account(&mount.root().uri());
+        }));
         publish(&monitor, &app);
         *slot.borrow_mut() = Some(Watch { monitor, signals });
     });
@@ -245,7 +249,7 @@ pub(crate) async fn mount(uri: String, app: tauri::AppHandle) -> Result<String, 
     let path = receiver
         .await
         .map_err(|_| "Phone connection was interrupted.".to_string())??;
-    tauri::async_runtime::spawn_blocking(move || {
+    let lookup = tauri::async_runtime::spawn_blocking(move || {
         // GIO can advertise a path before FUSE exposes it. Wait for the exact
         // returned directory instead of reporting a phantom successful mount.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -258,9 +262,12 @@ pub(crate) async fn mount(uri: String, app: tauri::AppHandle) -> Result<String, 
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-    })
-    .await
-    .map_err(|_| unavailable_path())?
+    });
+    // A phone that stopped answering holds the lookup itself.
+    tokio::time::timeout(Duration::from_secs(8), lookup)
+        .await
+        .map_err(|_| unavailable_path())?
+        .map_err(|_| unavailable_path())?
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use super::{
+    super::rclone_cli::{spawn_with_etxtbsy_retry, stop_child},
     run_rc_command_via_socket, RcloneCliError, RcloneRcMethod, RcloneSubcommand,
     RCLONE_RC_ENABLE_ENV, RCLONE_RC_NOOP_TIMEOUT, RCLONE_RC_READ_ENABLE_ENV,
     RCLONE_RC_STARTUP_POLL_SLICE, RCLONE_RC_STARTUP_TIMEOUT, RCLONE_RC_STATE_DIR_NAME,
@@ -12,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -22,6 +23,8 @@ use wait_timeout::ChildExt;
 
 #[derive(Debug)]
 pub(super) struct RcloneRcDaemon {
+    /// Never reused in this process, so it also tells daemons apart: a request
+    /// meant for one that is gone cannot reach its replacement.
     pub(super) socket_path: PathBuf,
     pub(super) binary: OsString,
     pub(super) child: Child,
@@ -45,7 +48,26 @@ pub struct RcloneRcHealth {
 }
 
 static RCLONE_RC_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
 static ACTIVE_ASYNC_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(test))]
+fn active_async_jobs() -> &'static AtomicUsize {
+    &ACTIVE_ASYNC_JOBS
+}
+
+// Tests run side by side, each on a thread of its own. With one shared daemon they
+// would replace, stop and count each other's.
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_ASYNC_JOBS: &'static AtomicUsize = Box::leak(Box::default());
+    static RC_STATE: &'static Mutex<RcloneRcState> = Box::leak(Box::default());
+}
+
+#[cfg(test)]
+fn active_async_jobs() -> &'static AtomicUsize {
+    ACTIVE_ASYNC_JOBS.with(|jobs| *jobs)
+}
 
 pub(super) fn is_shutting_down() -> bool {
     RCLONE_RC_SHUTTING_DOWN.load(Ordering::Acquire)
@@ -55,14 +77,14 @@ pub(super) struct ActiveAsyncJobGuard;
 
 impl ActiveAsyncJobGuard {
     pub(super) fn enter() -> Self {
-        ACTIVE_ASYNC_JOBS.fetch_add(1, Ordering::AcqRel);
+        active_async_jobs().fetch_add(1, Ordering::AcqRel);
         Self
     }
 }
 
 impl Drop for ActiveAsyncJobGuard {
     fn drop(&mut self) {
-        ACTIVE_ASYNC_JOBS.fetch_sub(1, Ordering::AcqRel);
+        active_async_jobs().fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -70,7 +92,7 @@ pub(super) fn should_recycle_daemon_after_error(
     _method: super::RcloneRcMethod,
     error: &RcloneCliError,
 ) -> bool {
-    let has_active_jobs = ACTIVE_ASYNC_JOBS.load(Ordering::Acquire) > 0;
+    let has_active_jobs = active_async_jobs().load(Ordering::Acquire) > 0;
     match error {
         // Never kill the shared daemon on a slow read/request timeout while another
         // unrelated async upload/download job is actively running inside it.
@@ -123,7 +145,7 @@ pub fn reset_backend_state() -> io::Result<()> {
 #[cfg(test)]
 pub(crate) fn reset_state_for_tests() {
     RCLONE_RC_SHUTTING_DOWN.store(false, Ordering::SeqCst);
-    ACTIVE_ASYNC_JOBS.store(0, Ordering::SeqCst);
+    active_async_jobs().store(0, Ordering::SeqCst);
     let mut state = match rclone_rc_state().lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -206,9 +228,15 @@ pub(super) fn rc_write_enabled() -> bool {
     })
 }
 
+#[cfg(not(test))]
 pub(super) fn rclone_rc_state() -> &'static Mutex<RcloneRcState> {
     static STATE: OnceLock<Mutex<RcloneRcState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(RcloneRcState::default()))
+}
+
+#[cfg(test)]
+pub(super) fn rclone_rc_state() -> &'static Mutex<RcloneRcState> {
+    RC_STATE.with(|state| *state)
 }
 
 struct StartupChildGuard<'a> {
@@ -229,6 +257,49 @@ impl Drop for StartupChildGuard<'_> {
     }
 }
 
+/// Starts `command` from one thread that lives as long as Browsey.
+///
+/// `PR_SET_PDEATHSIG` follows the thread that forked, not the process. The async
+/// runtime ends its idle workers, which would stop the daemon in mid-transfer.
+#[cfg(target_os = "linux")]
+fn spawn_from_lasting_thread(command: Command) -> io::Result<Child> {
+    use std::sync::{mpsc, PoisonError};
+
+    type Request = (Command, mpsc::Sender<io::Result<Child>>);
+    static STARTER: Mutex<Option<mpsc::Sender<Request>>> = Mutex::new(None);
+
+    let stopped = || io::Error::other("the thread that starts rclone rcd has stopped");
+    let (reply, started) = mpsc::channel();
+    let mut starter = STARTER.lock().unwrap_or_else(PoisonError::into_inner);
+    let requests = match starter.as_ref() {
+        Some(requests) => requests,
+        None => {
+            let (sender, requests) = mpsc::channel::<Request>();
+            std::thread::Builder::new()
+                .name("browsey-rclone-rcd".into())
+                .spawn(move || {
+                    // Ends only with the process: `STARTER` keeps the sender.
+                    for (mut command, reply) in requests {
+                        let _ = reply.send(start(&mut command));
+                    }
+                })?;
+            starter.insert(sender)
+        }
+    };
+    requests.send((command, reply)).map_err(|_| stopped())?;
+    started.recv().map_err(|_| stopped())?
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_from_lasting_thread(mut command: Command) -> io::Result<Child> {
+    start(&mut command)
+}
+
+/// Waits a moment when the program file is just being replaced, like other rclone calls do.
+fn start(command: &mut Command) -> io::Result<Child> {
+    spawn_with_etxtbsy_retry(command, RcloneSubcommand::Rc)
+}
+
 pub(super) fn spawn_daemon(binary: &OsString) -> Result<RcloneRcDaemon, RcloneCliError> {
     if is_shutting_down() {
         return Err(RcloneCliError::Shutdown {
@@ -236,9 +307,14 @@ pub(super) fn spawn_daemon(binary: &OsString) -> Result<RcloneRcDaemon, RcloneCl
         });
     }
     let startup_started = Instant::now();
+    static NEXT_SOCKET: AtomicU64 = AtomicU64::new(1);
     let state_dir = rc_state_dir_path()?;
     prepare_state_dir(&state_dir).map_err(RcloneCliError::Io)?;
-    let socket_path = state_dir.join(format!("rcd-{}.sock", std::process::id()));
+    let socket_path = state_dir.join(format!(
+        "rcd-{}-{}.sock",
+        std::process::id(),
+        NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
+    ));
     cleanup_stale_socket(&socket_path).map_err(RcloneCliError::Io)?;
 
     let mut command = Command::new(binary);
@@ -272,7 +348,7 @@ pub(super) fn spawn_daemon(binary: &OsString) -> Result<RcloneRcDaemon, RcloneCl
             });
         }
     }
-    let child = command.spawn().map_err(RcloneCliError::Io)?;
+    let child = spawn_from_lasting_thread(command).map_err(RcloneCliError::Io)?;
     let mut guard = StartupChildGuard {
         child: Some(child),
         socket_path: &socket_path,
@@ -347,9 +423,7 @@ pub(super) fn daemon_is_running(daemon: &mut RcloneRcDaemon) -> Result<bool, Rcl
 }
 
 pub(super) fn kill_daemon(daemon: &mut RcloneRcDaemon) -> io::Result<()> {
-    let _ = daemon.child.kill();
-    let _ = daemon.child.wait_timeout(Duration::from_secs(1));
-    let _ = daemon.child.wait();
+    let _ = stop_child(&mut daemon.child);
     if daemon.socket_path.exists() {
         let _ = fs::remove_file(&daemon.socket_path);
     }
@@ -617,5 +691,57 @@ mod tests {
         cleanup_stale_socket(&stale_socket).expect("cleanup stale regular file");
         assert!(!stale_socket.exists(), "regular file should be removed");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rcd_outlives_the_worker_thread_that_started_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = unique_test_dir("spawning-thread-exit");
+        let binary = root.join("rclone");
+        fs::write(
+            &binary,
+            r#"#!/usr/bin/env python3
+import socket, sys
+server = socket.socket(socket.AF_UNIX)
+server.bind(sys.argv[sys.argv.index('--rc-addr') + 1][len('unix://'):]); server.listen(8)
+while True:
+    client, _ = server.accept(); client.recv(4096)
+    client.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}'); client.close()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let program = binary.into_os_string();
+        // Tokio does the same to a blocking worker after 10 idle seconds.
+        let mut daemon = std::thread::spawn(move || super::spawn_daemon(&program))
+            .join()
+            .expect("worker thread")
+            .expect("start fake rcd");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let status = daemon.child.try_wait().unwrap();
+        let _ = kill_daemon(&mut daemon);
+        let _ = fs::remove_dir_all(root);
+        assert!(
+            status.is_none(),
+            "rcd ended with its spawning thread: {status:?}"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_listing_recycles_an_idle_daemon() {
+        let error = super::super::client::uncertain_write_response(
+            RcloneRcMethod::OperationsList,
+            RcloneCliError::Timeout {
+                subcommand: RcloneSubcommand::Rc,
+                timeout: RCLONE_RC_READ_TIMEOUT,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        );
+        assert!(should_recycle_daemon_after_error(
+            RcloneRcMethod::OperationsList,
+            &error
+        ));
     }
 }

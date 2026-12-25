@@ -1,5 +1,6 @@
 use super::super::error::{map_api_result, FsError, FsErrorCode, FsResult};
 use super::super::DirListing;
+use super::backend::{SystemTrashBackend, TrashBackend};
 use crate::{
     entry::{build_entry, FsEntry},
     errors::api_error::ApiResult,
@@ -7,10 +8,7 @@ use crate::{
     icons::icon_id_for,
     sorting::{sort_entries, SortSpec},
 };
-use ::trash::{
-    os_limited::{list as trash_list, metadata as trash_metadata},
-    TrashItem, TrashItemSize,
-};
+use ::trash::{os_limited::metadata as trash_metadata, TrashItem, TrashItemSize};
 use std::path::{Path, PathBuf};
 
 #[cfg(not(target_os = "windows"))]
@@ -54,18 +52,25 @@ pub(super) fn apply_original_trash_fields(
     entry.icon_id = icon_id_for(original_path, meta, is_link);
 }
 
-#[tauri::command]
-pub fn list_trash(sort: Option<SortSpec>) -> ApiResult<DirListing> {
+pub(crate) fn list_trash_sync(sort: Option<SortSpec>) -> ApiResult<DirListing> {
     map_api_result(list_trash_impl(sort))
 }
 
+#[tauri::command]
+pub async fn list_trash(sort: Option<SortSpec>) -> ApiResult<DirListing> {
+    let result = tauri::async_runtime::spawn_blocking(move || list_trash_impl(sort))
+        .await
+        .unwrap_or_else(|error| {
+            Err(FsError::new(
+                FsErrorCode::TaskFailed,
+                format!("Listing the Wastebasket failed: {error}"),
+            ))
+        });
+    map_api_result(result)
+}
+
 fn list_trash_impl(sort: Option<SortSpec>) -> FsResult<DirListing> {
-    let items = trash_list().map_err(|error| {
-        FsError::new(
-            FsErrorCode::TrashFailed,
-            format!("Failed to list trash: {error}"),
-        )
-    })?;
+    let items = SystemTrashBackend.list_items()?;
     let mut entries = Vec::new();
     for item in items {
         let path = trash_item_path(&item);
@@ -96,5 +101,6 @@ fn list_trash_impl(sort: Option<SortSpec>) -> FsResult<DirListing> {
         current: "Trash".to_string(),
         entries,
         pending_metadata_paths: Vec::new(),
+        unrepresentable_names: 0,
     })
 }

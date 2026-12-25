@@ -1,5 +1,6 @@
 <script lang="ts">
   import ModalShell from '../../../shared/ui/ModalShell.svelte'
+  import { visibleText } from '../../../shared/ui/visibleText'
   import { fullNameTooltip } from '../helpers/fullNameTooltip'
   import type { Entry } from '../model/types'
 
@@ -45,7 +46,7 @@
     {#if target}
       <div class="field">
         <span>Selected file</span>
-        <div class="path">{target.path}</div>
+        <div class="path">{visibleText(target.path)}</div>
       </div>
     {/if}
 
@@ -68,7 +69,7 @@
     </label>
 
     {#if error}
-      <div class="pill error">{error}</div>
+      <div class="pill error" role="alert">{visibleText(error)}</div>
     {/if}
 
     {#if scanning || progressLabel}
@@ -100,8 +101,9 @@
       {#if duplicates.length > 0}
         <div class="path duplicate-preview">
           {#each duplicatePreviewLines as line, index}
-            <div class="duplicate-preview-line" class:summary={hasSummaryLine && index === duplicatePreviewLines.length - 1}>
-              {line}
+            <div class="duplicate-preview-line" class:summary={hasSummaryLine && index === duplicatePreviewLines.length - 1}
+              use:fullNameTooltip={() => line}>
+              {visibleText(line)}
             </div>
           {/each}
         </div>

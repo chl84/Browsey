@@ -1,5 +1,20 @@
 use super::error::{KeymapCoreError, KeymapCoreErrorCode, KeymapCoreResult};
 
+/// Pressed alone or with Shift, these move the focus and activate what has it.
+const NAVIGATION_KEYS: [&str; 11] = [
+    "Tab",
+    "Enter",
+    "Space",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+];
+
 fn normalize_key_token(token: &str) -> KeymapCoreResult<String> {
     let lowered = token.trim().to_ascii_lowercase();
     if lowered.is_empty() {
@@ -120,6 +135,14 @@ pub fn canonicalize_accelerator(raw: &str) -> KeymapCoreResult<String> {
             "alphanumeric shortcuts require Ctrl/Cmd or Alt",
         ));
     }
+    if NAVIGATION_KEYS.contains(&key.as_str()) && !ctrl && !alt {
+        return Err(KeymapCoreError::new(
+            KeymapCoreErrorCode::InvalidAccelerator,
+            format!(
+                "{key} operates the window itself. Add Ctrl/Cmd or Alt to use it in a shortcut"
+            ),
+        ));
+    }
     if ctrl && shift && !alt && key == "I" {
         return Err(KeymapCoreError::new(
             KeymapCoreErrorCode::InvalidAccelerator,
@@ -144,4 +167,36 @@ pub fn canonicalize_accelerator(raw: &str) -> KeymapCoreResult<String> {
     }
     out.push_str(&key);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_keys_need_ctrl_or_alt() {
+        for key in NAVIGATION_KEYS {
+            for bare in [key.to_string(), format!("Shift+{key}")] {
+                let error = canonicalize_accelerator(&bare).unwrap_err();
+                assert_eq!(error.code(), KeymapCoreErrorCode::InvalidAccelerator);
+            }
+            for modifier in ["Ctrl", "Alt", "Ctrl+Shift"] {
+                let accelerator = format!("{modifier}+{key}");
+                assert_eq!(canonicalize_accelerator(&accelerator).unwrap(), accelerator);
+            }
+        }
+        for alias in ["return", "spacebar", "up", "pgdn"] {
+            assert!(canonicalize_accelerator(alias).is_err());
+        }
+        for allowed in [
+            "F5",
+            "Delete",
+            "Shift+Delete",
+            "Backspace",
+            "Insert",
+            "Escape",
+        ] {
+            assert_eq!(canonicalize_accelerator(allowed).unwrap(), allowed);
+        }
+    }
 }

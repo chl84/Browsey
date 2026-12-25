@@ -31,7 +31,14 @@ pub struct SystemTheme {
 /// The state directory is intentionally read directly instead of invoking `omarchy`: this keeps
 /// the command fast, avoids depending on PATH, and never runs user-provided theme code.
 #[tauri::command]
-pub fn load_system_theme() -> Option<SystemTheme> {
+pub async fn load_system_theme() -> Option<SystemTheme> {
+    tauri::async_runtime::spawn_blocking(read_system_theme)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn read_system_theme() -> Option<SystemTheme> {
     let state_home = env::var_os("XDG_STATE_HOME")
         .filter(|value| !value.is_empty())
         .map(Into::into)

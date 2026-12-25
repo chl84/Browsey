@@ -4,6 +4,7 @@ import type { CurrentView } from '../context/createContextActions'
 import type { ActivityApi } from '../hooks/createActivity'
 import { openEntry } from '../services/files.service'
 import { openConsole } from '../services/console.service'
+import { selectedEntries } from '../selection/selection'
 import { parentPath } from '../utils'
 import type { SelectionActions } from './createSelectionActions'
 
@@ -13,7 +14,6 @@ type Deps = {
   currentView: () => CurrentView
   getCurrentPath: () => string
   getSelected: () => Set<string>
-  getEntries: () => Entry[]
   getFilteredEntries: () => Entry[]
   pasteIntoCurrent: () => Promise<boolean>
   startRename: (entry: Entry) => void
@@ -25,11 +25,8 @@ type Deps = {
 // Page-level selection/modal orchestration. Mutation policy stays in the
 // shared selection controller and existing file-operation/service modules.
 export const createExplorerFileActions = (deps: Deps) => {
-  const selectedPaths = () => Array.from(deps.getSelected())
-  const selectedEntries = (entries: Entry[]) => {
-    const paths = deps.getSelected()
-    return entries.filter(entry => paths.has(entry.path))
-  }
+  const visibleSelection = () => selectedEntries(deps.getFilteredEntries(), deps.getSelected())
+  const selectedPaths = () => visibleSelection().map(entry => entry.path)
 
   const open = async (entry: Entry) => {
     if (!entry.path.startsWith('rclone://') || entry.kind === 'dir') {
@@ -60,19 +57,18 @@ export const createExplorerFileActions = (deps: Deps) => {
     cut: () => deps.selectionActions.cut(selectedPaths()),
     paste: () => deps.currentView() === 'dir' ? deps.pasteIntoCurrent() : false,
     rename: () => {
-      if (deps.currentView() === 'network' || deps.currentView() === 'trash' || deps.getSelected().size !== 1) return false
-      const entry = deps.getEntries().find(item => item.path === selectedPaths()[0])
-      if (!entry) return false
-      deps.startRename(entry)
+      const entries = visibleSelection()
+      if (deps.currentView() === 'network' || deps.currentView() === 'trash' || entries.length !== 1) return false
+      deps.startRename(entries[0])
       return true
     },
     delete: (permanent = false) => {
-      const entries = selectedEntries(deps.getFilteredEntries())
+      const entries = visibleSelection()
       return permanent ? deps.selectionActions.deletePermanently(entries, true) : deps.selectionActions.trash(entries)
     },
-    deletePermanentFast: () => deps.selectionActions.deletePermanently(selectedEntries(deps.getFilteredEntries())),
+    deletePermanentFast: () => deps.selectionActions.deletePermanently(visibleSelection()),
     properties: () => {
-      const entries = selectedEntries(deps.getEntries())
+      const entries = visibleSelection()
       if (entries.length === 0) return false
       void deps.openProperties(entries)
       return true

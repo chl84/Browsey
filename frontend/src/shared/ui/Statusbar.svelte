@@ -2,7 +2,7 @@
   export let selectionText = ''
 </script>
 
-<footer class="statusbar">
+<footer class="statusbar" aria-live="polite">
   {#if selectionText}
     <span class="status-text">{selectionText}</span>
   {/if}

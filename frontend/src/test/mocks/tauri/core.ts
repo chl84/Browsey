@@ -41,6 +41,7 @@ type E2eMockControl = {
   cloudSaveError?: { code: string; message: string }
   cloudUploadChanged?: boolean
   windowControlPolicy?: { minimize: boolean; maximize: boolean }
+  windowActions?: string[]
   bookmarks?: Array<{ label: string; path: string }>
   removeBookmarkHold?: boolean
   thumbnailFixture?: boolean
@@ -54,6 +55,8 @@ type E2eMockControl = {
   listingEntries?: ExplorerEntry[]
   listingSnapshot?: Listing
   listingHold?: boolean
+  searchHold?: boolean
+  extractHold?: boolean
   sortField?: 'name' | 'type' | 'modified' | 'size'
   trashEntries?: ExplorerEntry[]
   emptyTrashHold?: boolean
@@ -78,6 +81,7 @@ type E2eMockControl = {
   networkTrashSupported?: boolean
   trashSupported?: boolean
   networkDeleteHold?: boolean
+  undoUnavailable?: string
   selectionActionsFixture?: boolean
   calls?: Array<{ cmd: string; args?: Record<string, unknown> }>
   partitions?: Array<{ label: string; path: string; fs?: string; removable?: boolean; sizeBytes?: number | null }>
@@ -266,6 +270,9 @@ export const invoke = async <T>(cmd: string, args?: Record<string, unknown>): Pr
   switch (cmd) {
     case 'get_window_control_policy':
       return (control?.windowControlPolicy ?? { minimize: true, maximize: true }) as T
+    case 'confirm_close':
+      control?.windowActions?.push('confirmed close')
+      return undefined as T
     case 'get_startup_path':
       return (control?.startupPath ?? null) as T
     case 'entry_kind_cmd': {
@@ -400,13 +407,20 @@ export const invoke = async <T>(cmd: string, args?: Record<string, unknown>): Pr
       const query = typeof args?.query === 'string' ? args.query : ''
       const progressEvent =
         typeof args?.progressEvent === 'string' ? args.progressEvent : 'search-progress-mock'
-      const entries = searchEntriesMock(path, query)
-      queueMicrotask(() => {
+      const finish = () => {
         emitMockEvent<SearchProgressPayload>(progressEvent, {
-          entries,
+          entries: searchEntriesMock(path, query),
           done: true,
         })
-      })
+      }
+      if (control?.searchHold) {
+        void (async () => {
+          while (control.searchHold) await new Promise(resolve => setTimeout(resolve, 20))
+          finish()
+        })()
+      } else {
+        queueMicrotask(finish)
+      }
       return undefined as T
     }
     case 'get_bookmarks':
@@ -597,6 +611,16 @@ export const invoke = async <T>(cmd: string, args?: Record<string, unknown>): Pr
       if (args?.trash !== true && args?.confirmed !== true) throw { code: 'network_confirmation_required', message: 'Network deletion requires confirmation.' }
       while (control?.networkDeleteHold) await new Promise(resolve => setTimeout(resolve, 20))
       return undefined as T
+    case 'delete_entries':
+      if (control?.undoUnavailable && args?.withoutUndo !== true) {
+        throw { code: 'undo_confirmation_required', message: control.undoUnavailable }
+      }
+      return undefined as T
+    case 'preview_rename_entries': {
+      const names = (Array.isArray(args?.entries) ? args.entries : []) as Array<{ name: string }>
+      const { prefix = '' } = (args?.payload ?? {}) as { prefix?: string }
+      return { rows: names.map(({ name }) => ({ original: name, next: `${prefix}${name}` })), error: null } as T
+    }
     case 'forget_network_connection':
       if (control) control.networkConnections = control.networkConnections?.filter(connection => connection.uri !== args?.uri)
       return undefined as T
@@ -618,6 +642,7 @@ export const invoke = async <T>(cmd: string, args?: Record<string, unknown>): Pr
     case 'compress_entries':
       return `/mock/${args?.name}` as T
     case 'extract_archive':
+      while (control?.extractHold) await new Promise(resolve => setTimeout(resolve, 20))
       if (control?.archivePassword !== undefined && args?.password !== control.archivePassword) {
         throw { code: args?.password === undefined ? 'archive_password_required' : 'archive_invalid_password', message: args?.password === undefined ? 'Password required' : 'Incorrect archive password' }
       }
@@ -664,6 +689,17 @@ export const invoke = async <T>(cmd: string, args?: Record<string, unknown>): Pr
         }
       }
       return { removedIds, skipped } as T
+    }
+    case 'discard_cloud_working_copy': {
+      const copy = control?.cloudCopies?.find(copy => copy.id === args?.id)
+      if (!copy) throw { code: 'not_found', message: 'The working copy was not found' }
+      if (copy.saveStatus === 'uploading') throw { code: 'conflict', message: 'Wait for the running upload to finish' }
+      if (control) {
+        control.cloudCopies = control.cloudCopies?.filter(other => other !== copy)
+        control.cloudStatuses = control.cloudStatuses?.filter(row => (row as { id: string }).id !== copy.id)
+      }
+      emitMockEvent('cloud-working-copy-removed', copy.id)
+      return undefined as T
     }
     case 'cloud_working_copy_storage_path':
       return '/mock/browsey/cloud-workspaces' as T

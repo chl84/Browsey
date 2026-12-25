@@ -1,7 +1,4 @@
-use crate::errors::{
-    api_error::ApiResult,
-    domain::{self, DomainError, ErrorCode},
-};
+use crate::errors::domain::{DomainError, ErrorCode};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +53,3 @@ impl DomainError for BookmarkError {
 }
 
 pub(super) type BookmarkResult<T> = Result<T, BookmarkError>;
-
-pub(super) fn map_api_result<T>(result: BookmarkResult<T>) -> ApiResult<T> {
-    domain::map_api_result(result)
-}

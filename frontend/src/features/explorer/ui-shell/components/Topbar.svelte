@@ -24,6 +24,8 @@
   export let onGoBack: () => void = () => {}
   export let onGoForward: () => void = () => {}
   export let onNavigateSegment: (path: string) => void = () => {}
+  /** Returns true when it asks the user first, and then takes care of closing. */
+  export let askBeforeClosing: () => boolean = () => false
   export let onBreadcrumbDragOver: (path: string, e: DragEvent) => void = () => {}
   export let onBreadcrumbDragLeave: (path: string, e: DragEvent) => void = () => {}
   export let onBreadcrumbDrop: (path: string, e: DragEvent) => void = () => {}
@@ -32,12 +34,15 @@
     id: 'open-settings' | 'open-shortcuts' | 'search' | 'toggle-hidden' | 'refresh' | 'about'
   ) => void = () => {}
   export let onToggleViewMode: (mode: 'list' | 'grid') => void = () => {}
+  export let shortcuts: ShortcutBinding[] = DEFAULT_SHORTCUTS
 
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { onMount } from 'svelte'
 import { fetchWindowControlPolicy, type WindowControlPolicy } from '../../services/windowControls.service'
 import TopbarActionMenu from './TopbarActionMenu.svelte'
 import ProgressBar from '@/shared/ui/ProgressBar.svelte'
+import { visibleText } from '@/shared/ui/visibleText'
+import { DEFAULT_SHORTCUTS, type ShortcutBinding } from '@/features/shortcuts'
 
   const appWindow = getCurrentWindow()
   let windowControls: WindowControlPolicy = { minimize: false, maximize: false }
@@ -71,6 +76,7 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
   }
 
   const closeWindow = async () => {
+    if (askBeforeClosing()) return
     try {
       await appWindow.close()
     } catch (err) {
@@ -104,6 +110,11 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
 
   const isWindows = typeof navigator !== "undefined" && navigator.userAgent.toLowerCase().includes("windows")
 
+  /** After a mouse click, Enter and the arrow keys belong to the files again, not to the button. */
+  const releaseFocus = (event: MouseEvent) => {
+    if (event.detail > 0 && event.currentTarget instanceof HTMLElement) event.currentTarget.blur()
+  }
+
   const detectSeparator = (path: string) => (path.includes('\\') && !path.includes('/') ? '\\' : '/')
 
   const buildBreadcrumbs = (path: string) => {
@@ -127,7 +138,8 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
       remainder = path.slice(1)
     }
 
-    const parts = remainder.split(/[\\/]+/).filter((p) => p.length > 0)
+    // A backslash only separates folders below a drive letter; elsewhere it belongs to a name.
+    const parts = remainder.split(driveMatch ? /[\\/]+/ : sep).filter((p) => p.length > 0)
     let acc = crumbs.length > 0 ? crumbs[crumbs.length - 1].path : ''
     for (const part of parts) {
       acc = acc ? `${acc}${acc.endsWith(sep) ? '' : sep}${part}` : part
@@ -181,6 +193,7 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
   y={actionMenuY}
   gridMode={viewMode === 'grid'}
   {showHidden}
+  {shortcuts}
   onClose={closeActionMenu}
   onSelect={(id) => {
     onMainMenuAction(id)
@@ -195,12 +208,14 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
 <header class="topbar">
   <div class="left">
     <div class="nav-buttons">
-      <button class="nav-btn" type="button" aria-label="Go back" on:click={onGoBack}>
+      <button class="nav-btn" type="button" aria-label="Go back"
+        on:click={(event) => { releaseFocus(event); onGoBack() }}>
         <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
           <path d="M10.5 3.5L6 8l4.5 4.5" />
         </svg>
       </button>
-      <button class="nav-btn" type="button" aria-label="Go forward" on:click={onGoForward}>
+      <button class="nav-btn" type="button" aria-label="Go forward"
+        on:click={(event) => { releaseFocus(event); onGoForward() }}>
         <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
           <path d="M5.5 3.5L10 8l-4.5 4.5" />
         </svg>
@@ -254,25 +269,28 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
       />
 
       {#if showBreadcrumbs}
-        <div class="breadcrumb-bar" aria-label="Path breadcrumbs">
-          {#each breadcrumbs as crumb, i}
-            <button
-              class="crumb"
-              data-drop-path={crumb.path}
-              class:drop-target={dragTargetPath === crumb.path}
-              type="button"
-              on:click={() => onNavigateSegment(crumb.path)}
-              on:dragenter|preventDefault={(e) => onBreadcrumbDragOver(crumb.path, e)}
-              on:dragover|preventDefault={(e) => onBreadcrumbDragOver(crumb.path, e)}
-              on:dragleave={(e) => onBreadcrumbDragLeave(crumb.path, e)}
-              on:drop|preventDefault={(e) => onBreadcrumbDrop(crumb.path, e)}
-            >
-              {crumb.label || separatorChar}
-            </button>
-            {#if i < breadcrumbs.length - 1}
-              <span class="sep" class:windows={isWindows}>{separatorChar}</span>
-            {/if}
-          {/each}
+        <div class="breadcrumb-bar" aria-label="Path breadcrumbs"
+          on:wheel|passive={(e) => { e.currentTarget.scrollLeft += e.deltaY }}>
+          <div class="crumbs">
+            {#each breadcrumbs as crumb, i}
+              <button
+                class="crumb"
+                data-drop-path={crumb.path}
+                class:drop-target={dragTargetPath === crumb.path}
+                type="button"
+                on:click={(event) => { releaseFocus(event); onNavigateSegment(crumb.path) }}
+                on:dragenter|preventDefault={(e) => onBreadcrumbDragOver(crumb.path, e)}
+                on:dragover|preventDefault={(e) => onBreadcrumbDragOver(crumb.path, e)}
+                on:dragleave={(e) => onBreadcrumbDragLeave(crumb.path, e)}
+                on:drop|preventDefault={(e) => onBreadcrumbDrop(crumb.path, e)}
+              >
+                {visibleText(crumb.label) || separatorChar}
+              </button>
+              {#if i < breadcrumbs.length - 1}
+                <span class="sep" class:windows={isWindows}>{separatorChar}</span>
+              {/if}
+            {/each}
+          </div>
         </div>
       {/if}
     </div>
@@ -281,9 +299,9 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
     {/if}
     {#if activity}
       <div class="pill progress" class:cancelling={activity.cancelling}>
-        <span>{activity.label}</span>
+        <span>{visibleText(activity.label)}</span>
         {#if activity.detail}
-          <span class="detail">{activity.detail}</span>
+          <span class="detail">{visibleText(activity.detail)}</span>
         {/if}
         <ProgressBar percent={activity.percent} label={activity.label} width="var(--topbar-progress-width)" height="var(--topbar-progress-height)" />
         {#if activity.percent !== null}
@@ -366,11 +384,6 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
     background: var(--bg-hover);
     color: var(--fg);
     border-color: var(--border-strong);
-  }
-
-  .nav-btn:focus,
-  .nav-btn:focus-visible {
-    outline: none;
   }
 
   .nav-btn svg {
@@ -463,16 +476,31 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
     color: var(--fg-muted);
   }
 
+  /* Read from the right, a path that does not fit keeps its end, the current folder, in view. The
+     folders before it can be scrolled to and reached with Tab. */
   .breadcrumb-bar {
     position: absolute;
     inset: 0;
+    direction: rtl;
+    pointer-events: none;
+    overflow: auto hidden;
+    scrollbar-width: none;
+  }
+
+  .breadcrumb-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .crumbs {
+    direction: ltr;
     display: flex;
     align-items: center;
     gap: var(--topbar-breadcrumb-gap);
+    width: max-content;
+    min-width: 100%;
+    height: 100%;
     padding: var(--topbar-input-padding-y) var(--topbar-input-padding-x);
     color: var(--fg);
-    pointer-events: none;
-    overflow: hidden;
     white-space: nowrap;
   }
 
@@ -488,12 +516,6 @@ import ProgressBar from '@/shared/ui/ProgressBar.svelte'
     display: inline-flex;
     align-items: center;
     transition: background 120ms ease;
-  }
-
-  .crumb:focus,
-  .crumb:focus-visible {
-    outline: none;
-    box-shadow: none;
   }
 
   .crumb:hover {

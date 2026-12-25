@@ -1,4 +1,5 @@
 use crate::{
+    fs_utils::attributes::{preserve_extended_attributes, preserve_permissions, preserve_times},
     runtime_lifecycle,
     undo::{move_with_fallback, temp_backup_path, Action},
 };
@@ -6,17 +7,46 @@ use crate::{
 use std::cell::RefCell;
 use std::{
     fs,
-    io::{ErrorKind, Read, Write},
-    path::Path,
+    io::{self, ErrorKind, Read, Write},
+    path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
 
 use super::{
     error::{ClipboardError, ClipboardErrorCode, ClipboardResult},
     owned_copy_paths::OwnedCopyPaths,
+    paste_record::{PasteRecord, Placed},
     progress::CopyProgress,
-    ClipboardMode, CopyProgressPayload,
+    rename_candidate, ClipboardMode, CopyProgressPayload,
 };
+
+/// Highest number tried when a name is taken.
+const MAX_NUMBERED_NAMES: usize = 10_000;
+
+/// Permissions of an output until its contents are complete.
+#[cfg(unix)]
+const OWNER_ONLY_FILE: u32 = 0o600;
+#[cfg(unix)]
+const OWNER_ONLY_DIRECTORY: u32 = 0o700;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopyPurpose {
+    /// One more item beside the original.
+    Duplicate,
+    /// Takes the place of the original, as a move to another filesystem does.
+    /// Keeps the user's attributes and ACLs as well, and needs an owned writer,
+    /// whose receipt can justify removing the source.
+    Relocate,
+    /// Like `Relocate`, for a recovered backup. Links in it are what the user had,
+    /// so they are copied as links.
+    Recover,
+}
+
+impl CopyPurpose {
+    fn replaces_original(self) -> bool {
+        self != Self::Duplicate
+    }
+}
 
 #[cfg(test)]
 type AfterMergeItemTestHook = Box<dyn FnMut(&Path)>;
@@ -81,35 +111,98 @@ fn emit_copy_progress(event: Option<&CopyProgress<'_>>, payload: CopyProgressPay
     }
 }
 
-fn preserve_copy_permissions(
+fn set_output_permissions(
     _src: &Path,
     _dest: &Path,
-    file: &fs::File,
+    output: &fs::File,
     permissions: fs::Permissions,
-    context: &str,
-) -> ClipboardResult<()> {
+) -> io::Result<()> {
     #[cfg(test)]
-    let result = crate::fs_utils::copy_test_hooks::hit(
+    crate::fs_utils::copy_test_hooks::hit(
         _src,
         _dest,
         crate::fs_utils::copy_test_hooks::Phase::SetPermissions,
         0,
-    )
-    .and_then(|()| file.set_permissions(permissions));
-    #[cfg(not(test))]
-    let result = file.set_permissions(permissions);
-    // MTP and other filesystems may have no Unix permission capability. Preserve
-    // modes where supported, but do not undo copied bytes for this refusal.
-    // Permission denial and all other errors still fail the operation.
-    match result {
-        Err(error) if error.kind() == ErrorKind::Unsupported => {
-            tracing::debug!("Copy destination does not support permission preservation");
-            Ok(())
-        }
-        result => result.map_err(|error| {
-            ClipboardError::from_io_error(ClipboardErrorCode::IoError, context, error)
-        }),
+    )?;
+    output.set_permissions(permissions)
+}
+
+/// Outputs are created for the owner only. A destination of the user's own that
+/// ignores that would let others read a private file, so refuse it while the
+/// output is empty. Where the mount assigns every file to someone else, its
+/// options decide who gets in, and that was the choice of whoever set it up.
+#[cfg(unix)]
+pub(super) fn ensure_output_stays_private(
+    src: &Path,
+    dest: &Path,
+    source: &fs::Metadata,
+    created: &fs::Metadata,
+    restrict: impl FnOnce() -> io::Result<()>,
+) -> ClipboardResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    const READABLE_BY_OTHERS: u32 = 0o044;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let mount_decides = created.uid() != unsafe { libc::geteuid() };
+    if mount_decides || created.mode() & !source.mode() & READABLE_BY_OTHERS == 0 {
+        return Ok(());
     }
+    match restrict() {
+        // Without permissions of its own, as on a phone, the mount as a whole
+        // decides who gets in.
+        Err(error) if error.kind() != ErrorKind::Unsupported => {
+            tracing::debug!(%error, "Copy destination refuses private permissions");
+            Err(ClipboardError::new(
+                ClipboardErrorCode::IoError,
+                format!(
+                    "{} is private, but files in {} can be read by everyone. Choose another folder, or let others read the original first",
+                    src.display(),
+                    dest.parent().unwrap_or(dest).display()
+                ),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn preserve_copy_permissions(
+    src: &Path,
+    dest: &Path,
+    source: &fs::Metadata,
+    created: &fs::Metadata,
+    output: &fs::File,
+    purpose: CopyPurpose,
+) -> io::Result<()> {
+    preserve_permissions(
+        source,
+        created,
+        purpose.replaces_original(),
+        |permissions| set_output_permissions(src, dest, output, permissions),
+    )
+}
+
+fn preserve_copy_times(dest: &Path, source: &fs::Metadata, output: &fs::File) {
+    if !crate::fs_utils::is_mtp_destination(dest) {
+        preserve_times(source, output);
+    }
+}
+
+fn open_directory_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
 }
 
 fn copy_dir(
@@ -118,7 +211,7 @@ fn copy_dir(
     app: Option<&tauri::AppHandle>,
     progress_event: Option<&CopyProgress<'_>>,
     cancel: Option<&AtomicBool>,
-    require_receipt: bool,
+    purpose: CopyPurpose,
 ) -> ClipboardResult<crate::undo::CopyReceipt> {
     let mut outputs = OwnedCopyPaths::default();
     let result = copy_dir_tracked(
@@ -128,7 +221,7 @@ fn copy_dir(
         progress_event,
         cancel,
         &mut outputs,
-        require_receipt,
+        purpose,
     );
     if let Err(error) = result {
         let retained = outputs.cleanup();
@@ -151,7 +244,7 @@ fn copy_dir_tracked(
     progress_event: Option<&CopyProgress<'_>>,
     cancel: Option<&AtomicBool>,
     outputs: &mut OwnedCopyPaths,
-    require_receipt: bool,
+    purpose: CopyPurpose,
 ) -> ClipboardResult<()> {
     tracing::info!(
         op = "copy",
@@ -160,17 +253,15 @@ fn copy_dir_tracked(
         staging = "direct",
         "transfer dispatch"
     );
-    let source_permissions = fs::metadata(src)
-        .map_err(|e| {
-            ClipboardError::from_io_error(ClipboardErrorCode::IoError, "Read source permissions", e)
-        })?
-        .permissions();
+    let source_meta = fs::metadata(src).map_err(|e| {
+        ClipboardError::from_io_error(ClipboardErrorCode::IoError, "Read source permissions", e)
+    })?;
     let mut builder = fs::DirBuilder::new();
     builder.recursive(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        builder.mode(OWNER_ONLY_DIRECTORY);
     }
     builder.create(dest).map_err(|e| {
         ClipboardError::from_io_error(
@@ -180,6 +271,16 @@ fn copy_dir_tracked(
         )
     })?;
     outputs.record_dir(dest);
+    let created = fs::symlink_metadata(dest).map_err(|e| {
+        ClipboardError::from_io_error(ClipboardErrorCode::IoError, "Read target permissions", e)
+    })?;
+    #[cfg(unix)]
+    ensure_output_stays_private(src, dest, &source_meta, &created, || {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = open_directory_nofollow(dest)?;
+        let owner_only = fs::Permissions::from_mode(OWNER_ONLY_DIRECTORY);
+        set_output_permissions(src, dest, &directory, owner_only)
+    })?;
     for entry in fs::read_dir(src).map_err(|e| {
         ClipboardError::from_io_error(
             ClipboardErrorCode::IoError,
@@ -205,14 +306,19 @@ fn copy_dir_tracked(
         if transfer_cancelled(cancel, app) {
             return Err(ClipboardError::cancelled());
         }
+        let target = dest.join(entry.file_name());
         if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            if purpose == CopyPurpose::Recover {
+                copy_link(&path, &target, outputs)?;
+                continue;
+            }
             return Err(ClipboardError::new(
                 ClipboardErrorCode::SymlinkUnsupported,
                 "Refusing to copy symlinks",
             ));
         }
-        let target = dest.join(entry.file_name());
-        if meta.is_dir() {
+        let result = if meta.is_dir() {
             ensure_not_child(&path, &target)?;
             copy_dir_tracked(
                 &path,
@@ -221,8 +327,8 @@ fn copy_dir_tracked(
                 progress_event,
                 cancel,
                 outputs,
-                require_receipt,
-            )?;
+                purpose,
+            )
         } else {
             copy_file_tracked(
                 &path,
@@ -232,9 +338,17 @@ fn copy_dir_tracked(
                 cancel,
                 None,
                 Some(outputs),
-                require_receipt,
-            )?;
-        }
+                purpose,
+            )
+            .map(|_| ())
+        };
+        result.map_err(|error| {
+            if is_destination_exists_error(&error) {
+                nested_name_taken(&path, &target, outputs)
+            } else {
+                error
+            }
+        })?;
     }
     if !outputs.directory_matches(dest) {
         return Err(ClipboardError::new(
@@ -242,22 +356,7 @@ fn copy_dir_tracked(
             "Copy destination directory changed; retained outputs",
         ));
     }
-    let mut directory_options = fs::File::options();
-    directory_options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        directory_options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        directory_options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let directory = directory_options.open(dest).map_err(|error| {
+    let directory = open_directory_nofollow(dest).map_err(|error| {
         ClipboardError::from_io_error(ClipboardErrorCode::IoError, "Open copied directory", error)
     })?;
     if !outputs.directory_handle_matches(dest, &directory) {
@@ -266,14 +365,60 @@ fn copy_dir_tracked(
             "Copy destination directory changed; retained outputs",
         ));
     }
-    preserve_copy_permissions(
-        src,
-        dest,
-        &directory,
-        source_permissions,
-        "Set directory permissions",
+    // After the contents: adding them changes the folder's date, and a
+    // read-only mode would have kept them out.
+    if purpose.replaces_original() {
+        if let Ok(source) = open_directory_nofollow(src) {
+            preserve_extended_attributes(&source, &directory);
+        }
+    }
+    preserve_copy_permissions(src, dest, &source_meta, &created, &directory, purpose).map_err(
+        |e| {
+            ClipboardError::from_io_error(
+                ClipboardErrorCode::IoError,
+                "Set directory permissions",
+                e,
+            )
+        },
     )?;
+    preserve_copy_times(dest, &source_meta, &directory);
     Ok(())
+}
+
+#[cfg(unix)]
+fn copy_link(src: &Path, dest: &Path, outputs: &mut OwnedCopyPaths) -> ClipboardResult<()> {
+    fs::read_link(src)
+        .and_then(|target| {
+            std::os::unix::fs::symlink(&target, dest)?;
+            outputs.record_link(dest, target);
+            Ok(())
+        })
+        .map_err(|error| {
+            ClipboardError::from_io_error(
+                ClipboardErrorCode::IoError,
+                &format!("Failed to copy link {}", src.display()),
+                error,
+            )
+        })
+}
+
+/// Inside a folder this copy just created, a name can only be taken by another
+/// program, or by a sibling whose name the destination does not tell apart.
+/// Not `DestinationExists`: a new name for the whole folder would not help.
+fn nested_name_taken(src: &Path, target: &Path, outputs: &OwnedCopyPaths) -> ClipboardError {
+    let message = match outputs.same_item_name(target) {
+        Some(other) => format!(
+            "The destination cannot tell {} and {} apart, perhaps because it ignores upper and lower case. Rename one of them and try again",
+            src.with_file_name(other).display(),
+            src.display()
+        ),
+        None => format!(
+            "Could not copy {}: {} already exists. Another program may have created it, or the destination ignores upper and lower case",
+            src.display(),
+            target.display()
+        ),
+    };
+    ClipboardError::new(ClipboardErrorCode::IoError, message)
 }
 
 pub(super) fn backup_existing_target(
@@ -330,11 +475,107 @@ pub(super) fn backup_existing_target(
     Ok(())
 }
 
+/// Copies or moves `src` to `base`, or to the first free numbered name from
+/// `number` on. Only a taken name for the item itself leads to another number.
+pub(super) fn transfer_numbered(
+    src: &Path,
+    base: &Path,
+    mut number: usize,
+    paste: &mut PasteRecord,
+    app: Option<&tauri::AppHandle>,
+    progress_event: Option<&CopyProgress<'_>>,
+    cancel: Option<&AtomicBool>,
+) -> ClipboardResult<PathBuf> {
+    loop {
+        if transfer_cancelled(cancel, app) {
+            return Err(ClipboardError::cancelled());
+        }
+        let target = rename_candidate(base, number);
+        let may_continue = number < MAX_NUMBERED_NAMES;
+        // Only saves work: creating the target is what decides.
+        if may_continue && matches!(metadata_if_exists_nofollow(&target), Ok(Some(_))) {
+            number += 1;
+            continue;
+        }
+        match transfer(src, &target, paste, app, progress_event, cancel) {
+            Err(error) if may_continue && is_destination_exists_error(&error) => number += 1,
+            result => return result.map(|()| target),
+        }
+    }
+}
+
+/// Copies or moves one item to exactly `target`, never replacing anything.
+fn transfer(
+    src: &Path,
+    target: &Path,
+    paste: &mut PasteRecord,
+    app: Option<&tauri::AppHandle>,
+    progress_event: Option<&CopyProgress<'_>>,
+    cancel: Option<&AtomicBool>,
+) -> ClipboardResult<()> {
+    let action = match paste.mode {
+        ClipboardMode::Copy => Action::Copy {
+            receipt: copy_entry(src, target, app, progress_event, cancel)?,
+            from: src.to_path_buf(),
+            to: target.to_path_buf(),
+        },
+        ClipboardMode::Cut => {
+            move_entry(src, target, app, progress_event, cancel)?;
+            Action::Move {
+                from: src.to_path_buf(),
+                to: target.to_path_buf(),
+            }
+        }
+    };
+    paste.actions.push(action);
+    paste.record(target, Placed::Created);
+    Ok(())
+}
+
+/// Folders merge, and anything else replaces what was at `target` before the
+/// paste. What an earlier item of the same paste put there is never replaced:
+/// `src` then gets a numbered name. Returns where the item ended up.
+pub(super) fn transfer_overwriting(
+    src: &Path,
+    src_meta: &fs::Metadata,
+    target: &Path,
+    paste: &mut PasteRecord,
+    app: Option<&tauri::AppHandle>,
+    progress_event: Option<&CopyProgress<'_>>,
+    cancel: Option<&AtomicBool>,
+) -> ClipboardResult<PathBuf> {
+    if let Some(target_meta) = metadata_if_exists_nofollow(target)? {
+        if target_meta.file_type().is_symlink() {
+            return Err(ClipboardError::new(
+                ClipboardErrorCode::SymlinkUnsupported,
+                "Refusing to overwrite symlinks",
+            ));
+        }
+        // Prevent deleting parent/ancestor of the source.
+        if src.starts_with(target) {
+            return Err(ClipboardError::invalid_input(
+                "Cannot overwrite a parent directory of the source item",
+            ));
+        }
+        let placed = paste.placed(target);
+        // If both are dirs, merge instead of deleting target (Windows Explorer behavior).
+        if src_meta.is_dir() && target_meta.is_dir() && placed != Some(Placed::Created) {
+            merge_dir(src, target, paste, app, progress_event, cancel)?;
+            return Ok(target.to_path_buf());
+        }
+        if placed.is_some() {
+            return transfer_numbered(src, target, 1, paste, app, progress_event, cancel);
+        }
+        backup_existing_target(target, &mut paste.actions)?;
+    }
+    transfer(src, target, paste, app, progress_event, cancel)?;
+    Ok(target.to_path_buf())
+}
+
 pub(super) fn merge_dir(
     src: &Path,
     dest: &Path,
-    mode: ClipboardMode,
-    actions: &mut Vec<Action>,
+    paste: &mut PasteRecord,
     app: Option<&tauri::AppHandle>,
     progress_event: Option<&CopyProgress<'_>>,
     cancel: Option<&AtomicBool>,
@@ -361,6 +602,7 @@ pub(super) fn merge_dir(
             "Merge requires both source and target to be directories",
         ));
     }
+    paste.record(dest, Placed::MergedInto);
 
     for entry in fs::read_dir(src).map_err(|e| {
         ClipboardError::from_io_error(
@@ -394,71 +636,12 @@ pub(super) fn merge_dir(
             return Err(ClipboardError::cancelled());
         }
         let target = dest.join(entry.file_name());
-        let target_meta = metadata_if_exists_nofollow(&target)?;
-        if meta.is_dir() {
-            if matches!(target_meta, Some(ref m) if m.file_type().is_symlink()) {
-                return Err(ClipboardError::new(
-                    ClipboardErrorCode::SymlinkUnsupported,
-                    "Refusing to overwrite symlinks",
-                ));
-            }
-            if matches!(target_meta, Some(ref m) if m.is_dir()) {
-                merge_dir(&path, &target, mode, actions, app, progress_event, cancel)?;
-            } else {
-                if target_meta.is_some() {
-                    backup_existing_target(&target, actions)?;
-                }
-                match mode {
-                    ClipboardMode::Copy => {
-                        let receipt = copy_dir(&path, &target, app, progress_event, cancel, false)?;
-                        actions.push(Action::Copy {
-                            from: path.clone(),
-                            to: target.clone(),
-                            receipt,
-                        });
-                    }
-                    ClipboardMode::Cut => {
-                        move_entry(&path, &target, app, progress_event, cancel)?;
-                        actions.push(Action::Move {
-                            from: path.clone(),
-                            to: target.clone(),
-                        });
-                    }
-                }
-            }
-        } else {
-            if matches!(target_meta, Some(ref m) if m.file_type().is_symlink()) {
-                return Err(ClipboardError::new(
-                    ClipboardErrorCode::SymlinkUnsupported,
-                    "Refusing to overwrite symlinks",
-                ));
-            }
-            if target_meta.is_some() {
-                backup_existing_target(&target, actions)?;
-            }
-            match mode {
-                ClipboardMode::Copy => {
-                    let receipt = copy_entry(&path, &target, app, progress_event, cancel)?;
-                    actions.push(Action::Copy {
-                        from: path.clone(),
-                        to: target.clone(),
-                        receipt,
-                    });
-                }
-                ClipboardMode::Cut => {
-                    move_entry(&path, &target, app, progress_event, cancel)?;
-                    actions.push(Action::Move {
-                        from: path.clone(),
-                        to: target.clone(),
-                    });
-                }
-            }
-        }
+        transfer_overwriting(&path, &meta, &target, paste, app, progress_event, cancel)?;
         #[cfg(test)]
         run_after_merge_item_test_hook(&path);
     }
 
-    if let ClipboardMode::Cut = mode {
+    if let ClipboardMode::Cut = paste.mode {
         // Remove source directory but keep an empty backup so undo can recreate it
         // before moving items back.
         let backup = temp_backup_path(src).map_err(ClipboardError::from)?;
@@ -494,7 +677,7 @@ pub(super) fn merge_dir(
                 e,
             )
         })?;
-        actions.push(Action::Delete {
+        paste.actions.push(Action::Delete {
             path: src.to_path_buf(),
             backup,
             protection: None,
@@ -510,16 +693,23 @@ pub(super) fn copy_entry(
     progress_event: Option<&CopyProgress<'_>>,
     cancel: Option<&AtomicBool>,
 ) -> ClipboardResult<crate::undo::CopyReceipt> {
-    copy_entry_with_receipt(src, dest, app, progress_event, cancel, false)
+    copy_entry_for(
+        src,
+        dest,
+        app,
+        progress_event,
+        cancel,
+        CopyPurpose::Duplicate,
+    )
 }
 
-pub(super) fn copy_entry_with_receipt(
+pub(super) fn copy_entry_for(
     src: &Path,
     dest: &Path,
     app: Option<&tauri::AppHandle>,
     progress_event: Option<&CopyProgress<'_>>,
     cancel: Option<&AtomicBool>,
-    require_receipt: bool,
+    purpose: CopyPurpose,
 ) -> ClipboardResult<crate::undo::CopyReceipt> {
     // Reading a recovery source is protected by its caller's read lease. Only
     // guard the destination here, otherwise a recovery reader would wait on itself.
@@ -560,7 +750,7 @@ pub(super) fn copy_entry_with_receipt(
     }
     let result = if meta.is_dir() {
         ensure_not_child(src, dest)?;
-        copy_dir(src, dest, app, progress_event, cancel, require_receipt)
+        copy_dir(src, dest, app, progress_event, cancel, purpose)
     } else {
         if transfer_cancelled(cancel, app) {
             return Err(ClipboardError::cancelled());
@@ -575,7 +765,7 @@ pub(super) fn copy_entry_with_receipt(
             cancel,
             size_hint,
             Some(&mut outputs),
-            require_receipt,
+            purpose,
         )?;
         Ok(outputs.receipt(dest))
     };
@@ -609,7 +799,7 @@ pub(super) fn copy_file_best_effort(
         cancel,
         total_hint,
         None,
-        false,
+        CopyPurpose::Duplicate,
     )
 }
 
@@ -622,14 +812,14 @@ fn copy_file_tracked(
     cancel: Option<&AtomicBool>,
     total_hint: Option<u64>,
     outputs: Option<&mut OwnedCopyPaths>,
-    _require_receipt: bool,
+    purpose: CopyPurpose,
 ) -> ClipboardResult<u64> {
     if transfer_cancelled(cancel, app) {
         return Err(ClipboardError::cancelled());
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if !_require_receipt && (is_gvfs_path(src) || is_gvfs_path(dest)) {
+        if purpose == CopyPurpose::Duplicate && (is_gvfs_path(src) || is_gvfs_path(dest)) {
             // GIO owns the output handle; a later path lookup is not an ownership
             // receipt. Retain uncertain outputs and never retry through local I/O.
             tracing::info!(
@@ -651,10 +841,9 @@ fn copy_file_tracked(
 
     tracing::info!(
         op = "copy",
-        backend = if _require_receipt {
-            "owned-stream-receipt"
-        } else {
-            "owned-stream"
+        backend = match purpose {
+            CopyPurpose::Relocate | CopyPurpose::Recover => "owned-stream-receipt",
+            CopyPurpose::Duplicate => "owned-stream",
         },
         kind = "file",
         staging = "direct",
@@ -669,12 +858,9 @@ fn copy_file_tracked(
             e,
         )
     })?;
-    let permissions = reader
-        .metadata()
-        .map_err(|e| {
-            ClipboardError::from_io_error(ClipboardErrorCode::IoError, "Read source permissions", e)
-        })?
-        .permissions();
+    let source_meta = reader.metadata().map_err(|e| {
+        ClipboardError::from_io_error(ClipboardErrorCode::IoError, "Read source permissions", e)
+    })?;
     let source_state = crate::fs_utils::FileState::from_file(&reader).map_err(|error| {
         ClipboardError::from_io_error(
             ClipboardErrorCode::IoError,
@@ -686,8 +872,8 @@ fn copy_file_tracked(
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(permissions.mode() & 0o777);
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(OWNER_ONLY_FILE);
     }
     let writer = options.open(dest).map_err(|e| {
         ClipboardError::from_io_error(
@@ -698,6 +884,24 @@ fn copy_file_tracked(
     })?;
     // Capture ownership from the open handle, never from a replaceable path.
     let target_identity = crate::fs_utils::FileIdentity::from_file(&writer);
+    let created = writer.metadata().map_err(|e| {
+        ClipboardError::from_io_error(ClipboardErrorCode::IoError, "Read target permissions", e)
+    })?;
+    #[cfg(unix)]
+    if let Err(error) = ensure_output_stays_private(src, dest, &source_meta, &created, || {
+        use std::os::unix::fs::PermissionsExt;
+        let owner_only = fs::Permissions::from_mode(OWNER_ONLY_FILE);
+        set_output_permissions(src, dest, &writer, owner_only)
+    }) {
+        // Still the empty file from above, so nobody's data can be lost.
+        if target_identity
+            .as_ref()
+            .is_some_and(|identity| identity.matches(dest))
+        {
+            let _ = fs::remove_file(dest);
+        }
+        return Err(error);
+    }
     #[cfg(test)]
     let mut reader = crate::fs_utils::copy_test_hooks::TestFile::new(reader, src, dest);
     #[cfg_attr(test, allow(unused_mut))]
@@ -793,7 +997,21 @@ fn copy_file_tracked(
                 ));
             }
         }
-        preserve_copy_permissions(src, dest, &writer, permissions, "Set file permissions")?;
+        // A read-only mode would keep the attributes out, and the recorded state
+        // compares the date, so this order matters.
+        if purpose.replaces_original() {
+            preserve_extended_attributes(&reader, &writer);
+        }
+        preserve_copy_permissions(src, dest, &source_meta, &created, &writer, purpose).map_err(
+            |e| {
+                ClipboardError::from_io_error(
+                    ClipboardErrorCode::IoError,
+                    "Set file permissions",
+                    e,
+                )
+            },
+        )?;
+        preserve_copy_times(dest, &source_meta, &writer);
         let completed_state = crate::fs_utils::FileState::from_file(&writer).map_err(|error| {
             ClipboardError::from_io_error(
                 ClipboardErrorCode::IoError,
@@ -890,7 +1108,7 @@ fn copy_file_tracked(
             })?;
         if let Some(outputs) = outputs {
             // Use the pre-sync version, never adopt an edit after verification.
-            outputs.record_file(dest, completed_state);
+            outputs.record_file(dest, completed_state.with_content(digest.finalize()));
         }
         emit_copy_progress(
             progress_event,
@@ -1014,7 +1232,14 @@ pub(super) fn move_entry(
             // Choose the owned stream writer before any fallback copy starts.
             // GIO copy does not expose its writer identity; do not adopt a late
             // path lookup as a receipt or retry a write to obtain one.
-            let receipt = copy_entry_with_receipt(src, dest, app, progress_event, cancel, true)?;
+            let receipt = copy_entry_for(
+                src,
+                dest,
+                app,
+                progress_event,
+                cancel,
+                CopyPurpose::Relocate,
+            )?;
             if transfer_cancelled(cancel, app) {
                 return Err(ClipboardError::cancelled().with_context(format!(
                     "Copy retained at {}; source not removed",

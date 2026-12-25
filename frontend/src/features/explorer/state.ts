@@ -1,6 +1,6 @@
 import { getErrorMessage, normalizeError } from '@/shared/lib/error'
 import { get } from 'svelte/store'
-import type { Entry, Location, SortField } from './model/types'
+import type { Entry, Listing, Location, SortField } from './model/types'
 import { isUnderMount, normalizePath, parentPath } from './utils'
 import { openEntry } from './services/files.service'
 import {
@@ -83,6 +83,7 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
     clearFacetCache,
     ensureColumnFacets,
     resetColumnFilter,
+    resetAllColumnFilters,
     toggleColumnFilter,
   } = createFilteringSlice({
     entries,
@@ -98,9 +99,19 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
   let searchRunId = 0
   let cancelActiveSearch: (() => void) | null = null
   let activeSearchCancelId: string | null = null
-  let directoryRequest: { id: number; metadata: Map<string, Entry>; ownsLoading: boolean } | null = null
+  // In search mode: the query whose results are listed, '' once they were
+  // cleared for a new draft, or null while the folder itself is listed.
+  let listedQuery: string | null = null
+  let resultsSorted = false
+
+  // One load or search owns the listing at a time. Whoever owns it last clears
+  // the loading indicator, whichever request turned it on.
+  type ActiveLoad = { navigation: boolean; metadata: Map<string, Entry> }
+  let activeLoad: ActiveLoad | null = null
+  let postponedRefresh: (() => Promise<unknown>) | null = null
+
   const invalidateSearchRun = () => {
-    directoryRequest = null
+    activeLoad = null
     const cancelId = activeSearchCancelId
     activeSearchCancelId = null
     if (cancelId) {
@@ -111,10 +122,82 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
     cancelActiveSearch = null
   }
 
+  /**
+   * Claims the listing. Returns null when a refresh has to wait: refreshing the
+   * folder being left must not cancel the navigation away from it.
+   */
+  const beginLoad = (
+    refresh: boolean,
+    { silent = false, showLoading = !silent }: { silent?: boolean; showLoading?: boolean },
+    refreshLater: () => Promise<unknown>,
+  ): ActiveLoad | null => {
+    if (refresh && activeLoad?.navigation) {
+      postponedRefresh = refreshLater
+      return null
+    }
+    if (refresh) postponedRefresh = null
+    if (showLoading) loading.set(true)
+    if (silent) {
+      // Background work leaves messages alone that the user may still be reading.
+      invalidateFacetCache()
+    } else {
+      clearFacetCache()
+      error.set('')
+      networkNotice.set('')
+    }
+    invalidateSearchRun()
+    searchRunning.set(false)
+    const load: ActiveLoad = { navigation: !refresh, metadata: new Map() }
+    activeLoad = load
+    return load
+  }
+
+  const endLoad = (load: ActiveLoad, listed: boolean) => {
+    if (activeLoad !== load) return
+    activeLoad = null
+    loading.set(false)
+    const refresh = postponedRefresh
+    postponedRefresh = null
+    // The navigation did not leave after all, so catch up on what it held back.
+    if (!listed) void refresh?.()
+  }
+
+  const showLocation = (path: string) => {
+    if (path === get(current)) return
+    current.set(path)
+    resetAllColumnFilters()
+  }
+
+  // Set by a failed background refresh and cleared again by the next good one.
+  let refreshError: string | null = null
+
+  let skippedNames = 0
+  const reportSkippedNames = (count: number | undefined, refresh: boolean) => {
+    const next = count ?? 0
+    if (next > (refresh ? skippedNames : 0)) callbacks.onNamesSkipped?.(next)
+    skippedNames = next
+  }
+
+  const watchFolder = async (path: string) => {
+    try {
+      await watchDir(path)
+    } catch (err) {
+      console.warn(`No live updates for ${path}`, err)
+    }
+  }
+
   const sortPayload = () => ({
     field: get(sortField),
     direction: get(sortDirection),
   })
+
+  /** The order can change while the backend is still sorting the way it was asked to. */
+  const inCurrentOrder = (list: Entry[], requested: ReturnType<typeof sortPayload>) => {
+    const sort = sortPayload()
+    return sort.field === requested.field && sort.direction === requested.direction
+      ? list
+      : sortExplorerEntriesInMemory(list, sort)
+  }
 
   const isCloudDirectoryPath = (where: string) => where.startsWith('rclone://')
 
@@ -178,12 +261,18 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
         return `Cloud folder loading requires rclone to be installed and available in PATH.${recovery}`
       case 'invalid_config':
         return `Cloud folder loading failed because the configured rclone remote is missing or invalid.${recovery}`
+      case 'auth_required':
+        return `Cloud sign-in is required or has expired. Reconnect the rclone remote.${recovery}`
+      case 'rate_limited':
+        return 'The cloud provider is limiting requests. Wait a bit and try again.'
       case 'cloud_disabled':
         return 'Cloud folders via rclone are disabled in Settings.'
       default:
         return `${message}${recovery}`
     }
   }
+
+  type LoadResult = { ok: true } | { ok: false; code?: string; message: string }
 
   const loadDetailed = async (
     path?: string,
@@ -194,7 +283,7 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
       showLoadingIndicator?: boolean
       forceRefresh?: boolean
     } = {},
-  ) => {
+  ): Promise<LoadResult> => {
     const {
       recordHistory = true,
       silent = false,
@@ -202,59 +291,58 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
       showLoadingIndicator = !silent,
       forceRefresh = false,
     } = opts
-    // A silent refresh can replace foreground work before the delayed indicator
-    // is visible. Transfer ownership instead of leaving its requested state set.
-    const ownsLoading = showLoadingIndicator || directoryRequest?.ownsLoading === true
-    if (showLoadingIndicator) {
-      loading.set(true)
+    const refresh = !recordHistory && !!path && path === get(current)
+    if (refresh && get(searchMode) && listedQuery !== null && !activeLoad?.navigation) {
+      // Refreshing results repeats the search; only an explicit act leaves it.
+      if (!silent) await repeatSearch()
+      return { ok: true }
     }
-    clearFacetCache()
-    error.set('')
-    networkNotice.set('')
-    invalidateSearchRun()
-    searchRunning.set(false)
-    const request = { id: searchRunId, metadata: new Map<string, Entry>(), ownsLoading }
-    directoryRequest = request
-    const currentAtStart = get(current)
+    const request = beginLoad(refresh, { silent, showLoading: showLoadingIndicator }, () =>
+      get(searchMode) && listedQuery !== null
+        ? repeatSearch({ keepError: true })
+        : loadDetailed(path, { recordHistory: false, silent: true, forceRefresh }))
+    if (!request) return { ok: false, code: 'cancelled', message: '' }
+    let listed = false
     const requestedSort = sortPayload()
     try {
       const result = await listDir(path, requestedSort, progressEvent, forceRefresh)
-      if (directoryRequest !== request || request.id !== searchRunId) return { ok: false as const, code: 'cancelled', message: '' }
-      const sameDirectory = result.current === get(current) && currentAtStart === result.current
+      if (activeLoad !== request) return { ok: false, code: 'cancelled', message: '' }
+      const sameDirectory = result.current === get(current)
       const stableRefresh = silent && sameDirectory && isGvfsPath(result.current)
       const previous = get(entries)
       let next = reconcileDirectorySnapshot(sameDirectory ? previous : [], result, stableRefresh, request.metadata)
-      if (isGvfsPath(result.current) && !stableRefresh) {
-        next = sortExplorerEntriesInMemory(next, requestedSort)
-      }
-      if (result.current !== get(current)) current.set(result.current)
+      next = isGvfsPath(result.current) && !stableRefresh
+        ? sortExplorerEntriesInMemory(next, sortPayload())
+        : inCurrentOrder(next, requestedSort)
+      listed = true
+      listedQuery = null
+      if (get(error) === refreshError) error.set('')
+      showLocation(result.current)
       if (next !== previous) {
         entries.set(next)
         callbacks.onEntriesChanged?.()
       }
-      if (!stableRefresh) callbacks.onCurrentChange?.(result.current)
+      if (!refresh || !sameDirectory) callbacks.onCurrentChange?.(result.current)
+      reportSkippedNames(result.unrepresentableNames, refresh)
       if (recordHistory) {
         pushHistory({ type: 'dir', path: result.current })
       }
-      if (!stableRefresh) await watchDir(result.current)
-      return { ok: true as const }
+      if (!stableRefresh) void watchFolder(result.current)
+      return { ok: true }
     } catch (err) {
-      if (directoryRequest !== request || request.id !== searchRunId) return { ok: false as const, code: 'cancelled', message: '' }
+      if (activeLoad !== request) return { ok: false, code: 'cancelled', message: '' }
       const normalized = normalizeError(err)
       if (isCloudDirectoryPath(path ?? '') && normalized.code === 'cancelled') {
-        error.set('')
-        return { ok: false as const, code: normalized.code, message: normalized.message }
+        return { ok: false, code: normalized.code, message: normalized.message }
       }
       const message = isCloudDirectoryPath(path ?? '')
         ? userCloudDirectoryErrorMessage(normalized.code, normalized.message)
         : getErrorMessage(err)
+      if (silent) refreshError = message
       error.set(message)
-      return { ok: false as const, code: normalized.code, message }
+      return { ok: false, code: normalized.code, message }
     } finally {
-      if (directoryRequest === request && request.id === searchRunId && request.ownsLoading) {
-        loading.set(false)
-      }
-      if (directoryRequest === request) directoryRequest = null
+      endLoad(request, listed)
     }
   }
 
@@ -275,8 +363,8 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
     const pending = new Map(updates.map(entry => [entry.path, entry]))
     // Metadata events can beat the initial list reply. Keep them with that
     // request, and apply only to placeholders in its authoritative snapshot.
-    if (directoryRequest) {
-      for (const [path, entry] of pending) directoryRequest.metadata.set(path, entry)
+    if (activeLoad) {
+      for (const [path, entry] of pending) activeLoad.metadata.set(path, entry)
     }
     const previous = get(entries)
     const next = applyDirectoryMetadata(previous, pending)
@@ -286,123 +374,80 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
     }
   }
 
-  const loadRecent = async (recordHistory = true, applySort = false) => {
-    loading.set(true)
-    clearFacetCache()
-    error.set('')
-    networkNotice.set('')
-    invalidateSearchRun()
-    const request = searchRunId
-    searchRunning.set(false)
+  type View = { type: Exclude<Location['type'], 'dir'>; name: string; label?: string }
+  type ViewListing = Omit<Listing, 'pendingMetadataPaths'>
+
+  const loadView = async (
+    view: View,
+    recordHistory: boolean,
+    list: (isActive: () => boolean) => Promise<ViewListing | null>,
+    silent = false,
+  ): Promise<void> => {
+    const refresh = !recordHistory && get(current) === view.name
+    const request = beginLoad(refresh, { silent }, () => loadView(view, false, list, true))
+    if (!request) return
+    let listed = false
     try {
-      const sortArg = applySort ? sortPayload() : null
-      const result = await listRecent(sortArg)
-      if (request !== searchRunId) return
-      current.set(result.current)
-      entries.set(mapNameLower(result.entries))
+      const isActive = () => activeLoad === request
+      const result = await list(isActive)
+      if (!isActive() || !result) return
+      listed = true
+      listedQuery = null
+      showLocation(result.current)
+      entries.set(result.entries)
       callbacks.onEntriesChanged?.()
-      callbacks.onCurrentChange?.(result.current)
+      if (!refresh) callbacks.onCurrentChange?.(view.label ?? result.current)
+      reportSkippedNames(result.unrepresentableNames, refresh)
       if (recordHistory) {
-        pushHistory({ type: 'recent' })
+        pushHistory({ type: view.type })
       }
     } catch (err) {
-      if (request !== searchRunId) return
-      error.set(getErrorMessage(err))
+      if (activeLoad === request) error.set(getErrorMessage(err))
     } finally {
-      if (request === searchRunId) loading.set(false)
+      endLoad(request, listed)
     }
   }
 
-  const loadStarred = async (recordHistory = true) => {
-    loading.set(true)
-    clearFacetCache()
-    error.set('')
-    networkNotice.set('')
-    invalidateSearchRun()
-    const request = searchRunId
-    searchRunning.set(false)
-    try {
-      const result = await listStarred(sortPayload())
-      if (request !== searchRunId) return
-      current.set(result.current)
-      entries.set(mapNameLower(result.entries))
-      callbacks.onEntriesChanged?.()
-      callbacks.onCurrentChange?.(result.current)
-      if (recordHistory) {
-        pushHistory({ type: 'starred' })
-      }
-    } catch (err) {
-      if (request !== searchRunId) return
-      error.set(getErrorMessage(err))
-    } finally {
-      if (request === searchRunId) loading.set(false)
-    }
+  const loadRecent = (recordHistory = true, applySort = false) =>
+    loadView({ type: 'recent', name: 'Recent' }, recordHistory, async () => {
+      const result = await listRecent(applySort ? sortPayload() : null)
+      return { ...result, entries: mapNameLower(result.entries) }
+    })
+
+  const loadStarred = (recordHistory = true) =>
+    loadView({ type: 'starred', name: 'Starred' }, recordHistory, async () => {
+      const sort = sortPayload()
+      const result = await listStarred(sort)
+      return { ...result, entries: inCurrentOrder(mapNameLower(result.entries), sort) }
+    })
+
+  const listVisibleNetworkEntries = async (forceRefresh: boolean) => {
+    const networkEntries = await listNetworkEntries(forceRefresh)
+    return get(cloudEnabled)
+      ? networkEntries
+      : networkEntries.filter((entry) => !isCloudDirectoryPath(entry.path))
   }
 
-  const loadNetwork = async (
+  const loadNetwork = (
     recordHistory = true,
     options: { forceRefresh?: boolean } = {},
-  ) => {
-    loading.set(true)
-    clearFacetCache()
-    error.set('')
-    networkNotice.set('')
-    invalidateSearchRun()
-    const request = searchRunId
-    searchRunning.set(false)
-    try {
+  ) =>
+    loadView({ type: 'network', name: 'Network' }, recordHistory, async (isActive) => {
       const mounts = await listMounts()
-      if (request !== searchRunId) return
+      if (!isActive()) return null
       partitions.set(mounts)
-      const listedNetworkEntries = await listNetworkEntries(options.forceRefresh === true)
-      if (request !== searchRunId) return
-      const networkEntries = get(cloudEnabled)
-        ? listedNetworkEntries
-        : listedNetworkEntries.filter((entry) => !isCloudDirectoryPath(entry.path))
-      // Finish asynchronous setup before publishing the location. Its UI
-      // subscribers reset search state and can invalidate this request.
-      await refreshNetworkNotice(networkEntries, () => request === searchRunId)
-      if (request !== searchRunId) return
-      current.set('Network')
-      entries.set(sortExplorerEntriesInMemory(networkEntries, sortPayload()))
-      callbacks.onEntriesChanged?.()
-      callbacks.onCurrentChange?.('Network')
-      if (recordHistory) {
-        pushHistory({ type: 'network' })
-      }
-    } catch (err) {
-      if (request !== searchRunId) return
-      error.set(getErrorMessage(err))
-    } finally {
-      if (request === searchRunId) loading.set(false)
-    }
-  }
+      const networkEntries = await listVisibleNetworkEntries(options.forceRefresh === true)
+      if (!isActive()) return null
+      await refreshNetworkNotice(networkEntries, isActive)
+      return { current: 'Network', entries: sortExplorerEntriesInMemory(networkEntries, sortPayload()) }
+    })
 
-  const loadTrash = async (recordHistory = true) => {
-    loading.set(true)
-    clearFacetCache()
-    error.set('')
-    networkNotice.set('')
-    invalidateSearchRun()
-    const request = searchRunId
-    searchRunning.set(false)
-    try {
-      const result = await listTrash(sortPayload())
-      if (request !== searchRunId) return
-      current.set('Trash')
-      entries.set(mapNameLower(result.entries))
-      callbacks.onEntriesChanged?.()
-      callbacks.onCurrentChange?.('Wastebasket')
-      if (recordHistory) {
-        pushHistory({ type: 'trash' })
-      }
-    } catch (err) {
-      if (request !== searchRunId) return
-      error.set(getErrorMessage(err))
-    } finally {
-      if (request === searchRunId) loading.set(false)
-    }
-  }
+  const loadTrash = (recordHistory = true) =>
+    loadView({ type: 'trash', name: 'Trash', label: 'Wastebasket' }, recordHistory, async () => {
+      const sort = sortPayload()
+      const result = await listTrash(sort)
+      return { ...result, current: 'Trash', entries: inCurrentOrder(mapNameLower(result.entries), sort) }
+    })
 
   const navigateTo = async (loc: Location, recordHistory = false) => {
     switch (loc.type) {
@@ -460,6 +505,7 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
   const refreshForSort = createSortRefreshDispatcher({
     hasActiveSearchSortTarget: () => get(searchMode) && get(filter).trim().length > 0,
     sortActiveSearchEntries: () => {
+      resultsSorted = true
       entries.set(sortExplorerEntriesInMemory(get(entries), sortPayload()))
     },
     getCurrentWhere: () => get(current),
@@ -469,7 +515,8 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
     loadTrashForSort: () => loadTrash(false),
     loadDirectoryForSort: async (where) => {
       if (isCloudDirectoryPath(where) || isGvfsPath(where)) {
-        if (isGvfsPath(where)) {
+        // Drop a refresh that is still in the old order, never a navigation.
+        if (isGvfsPath(where) && !activeLoad?.navigation) {
           invalidateSearchRun()
           loading.set(false)
         }
@@ -498,7 +545,7 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
 
   const toggleStar = async (entry: Entry) => {
     try {
-      const newState = await toggleStarService(entry.path)
+      const newState = await toggleStarService(entry.path, entry.kind === 'dir')
       const where = get(current)
       if (where === 'Starred' && !newState) {
         entries.update((list) => removeEntryByPath(list, entry.path))
@@ -531,17 +578,14 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
 
   // Search mode and streaming orchestration (high-churn hotspot).
   const cancelSearch = () => {
-    const hadActiveSearch = activeSearchCancelId !== null || get(searchRunning)
-    const hadDirectoryLoading = directoryRequest?.ownsLoading === true
     invalidateSearchRun()
     searchRunning.set(false)
-    if (hadActiveSearch || hadDirectoryLoading) {
-      loading.set(false)
-    }
+    loading.set(false)
   }
 
   const clearSearchResults = () => {
     cancelSearch()
+    listedQuery = ''
     entries.set([])
     error.set('')
     clearFacetCache()
@@ -570,7 +614,7 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
     }
   }
 
-  const runSearch = createSearchSession({
+  const searchSession = createSearchSession({
     entries,
     loading,
     error,
@@ -581,6 +625,8 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
     clearFacetCache,
     emptyListingFacets,
     onEntriesChanged: callbacks.onEntriesChanged,
+    reportSkippedNames,
+    sortRefreshed: (list) => (resultsSorted ? sortExplorerEntriesInMemory(list, sortPayload()) : list),
     getErrorMessage,
     loadCurrentForEmptyNeedle: () => load(get(current), { recordHistory: false }),
     sortPayload,
@@ -595,6 +641,16 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
       activeSearchCancelId = id
     },
   })
+
+  const runSearch = (query: string) => {
+    listedQuery = query.trim() || null
+    resultsSorted = false
+    return searchSession(query)
+  }
+
+  const repeatSearch = async (options: { keepError?: boolean } = {}) => {
+    if (listedQuery) await searchSession(listedQuery, { refresh: true, ...options })
+  }
 
   const toggleMode = async (
     checked: boolean,
@@ -639,7 +695,7 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
       partitions.set(result)
       if (get(current) === 'Network') {
         try {
-          const networkEntries = await listNetworkEntries(forceNetworkRefresh)
+          const networkEntries = await listVisibleNetworkEntries(forceNetworkRefresh)
           if (request !== mountsRequest || get(current) !== 'Network') return
           entries.set(sortExplorerEntriesInMemory(networkEntries, sortPayload()))
           await refreshNetworkNotice(
@@ -655,11 +711,14 @@ export const createExplorerState = (callbacks: ExplorerCallbacks = {}) => {
       if (request !== mountsRequest) return
       const nextPaths = result.map((p) => normalizePath(p.path))
       const currentMountRemoved = lastMountPaths.some((p) => !nextPaths.includes(p) && isUnderMount(get(current), p))
+      // Already on the way elsewhere: look again at the next drive list instead.
+      if (currentMountRemoved && activeLoad?.navigation) return
       lastMountPaths = nextPaths
 
       if (currentMountRemoved) {
-        error.set('Volume disconnected; returning to Home')
-        void load(undefined)
+        const home = await loadDetailed(undefined)
+        // Loading clears older messages, so explain the move afterwards.
+        if (home.ok) error.set('Volume disconnected. Showing Home instead.')
       }
     } catch (err) {
       console.error('Failed to load mounts', err)

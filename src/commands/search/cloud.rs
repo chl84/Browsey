@@ -36,7 +36,7 @@ pub(super) fn run_cloud_search(
         ..RcloneReadOptions::default()
     };
     if !root.is_root() {
-        let entry = cloud::with_cloud_remote_permits(vec![root.remote().to_string()], || {
+        let entry = cloud::with_cloud_browse_permit(root.remote(), Some(cancel), || {
             provider.stat_path_with_read_options(&root, options)
         })
         .map_err(SearchError::from)?;
@@ -66,11 +66,10 @@ pub(super) fn run_cloud_search(
         |directory| {
             // Read live provider metadata for every visited directory. Search must
             // not finish from the interactive listing cache or download file data.
-            let entries =
-                cloud::with_cloud_remote_permits(vec![directory.remote().to_string()], || {
-                    provider.list_dir_with_read_options(directory, options)
-                })
-                .map_err(SearchError::from)?;
+            let entries = cloud::with_cloud_browse_permit(directory.remote(), Some(cancel), || {
+                provider.list_dir_with_read_options(directory, options)
+            })
+            .map_err(SearchError::from)?;
             Ok(entries
                 .into_iter()
                 .map(|mut entry| {
@@ -164,34 +163,16 @@ fn scan_cloud_search(
                 facets.add(&entry);
                 batch.push(entry);
                 if batch.len() >= 256 {
-                    send(SearchProgress {
-                        entries: std::mem::take(&mut batch),
-                        done: false,
-                        error_code: None,
-                        error: None,
-                        facets: None,
-                    });
+                    send(SearchProgress::found(std::mem::take(&mut batch)));
                 }
             }
         }
         if !batch.is_empty() {
-            send(SearchProgress {
-                entries: batch,
-                done: false,
-                error_code: None,
-                error: None,
-                facets: None,
-            });
+            send(SearchProgress::found(batch));
         }
     }
     if !cancelled() {
-        send(SearchProgress {
-            entries: Vec::new(),
-            done: true,
-            error_code: None,
-            error: None,
-            facets: Some(facets.finish()),
-        });
+        send(SearchProgress::finished(facets.finish()));
     }
     Ok(())
 }

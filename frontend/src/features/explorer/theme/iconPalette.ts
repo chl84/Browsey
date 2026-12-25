@@ -37,7 +37,7 @@ export const contrast = (a: string, b: string) => {
 }
 
 // Adjust only as far as necessary toward black/white, retaining palette hue.
-const readable = (color: string, surfaces: string[], minimum = 3.2) => {
+export const readable = (color: string, surfaces: string[], minimum = 3.2) => {
   const passes = (candidate: string) => surfaces.every(surface => contrast(candidate, surface) >= minimum)
   if (passes(color)) return color
   for (let step = 1; step <= 100; step++) {

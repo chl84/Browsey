@@ -145,11 +145,8 @@ fn problems_unfinished_journals_and_extra_editor_data_are_retained_even_when_cle
 #[test]
 fn an_active_save_is_skipped_without_waiting_for_network_or_deleting_data() {
     let f = Fixture::new();
-    sync::with_copy_lock(&f.copy.id, || {
-        f.refuse();
-        Ok(())
-    })
-    .unwrap();
+    let _saving = owner::try_acquire(&f.base, &f.copy.id).unwrap().unwrap();
+    f.refuse();
 }
 
 #[test]
@@ -214,4 +211,65 @@ fn symlinks_and_hard_links_are_kept_and_storage_does_not_follow_external_links()
     symlink(&outside, &f.copy.local_path).unwrap();
     f.refuse();
     assert_eq!(fs::read(outside).unwrap(), b"external user data");
+}
+
+#[test]
+fn a_copy_with_problems_and_unsaved_edits_can_be_discarded_to_the_trash() {
+    for status in [
+        CloudSaveStatus::Conflict,
+        CloudSaveStatus::Error,
+        CloudSaveStatus::Unsupported,
+        // Left behind by a process that ended during an upload.
+        CloudSaveStatus::Uploading,
+    ] {
+        let mut f = Fixture::new();
+        f.copy.save_status = status;
+        save_at(&f.base, &f.copy).unwrap();
+        fs::write(&f.copy.local_path, b"unsaved edits").unwrap();
+        fs::write(
+            f.base.join(&f.copy.id).join("save-1.snapshot"),
+            b"unsent edits",
+        )
+        .unwrap();
+        let trash = f.dir.join("own-trash");
+        discard_at(&f.base, &f.copy.id, |path| {
+            fs::rename(path, &trash).map_err(io_error)
+        })
+        .unwrap();
+        assert!(!f.base.join(&f.copy.id).exists());
+        assert_eq!(
+            fs::read(trash.join("files/file.txt")).unwrap(),
+            b"unsaved edits"
+        );
+        assert_eq!(
+            fs::read(trash.join("save-1.snapshot")).unwrap(),
+            b"unsent edits"
+        );
+        assert_eq!(fs::read_dir(&f.base).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn discarding_is_refused_during_an_upload_and_keeps_the_copy_when_the_trash_fails() {
+    let f = Fixture::new();
+    let saving = owner::try_acquire(&f.base, &f.copy.id).unwrap().unwrap();
+    let error = discard_at(&f.base, &f.copy.id, |_| {
+        panic!("discarded during an upload")
+    });
+    assert_eq!(error.unwrap_err().code(), CloudCommandErrorCode::Conflict);
+    drop(saving);
+    assert!(discard_at(&f.base, &f.copy.id, |_| Err(refused("trash unavailable"))).is_err());
+    assert_eq!(fs::read(&f.copy.local_path).unwrap(), b"original");
+    assert!(discard_at(&f.base, "../cached", |_| panic!("invalid id reached trash")).is_err());
+}
+
+#[test]
+fn a_copy_that_was_never_opened_is_removed_unless_it_was_edited() {
+    let f = Fixture::new();
+    fs::write(&f.copy.local_path, b"edited after all").unwrap();
+    assert!(remove_unopened_at(&f.base, &f.copy.id).is_err());
+    assert_eq!(fs::read(&f.copy.local_path).unwrap(), b"edited after all");
+    fs::write(&f.copy.local_path, b"original").unwrap();
+    remove_unopened_at(&f.base, &f.copy.id).unwrap();
+    assert_eq!(fs::read_dir(&f.base).unwrap().count(), 0);
 }

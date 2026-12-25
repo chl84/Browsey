@@ -112,8 +112,12 @@ budgets. Timeout/cancellation is checked during reads and between stages; JPEG
 fallback is reserved for unsupported scaled-decoder pixel formats, not timeouts.
 FFmpeg children are killed and reaped on cancellation/deadline.
 
-A blocking OS/GVfs call or CPU-bound third-party renderer cannot always be
-forcibly interrupted. The caller still receives a bounded response (25 ms polling
+PDF and SVG files are rendered in helper processes with memory and CPU limits.
+They are killed at the deadline and end together with Browsey. All raster decoders
+share one memory budget; larger images get no thumbnail.
+
+A blocking OS/GVfs call or a raster decoder cannot always be forcibly interrupted.
+The caller still receives a bounded response (25 ms polling
 granularity), but the worker retains its permit until it actually finishes.
 There are at most eight thumbnail workers, with at most four GVfs/cloud/UNC jobs.
 No unbounded replacement decoder pool is created after timeouts.

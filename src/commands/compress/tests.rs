@@ -214,3 +214,43 @@ fn input_replaced_with_symlink_is_not_followed() {
     symlink(file, &link).unwrap();
     assert!(open_regular_input(&link).is_err());
 }
+
+#[test]
+fn undo_takes_back_an_archive_only_while_it_is_unchanged() {
+    for change in ["none", "rename-undone", "append"] {
+        let root = Fixture::new();
+        let input = root.0.join("notes.txt");
+        fs::write(&input, b"notes").unwrap();
+        let undo = UndoState::default();
+        let dest = do_compress(
+            None,
+            CancelState::default(),
+            undo.clone(),
+            vec![input.to_string_lossy().into_owned()],
+            Some("result.zip".into()),
+            Some(6),
+            None,
+            None,
+        )
+        .unwrap();
+        match change {
+            "none" => {}
+            "rename-undone" => {
+                let (from, to) = (PathBuf::from(&dest), root.0.join("renamed.zip"));
+                undo.record(Action::Rename { from, to }).unwrap();
+                undo.undo().unwrap();
+            }
+            _ => fs::write(&dest, b"replaced by the user").unwrap(),
+        }
+        let result = undo.undo();
+        assert_eq!(result.is_ok(), change != "append", "{change}: {result:?}");
+        assert_eq!(Path::new(&dest).exists(), change == "append");
+    }
+}
+
+#[test]
+fn data_that_grows_past_4_gib_still_gets_zip64_fields() {
+    let largest_without = ZIP64_LIMIT - 1;
+    let growth = (largest_without / (31 * 1024) + 1) * 5 + 128;
+    assert!(largest_without + growth < 0xFFFF_FFFF);
+}

@@ -304,7 +304,7 @@ PY_ALIAS
         --retries|--low-level-retries)
           idx=$((idx + 2))
           ;;
-        --onedrive-hard-delete|--drive-use-trash=false)
+        --onedrive-hard-delete|--onedrive-hard-delete=false|--drive-use-trash=false|--drive-use-trash=true)
           idx=$((idx + 1))
           ;;
         *)
@@ -335,6 +335,7 @@ PY_ALIAS
         --retries|--low-level-retries) idx=$((idx + 2)) ;;
         --ignore-existing) ignore_existing=1; idx=$((idx + 1)) ;;
         --error-on-no-transfer) error_on_no_transfer=1; idx=$((idx + 1)) ;;
+        --onedrive-hard-delete=false|--drive-use-trash=true) idx=$((idx + 1)) ;;
         --create-empty-src-dirs)
           if [[ "$subcmd" != copy && "$subcmd" != move ]]; then
             echo "Error: unknown flag: --create-empty-src-dirs" >&2
@@ -351,6 +352,7 @@ PY_ALIAS
           delete_empty_dirs=1
           idx=$((idx + 1))
           ;;
+        --onedrive-hard-delete=false|--drive-use-trash=true) idx=$((idx + 1)) ;;
         -*)
           echo "Error: unknown flag: ${args[$idx]}" >&2
           exit 2
@@ -381,7 +383,7 @@ PY_ALIAS
       echo "can't sync or move files on overlapping remotes" >&2
       exit 3
     fi
-    if [[ "$ignore_existing" -eq 1 && -e "$dst" ]]; then
+    if [[ "$ignore_existing" -eq 1 && -e "$dst" && ! -d "$src" ]]; then
       if [[ "$error_on_no_transfer" -eq 1 ]]; then
         echo "No files transferred" >&2
         exit 9
@@ -396,6 +398,12 @@ PY_ALIAS
     if [[ ! -e "$src" ]]; then
       echo "object not found" >&2
       exit 3
+    fi
+    # Opt-in: like rclone, skip one item whose name it takes for that of another, and succeed.
+    left_out=""
+    if [[ -f "$script_dir/left-out" && -d "$src" ]]; then
+      left_out="$(cat "$script_dir/left-out")"
+      printf '{"time":"2026-12-25T03:00:00+01:00","level":"notice","msg":"Duplicate file found in source - ignoring","object":"%s","objectType":"*local.Object"}\n' "$left_out" >&2
     fi
     # Opt-in regression model of rclone's size/mtime quick check, not a fake content check.
     if [[ -f "$script_dir/metadata-fast-check" && "$ignore_times" -eq 0 && -f "$src" && -f "$dst" && ( "$subcmd" == copy || "$subcmd" == copyto ) ]]; then
@@ -414,6 +422,7 @@ PY_ALIAS
         mkdir -p -- "$dst"
         if [[ "$create_empty_dirs" -eq 1 ]]; then
           cp -R -- "$src/." "$dst/"
+          [[ -z "$left_out" ]] || rm -f -- "$dst/$left_out"
         else
           # Ignore empty source directories, never delete existing destination
           # directories: copy/copyto are not sync.
@@ -429,6 +438,10 @@ PY_ALIAS
       else
         cp -f -- "$src" "$dst"
       fi
+    elif [[ -d "$src" && "$subcmd" == move && ! -e "$dst" && ! -f "$script_dir/no-folder-rename" \
+      && "${transfer_paths[0]}" == *:* && "${transfer_paths[0]%%:*}" == "${transfer_paths[1]%%:*}" ]]; then
+      # Within one remote the provider moves the folder in one step, root included.
+      mv -- "$src" "$dst"
     elif [[ -d "$src" && ( "$subcmd" == move || "${transfer_paths[0]}" != *:* || "${transfer_paths[1]}" != *:* ) ]]; then
       # A cross-backend move transfers files rather than renaming the root.
       # moveto lacks empty-directory flags and retains emptied source dirs.
@@ -440,6 +453,9 @@ PY_ALIAS
       fi
       while IFS= read -r -d '' source_file; do
         relative_file="${source_file#"$src/"}"
+        if [[ "$ignore_existing" -eq 1 && -e "$dst/$relative_file" ]] || [[ -n "$left_out" && "$relative_file" == "$left_out" ]]; then
+          continue
+        fi
         mkdir -p -- "$(dirname -- "$dst/$relative_file")"
         mv -f -- "$source_file" "$dst/$relative_file"
       done < <(find "$src" -type f -print0)

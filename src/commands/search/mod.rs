@@ -6,6 +6,7 @@ mod query;
 mod types;
 mod worker;
 
+pub(crate) use query::composed;
 pub use types::SearchProgress;
 
 use crate::errors::api_error::ApiResult;
@@ -28,9 +29,19 @@ pub fn search_stream(
         Ok(value) => value,
         Err(error) => return map_api_result(Err(error)),
     };
-    let cancel_state = cancel.inner().clone();
+    // Registered before this returns, so the page can cancel from then on. The
+    // search itself runs on a worker and does not hold up the window.
+    let cancel_guard = match cancel.register(progress_event.clone()) {
+        Ok(guard) => guard,
+        Err(error) => {
+            return map_api_result(Err(SearchError::new(
+                SearchErrorCode::TaskFailed,
+                error.to_string(),
+            )))
+        }
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        worker::run_search_stream(app, cancel_state, path, query, progress_event);
+        worker::run_search_stream(app, cancel_guard, path, query, progress_event);
     });
 
     map_api_result(Ok(()))

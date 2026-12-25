@@ -1,3 +1,5 @@
+import { isWindowsPath } from './helpers/location'
+
 /** Backend-issued Drive addresses carry identity; labels remain ordinary paths. */
 const parseDrive = (path: string) => {
   if (!path.includes('//gdrive/')) return null
@@ -19,7 +21,7 @@ export const cloudDisplayPath = (path: string): string => {
 }
 export const cloudLeafName = (path: string): string => {
   const drive = parseDrive(path)
-  return drive?.names.at(-1) ?? path.split(/[\\/]+/).filter(Boolean).at(-1) ?? path
+  return drive?.names.at(-1) ?? path.split(isWindowsPath(path) ? /[\\/]+/ : '/').filter(Boolean).at(-1) ?? path
 }
 export const cloudParentPath = (path: string): string => {
   const drive = parseDrive(path)

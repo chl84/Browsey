@@ -1,10 +1,13 @@
 <script lang="ts">
   import ModalShell from '@/shared/ui/ModalShell.svelte'
   import ProgressBar from '@/shared/ui/ProgressBar.svelte'
-  import { usbVolumeLabelError, type UsbFilesystem, type UsbFormatInfo, type UsbFormatResult, type UsbFormatProgress } from '../services/drives.service'
+  import { visibleText } from '@/shared/ui/visibleText'
+  import { isUnmountedUsb, usbVolumeLabelError, type UsbFilesystem, type UsbFormatInfo, type UsbFormatResult, type UsbFormatProgress } from '../services/drives.service'
 
   export let open = false
   export let volumeLabel = ''
+  /** Where the chosen volume is mounted, or its usb-volume:// address when it is not. */
+  export let volumePath = ''
   export let info: UsbFormatInfo | null = null
   export let filesystem: UsbFilesystem = 'exfat'
   export let label = ''
@@ -40,6 +43,7 @@
   $: selectedFilesystem = filesystems.find((item) => item.id === filesystem)
   $: labelError = usbVolumeLabelError(label, selectedFilesystem)
   $: canConfirm = !busy && Boolean(selectedFilesystem?.available) && !labelError
+  $: mountedAt = !volumePath || isUnmountedUsb(volumePath) ? 'Not mounted' : volumePath
 </script>
 
 {#if open}
@@ -61,12 +65,19 @@
       </p>
       <dl class="details">
         <div><dt>Size</dt><dd>{formatBytes(result.sizeBytes)}</dd></div>
-        {#if result.mountPath}<div><dt>Mounted at</dt><dd>{result.mountPath}</dd></div>{/if}
+        {#if result.mountPath}<div><dt>Mounted at</dt><dd>{visibleText(result.mountPath)}</dd></div>{/if}
       </dl>
     {:else if info}
-      <p class="muted">
-        This permanently erases all data on “{info.model}” ({formatBytes(info.sizeBytes)}), replaces its partition layout, and uses the entire USB drive.
+      <p>
+        This permanently erases all data on {#if volumeLabel}“{visibleText(volumeLabel)}”{:else}this drive{/if}, replaces its partition layout, and uses the entire USB drive. Check that this is the right one:
       </p>
+      <dl class="details">
+        {#if volumeLabel}<div><dt>Label</dt><dd>{visibleText(volumeLabel)}</dd></div>{/if}
+        <div><dt>Model</dt><dd>{visibleText(info.model)}</dd></div>
+        <div><dt>Size</dt><dd>{formatBytes(info.sizeBytes)}</dd></div>
+        <div><dt>Device</dt><dd>{info.device}</dd></div>
+        <div><dt>Mounted at</dt><dd>{visibleText(mountedAt)}</dd></div>
+      </dl>
       <label class="field" for="usb-volume-label">
         <span>Volume name <em>(optional)</em></span>
         <input id="usb-volume-label" bind:value={label} maxlength={selectedFilesystem?.labelMaxLength ?? 11} autocomplete="off" disabled={busy}

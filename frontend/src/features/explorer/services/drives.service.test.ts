@@ -60,8 +60,11 @@ describe('phone and USB capabilities', () => {
     expect(isUnmountedPartition('mtp://Phone_A/')).toBe(true)
     expect(isUnmountedPartition('/run/user/1000/gvfs/mtp:host=Phone_A')).toBe(false)
     expect(isUnmountedPartition('usb-volume:///dev/sdz1')).toBe(true)
-    expect(canFormatPartition({ label: 'USB', path: '/media/USB', fs: 'ext4', removable: true })).toBe(true)
-    expect(canFormatPartition({ label: 'USB', path: 'usb-volume:///dev/sdz1', removable: true })).toBe(true)
+  })
+  it('offers formatting for USB drives only, not for everything that can be unmounted', () => {
+    expect(canFormatPartition({ label: 'USB', path: '/media/USB', fs: 'ext4', removable: true, formattable: true })).toBe(true)
+    expect(canFormatPartition({ label: 'USB', path: 'usb-volume:///dev/sdz1', removable: true, formattable: true })).toBe(true)
+    expect(canFormatPartition({ label: 'Internal', path: '/run/media/me/Internal', fs: 'ext4', removable: true, formattable: false })).toBe(false)
     expect(canFormatPartition({ label: 'NAS', path: '/run/user/1000/gvfs/smb-share:server=nas', removable: true })).toBe(false)
   })
 })

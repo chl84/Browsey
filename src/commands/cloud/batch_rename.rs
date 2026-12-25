@@ -145,7 +145,8 @@ pub async fn rename_cloud_entries(
     let guard = map_api_result(super::register_cloud_cancel(&cancel, &progress_event))?;
     let token = guard.as_ref().map(|guard| guard.token());
     let result = tauri::async_runtime::spawn_blocking(move || {
-        super::limits::with_cloud_remote_permits(remotes, || {
+        let _mutation = crate::tasks::mutations::begin("Renaming files");
+        super::limits::with_cancellable_cloud_permits(remotes, token.as_deref(), || {
             let provider = super::configured_rclone_provider().map_err(CloudCommandError::from)?;
             rename_batch_with_progress(&provider, entries, token.as_deref(), |done, total| {
                 super::progress::items(&app, progress_event.as_deref(), done, total);

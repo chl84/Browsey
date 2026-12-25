@@ -4,6 +4,7 @@
   import Checkbox from '../../../shared/ui/Checkbox.svelte'
   import TextField from '../../../shared/ui/TextField.svelte'
   import { autoSelectOnOpen } from '../../../shared/ui/modalUtils'
+  import { visibleText } from '../../../shared/ui/visibleText'
 
   export let open = false
   export let value = ''
@@ -62,7 +63,7 @@
     <svelte:fragment slot="header">Compress</svelte:fragment>
 
     {#if error}
-      <div class="pill error" role="alert">{error}</div>
+      <div class="pill error" role="alert">{visibleText(error)}</div>
     {/if}
     <label class="field">
       <span>Archive name</span>

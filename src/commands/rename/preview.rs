@@ -2,7 +2,7 @@ use super::{
     AdvancedRenamePayload, RenamePreviewEntry, RenamePreviewResult, RenamePreviewRow, SequenceMode,
     SequencePlacement,
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 
 fn split_ext(name: &str) -> (&str, &str) {
     let Some(dot) = name.rfind('.') else {
@@ -55,16 +55,69 @@ fn format_sequence(index: usize, payload: &AdvancedRenamePayload) -> String {
     }
 }
 
+fn has_group(pattern: &Regex, name: &str) -> bool {
+    name.parse::<usize>()
+        .is_ok_and(|index| index < pattern.captures_len())
+        || pattern.capture_names().flatten().any(|group| group == name)
+}
+
+/// Prepares a replacement for `Regex::replace_all` and tells whether it holds the
+/// sequence number. The regex syntax reads `$1_copy` as a group named `1_copy`
+/// and `$n` as a group named `n`, and drops groups that do not exist. Here a
+/// name ends where a real group does, and `$n` is the number unless the pattern
+/// has a group `n` itself.
+fn replacement_template(
+    replacement: &str,
+    pattern: &Regex,
+    sequence: Option<&str>,
+) -> (String, bool) {
+    let mut template = String::with_capacity(replacement.len());
+    let mut numbered = false;
+    let mut rest = replacement;
+    while let Some(at) = rest.find('$') {
+        template.push_str(&rest[..at]);
+        let reference = &rest[at + 1..];
+        let length = reference
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count();
+        let group = (1..=length)
+            .rev()
+            .map(|end| &reference[..end])
+            .find(|name| has_group(pattern, name));
+        rest = match (group, sequence) {
+            (Some(name), _) => {
+                template.push_str(&format!("${{{name}}}"));
+                &reference[name.len()..]
+            }
+            (None, Some(number)) if reference.starts_with('n') => {
+                template.push_str(number);
+                numbered = true;
+                &reference[1..]
+            }
+            // `$$` and `${name}` keep the meaning they have for the regex.
+            _ => {
+                let end = usize::from(reference.starts_with('$')).max(length);
+                template.push('$');
+                template.push_str(&reference[..end]);
+                &reference[end..]
+            }
+        };
+    }
+    template.push_str(rest);
+    (template, numbered)
+}
+
 pub(crate) fn compute_advanced_rename_preview(
     entries: &[RenamePreviewEntry],
     payload: &AdvancedRenamePayload,
 ) -> RenamePreviewResult {
-    let trimmed = payload.regex.trim();
     let mut error: Option<String> = None;
-    let pattern = if trimmed.is_empty() {
+    // Spaces are part of what to look for, also at the ends or on their own.
+    let pattern = if payload.regex.is_empty() {
         None
     } else {
-        match RegexBuilder::new(trimmed)
+        match RegexBuilder::new(&payload.regex)
             .case_insensitive(!payload.case_sensitive)
             .build()
         {
@@ -75,6 +128,7 @@ pub(crate) fn compute_advanced_rename_preview(
             }
         }
     };
+    let uses_sequence = payload.sequence_mode != SequenceMode::None;
 
     let rows = entries
         .iter()
@@ -92,13 +146,28 @@ pub(crate) fn compute_advanced_rename_preview(
                 source
             };
             let seq = format_sequence(idx, payload);
+            // The number goes where `$n` asks for it, or else to the chosen end.
+            let mut numbered = false;
+            let mut fill = |text: &str| {
+                if !uses_sequence || !text.contains("$n") {
+                    return text.to_string();
+                }
+                numbered = true;
+                text.replace("$n", &seq)
+            };
+            let prefix = fill(&payload.prefix);
+            let suffix = fill(&payload.suffix);
 
             let mut next = if let Some(regex) = pattern.as_ref() {
+                let sequence = uses_sequence.then_some(seq.as_str());
+                let (template, has_number) =
+                    replacement_template(&payload.replacement, regex, sequence);
+                numbered |= has_number;
                 regex
-                    .replace_all(working_source, payload.replacement.as_str())
+                    .replace_all(working_source, template.as_str())
                     .to_string()
-            } else if trimmed.is_empty() && !payload.replacement.is_empty() {
-                payload.replacement.clone()
+            } else if payload.regex.is_empty() && !payload.replacement.is_empty() {
+                fill(&payload.replacement)
             } else {
                 working_source.to_string()
             };
@@ -107,21 +176,17 @@ pub(crate) fn compute_advanced_rename_preview(
                 next.push_str(source_ext);
             }
 
-            if !payload.prefix.is_empty() || !payload.suffix.is_empty() {
+            if !prefix.is_empty() || !suffix.is_empty() {
                 let (stem, ext) = split_ext(&next);
-                next = format!("{}{}{}{}", payload.prefix, stem, payload.suffix, ext);
+                next = format!("{prefix}{stem}{suffix}{ext}");
             }
 
-            if payload.sequence_mode != SequenceMode::None {
-                if next.contains("$n") {
-                    next = next.replace("$n", &seq);
-                } else {
-                    let (stem, ext) = split_ext(&next);
-                    next = match payload.sequence_placement {
-                        SequencePlacement::Start => format!("{seq}{stem}{ext}"),
-                        SequencePlacement::End => format!("{stem}{seq}{ext}"),
-                    };
-                }
+            if uses_sequence && !numbered {
+                let (stem, ext) = split_ext(&next);
+                next = match payload.sequence_placement {
+                    SequencePlacement::Start => format!("{seq}{stem}{ext}"),
+                    SequencePlacement::End => format!("{stem}{seq}{ext}"),
+                };
             }
 
             RenamePreviewRow {

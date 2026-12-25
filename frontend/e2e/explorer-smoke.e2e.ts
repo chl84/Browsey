@@ -111,7 +111,7 @@ test('search finds entries in the current folder scope', async ({ page }) => {
 test('formats a removable USB through the accessible format dialog', async ({ page }) => {
   await page.addInitScript(() => {
     ;(window as unknown as { __BROWSEY_E2E__?: unknown }).__BROWSEY_E2E__ = {
-      partitions: [{ label: 'USB', path: '/mock/USB', fs: 'exfat', removable: true }],
+      partitions: [{ label: 'USB', path: '/mock/USB', fs: 'exfat', removable: true, formattable: true }],
     }
   })
   await page.goto('/')
@@ -267,6 +267,8 @@ test('advanced rename modal traps Tab focus and closes on Escape', async ({ page
   const reverseFocusInside = await modal.evaluate((node) => node.contains(document.activeElement))
   expect(reverseFocusInside).toBe(true)
 
+  // In a text field, Escape only leaves the field.
+  await modal.getByRole('button', { name: 'Cancel' }).focus()
   await page.keyboard.press('Escape')
   await expect(modal).toBeHidden()
 })
@@ -300,7 +302,7 @@ test('settings can change a representative preference and restore defaults', asy
     .toBe('true')
 
   await filterInput.fill('density')
-  await settingsModal.getByRole('button', { name: 'Cozy' }).click()
+  await settingsModal.getByRole('combobox', { name: 'Density Cozy' }).click()
   await page.getByRole('option', { name: 'Compact' }).click()
   await expect
     .poll(() =>
@@ -330,4 +332,21 @@ test('settings can change a representative preference and restore defaults', asy
       })),
     )
     .toEqual({ cozy: true, compact: false })
+})
+
+test('refreshing while search results are shown keeps the results', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.locator('.row .name', { hasText: 'notes' })).toBeVisible()
+  await page.keyboard.press('Control+F')
+  const search = page.getByLabel('Search')
+  await expect(search).toBeFocused()
+  await search.fill('report')
+  await page.keyboard.press('Enter')
+  const hit = page.locator('.row', { has: page.locator('.name', { hasText: 'report' }) })
+  await expect(hit).toBeVisible()
+  await hit.click()
+  await page.keyboard.press('F5')
+  await page.waitForTimeout(300)
+  await expect(search).toHaveValue('report')
+  await expect(page.locator('.row')).toHaveCount(1)
 })

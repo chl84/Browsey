@@ -1,11 +1,21 @@
-use super::error::{CloudCommandErrorCode, CloudCommandResult};
+use super::error::{CloudCommandError, CloudCommandErrorCode, CloudCommandResult};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::debug;
 
+/// Per remote and kind of work.
 const CLOUD_REMOTE_MAX_CONCURRENT_OPS: usize = 2;
 const CLOUD_REMOTE_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(3);
+const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Browsing has slots of its own: a transfer can keep one for hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CloudWork {
+    Browse,
+    Transfer,
+}
 
 #[derive(Debug, Default)]
 struct CloudRemoteOpLimiter {
@@ -15,13 +25,14 @@ struct CloudRemoteOpLimiter {
 
 #[derive(Debug, Default)]
 struct CloudRemoteOpState {
-    counts: HashMap<String, usize>,
+    counts: HashMap<(CloudWork, String), usize>,
     cooldown_until: HashMap<String, Instant>,
 }
 
 #[derive(Debug)]
 pub(crate) struct CloudRemotePermitGuard {
     pub(crate) remotes: Vec<String>,
+    work: CloudWork,
 }
 
 fn cloud_remote_op_limiter() -> &'static CloudRemoteOpLimiter {
@@ -29,13 +40,30 @@ fn cloud_remote_op_limiter() -> &'static CloudRemoteOpLimiter {
     LIMITER.get_or_init(CloudRemoteOpLimiter::default)
 }
 
-pub(crate) fn with_cloud_remote_permits<T>(
-    mut remotes: Vec<String>,
+/// Runs a transfer or change once every remote has a free slot.
+pub(crate) fn with_cancellable_cloud_permits<T>(
+    remotes: Vec<String>,
+    cancel: Option<&AtomicBool>,
     f: impl FnOnce() -> CloudCommandResult<T>,
 ) -> CloudCommandResult<T> {
-    remotes.sort();
-    remotes.dedup();
-    let guard = acquire_cloud_remote_permits(remotes);
+    let guard =
+        acquire(CloudWork::Transfer, remotes, cancel).ok_or_else(cancelled_while_waiting)?;
+    run_with_permit(guard, f)
+}
+
+/// Runs a short listing or metadata request, without waiting behind transfers.
+pub(crate) fn with_cloud_browse_permit<T>(
+    remote: &str,
+    cancel: Option<&AtomicBool>,
+    f: impl FnOnce() -> CloudCommandResult<T>,
+) -> CloudCommandResult<T> {
+    run_with_permit(acquire_cloud_browse_permit(remote, cancel)?, f)
+}
+
+fn run_with_permit<T>(
+    guard: CloudRemotePermitGuard,
+    f: impl FnOnce() -> CloudCommandResult<T>,
+) -> CloudCommandResult<T> {
     let result = f();
     if let Err(error) = &result {
         if error.code() == CloudCommandErrorCode::RateLimited {
@@ -46,42 +74,75 @@ pub(crate) fn with_cloud_remote_permits<T>(
 }
 
 pub(crate) fn acquire_cloud_remote_permits(remotes: Vec<String>) -> CloudRemotePermitGuard {
-    if remotes.is_empty() {
-        return CloudRemotePermitGuard { remotes };
-    }
+    acquire(CloudWork::Transfer, remotes, None).expect("only a cancelled wait ends without permits")
+}
+
+pub(crate) fn acquire_cloud_browse_permit(
+    remote: &str,
+    cancel: Option<&AtomicBool>,
+) -> CloudCommandResult<CloudRemotePermitGuard> {
+    acquire(CloudWork::Browse, vec![remote.to_owned()], cancel).ok_or_else(cancelled_while_waiting)
+}
+
+fn cancelled_while_waiting() -> CloudCommandError {
+    CloudCommandError::new(
+        CloudCommandErrorCode::Cancelled,
+        "Cloud operation cancelled",
+    )
+}
+
+/// Waits for a slot on every remote at once. `None` when `cancel` is set first.
+fn acquire(
+    work: CloudWork,
+    mut remotes: Vec<String>,
+    cancel: Option<&AtomicBool>,
+) -> Option<CloudRemotePermitGuard> {
+    remotes.sort();
+    remotes.dedup();
+    let keys: Vec<_> = remotes
+        .iter()
+        .map(|remote| (work, remote.clone()))
+        .collect();
     let limiter = cloud_remote_op_limiter();
     let mut state = match limiter.state.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
     loop {
+        if cancel.is_some_and(|token| token.load(Ordering::SeqCst)) {
+            return None;
+        }
         let now = Instant::now();
         state.cooldown_until.retain(|_, deadline| *deadline > now);
-        let has_capacity = remotes.iter().all(|remote| {
-            state.counts.get(remote).copied().unwrap_or(0) < CLOUD_REMOTE_MAX_CONCURRENT_OPS
+        let has_capacity = keys.iter().all(|key| {
+            state.counts.get(key).copied().unwrap_or(0) < CLOUD_REMOTE_MAX_CONCURRENT_OPS
         });
         let next_cooldown_deadline = remotes
             .iter()
             .filter_map(|remote| state.cooldown_until.get(remote).copied())
             .min();
         if has_capacity && next_cooldown_deadline.is_none() {
-            for remote in &remotes {
-                *state.counts.entry(remote.clone()).or_insert(0) += 1;
+            for key in keys {
+                *state.counts.entry(key).or_insert(0) += 1;
             }
-            return CloudRemotePermitGuard { remotes };
+            return Some(CloudRemotePermitGuard { remotes, work });
         }
-        if let Some(deadline) = next_cooldown_deadline {
-            let wait = deadline.saturating_duration_since(now);
-            state = match limiter.cv.wait_timeout(state, wait) {
+        // Nothing wakes this thread when the token is set, so look at it regularly.
+        let wait = next_cooldown_deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+            .into_iter()
+            .chain(cancel.map(|_| CANCEL_CHECK_INTERVAL))
+            .min();
+        state = match wait {
+            Some(wait) => match limiter.cv.wait_timeout(state, wait) {
                 Ok((guard, _)) => guard,
                 Err(poisoned) => poisoned.into_inner().0,
-            };
-        } else {
-            state = match limiter.cv.wait(state) {
+            },
+            None => match limiter.cv.wait(state) {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
-            };
-        }
+            },
+        };
     }
 }
 
@@ -125,10 +186,11 @@ impl Drop for CloudRemotePermitGuard {
             Err(poisoned) => poisoned.into_inner(),
         };
         for remote in &self.remotes {
-            match state.counts.get_mut(remote) {
+            let key = (self.work, remote.clone());
+            match state.counts.get_mut(&key) {
                 Some(count) if *count > 1 => *count -= 1,
                 Some(_) => {
-                    state.counts.remove(remote);
+                    state.counts.remove(&key);
                 }
                 None => {}
             }
@@ -139,11 +201,14 @@ impl Drop for CloudRemotePermitGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{acquire_cloud_remote_permits, cloud_remote_op_limiter, with_cloud_remote_permits};
+    use super::{
+        acquire_cloud_browse_permit, acquire_cloud_remote_permits, cloud_remote_op_limiter,
+        with_cancellable_cloud_permits,
+    };
     use crate::commands::cloud::error::{CloudCommandError, CloudCommandErrorCode};
     use std::{
         sync::{
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc, Barrier,
         },
         thread,
@@ -196,11 +261,78 @@ mod tests {
     }
 
     #[test]
+    fn browsing_does_not_wait_behind_transfers() {
+        let remote = unique_test_remote("browse-lane");
+        let _transfers = (
+            acquire_cloud_remote_permits(vec![remote.clone()]),
+            acquire_cloud_remote_permits(vec![remote.clone()]),
+        );
+        let started = Instant::now();
+        let _first = acquire_cloud_browse_permit(&remote, None).expect("free browse slot");
+        let _second = acquire_cloud_browse_permit(&remote, None).expect("free browse slot");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn waiting_for_a_slot_ends_when_the_operation_is_cancelled() {
+        let remote = unique_test_remote("cancelled-wait");
+        let _transfers = (
+            acquire_cloud_remote_permits(vec![remote.clone()]),
+            acquire_cloud_remote_permits(vec![remote.clone()]),
+        );
+        let _browsing = (
+            acquire_cloud_browse_permit(&remote, None).expect("free browse slot"),
+            acquire_cloud_browse_permit(&remote, None).expect("free browse slot"),
+        );
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let transfer = scope.spawn(|| -> Result<(), CloudCommandError> {
+                with_cancellable_cloud_permits(vec![remote.clone()], Some(&cancel), || {
+                    panic!("must not run without a slot")
+                })
+            });
+            let browse = scope.spawn(|| acquire_cloud_browse_permit(&remote, Some(&cancel)));
+            thread::sleep(Duration::from_millis(150));
+            assert!(!transfer.is_finished() && !browse.is_finished());
+            cancel.store(true, Ordering::SeqCst);
+            let started = Instant::now();
+            assert_eq!(
+                transfer.join().unwrap().unwrap_err().code(),
+                CloudCommandErrorCode::Cancelled
+            );
+            assert_eq!(
+                browse.join().unwrap().unwrap_err().code(),
+                CloudCommandErrorCode::Cancelled
+            );
+            assert!(started.elapsed() < Duration::from_secs(1));
+        });
+    }
+
+    #[test]
+    fn a_cancelled_wait_leaves_the_slots_of_others_alone() {
+        let remote = unique_test_remote("cancelled-slots");
+        let first = acquire_cloud_remote_permits(vec![remote.clone()]);
+        let _second = acquire_cloud_remote_permits(vec![remote.clone()]);
+        let cancelled = AtomicBool::new(true);
+        let result: Result<(), _> =
+            with_cancellable_cloud_permits(vec![remote.clone()], Some(&cancelled), || Ok(()));
+        assert!(result.is_err());
+        drop(first);
+        let _third = acquire_cloud_remote_permits(vec![remote.clone()]);
+        let limiter = cloud_remote_op_limiter();
+        let state = limiter.state.lock().expect("limiter lock");
+        assert_eq!(
+            state.counts.get(&(super::CloudWork::Transfer, remote)),
+            Some(&2)
+        );
+    }
+
+    #[test]
     fn rate_limited_result_applies_remote_cooldown() {
         let remote = unique_test_remote("cooldown-remote");
 
         let result: Result<(), CloudCommandError> =
-            with_cloud_remote_permits(vec![remote.clone()], || {
+            with_cancellable_cloud_permits(vec![remote.clone()], None, || {
                 Err(CloudCommandError::new(
                     CloudCommandErrorCode::RateLimited,
                     "provider rate limit",

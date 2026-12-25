@@ -1,6 +1,9 @@
 //! Directory listing and watcher wiring.
 
-use crate::{entry::FsEntry, errors::api_error::ApiResult, sorting::SortSpec, watcher::WatchState};
+use crate::{
+    entry::FsEntry, errors::api_error::ApiResult, sorting::SortSpec, tasks::run_blocking,
+    watcher::WatchState,
+};
 use chrono::{Local, NaiveDateTime};
 use error::{map_api_result, ListingError, ListingErrorCode, ListingResult};
 use serde::Serialize;
@@ -185,9 +188,20 @@ pub struct DirListing {
     /// Paths represented by placeholders until the lazy metadata worker replies.
     #[serde(rename = "pendingMetadataPaths", skip_serializing_if = "Vec::is_empty")]
     pub pending_metadata_paths: Vec<String>,
+    /// Items left out because their names are not valid UTF-8 and cannot be addressed safely.
+    #[serde(rename = "unrepresentableNames", skip_serializing_if = "is_zero")]
+    pub unrepresentable_names: usize,
+}
+
+pub(crate) fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 fn entry_type_label(e: &FsEntry) -> String {
+    // The part after the last dot in a folder name is not a file type.
+    if e.kind == "dir" {
+        return e.kind.clone();
+    }
     if let Some(ext) = &e.ext {
         if !ext.is_empty() {
             return ext.to_lowercase();
@@ -196,43 +210,30 @@ fn entry_type_label(e: &FsEntry) -> String {
     e.kind.to_lowercase()
 }
 
+/// Groups by calendar day and rounds down, so no label overstates the age.
 fn bucket_modified(dt: NaiveDateTime, now: NaiveDateTime) -> (String, i64) {
-    let diff = now - dt;
-    let days = diff.num_days();
-    if days <= 0 {
-        return ("Today".to_string(), 0);
-    }
-    if days == 1 {
-        return ("Yesterday".to_string(), 1);
-    }
-    if days < 7 {
-        return (format!("{days} days ago"), days);
-    }
-    if days < 30 {
-        let weeks = (days + 6) / 7;
-        let label = if weeks == 1 {
-            "1 week ago".to_string()
-        } else {
-            format!("{weeks} weeks ago")
-        };
-        return (label, weeks * 7);
-    }
-    if days < 365 {
-        let months = (days + 29) / 30;
-        let label = if months == 1 {
-            "1 month ago".to_string()
-        } else {
-            format!("{months} months ago")
-        };
-        return (label, months * 30);
-    }
-    let years = (days + 364) / 365;
-    let label = if years == 1 {
-        "1 year ago".to_string()
-    } else {
-        format!("{years} years ago")
+    let ago = |count: i64, unit: &str| {
+        let plural = if count == 1 { "" } else { "s" };
+        format!("{count} {unit}{plural} ago")
     };
-    (label, years * 365)
+    match (now.date() - dt.date()).num_days() {
+        ..=0 => ("Today".to_string(), 0),
+        1 => ("Yesterday".to_string(), 1),
+        days @ 2..=6 => (ago(days, "day"), days),
+        days @ 7..=29 => {
+            let weeks = days / 7;
+            (ago(weeks, "week"), weeks * 7)
+        }
+        days @ 30..=364 => {
+            // Twelve months of thirty days end before the year does.
+            let months = (days / 30).min(11);
+            (ago(months, "month"), months * 30)
+        }
+        days => {
+            let years = days / 365;
+            (ago(years, "year"), years * 365)
+        }
+    }
 }
 
 fn bucket_size(size: u64) -> (String, i64) {
@@ -372,25 +373,22 @@ async fn list_facets_impl(
 }
 
 #[tauri::command]
-pub fn watch_dir(
+pub async fn watch_dir(
     path: Option<String>,
-    state: tauri::State<WatchState>,
+    state: tauri::State<'_, WatchState>,
     app: tauri::AppHandle,
 ) -> ApiResult<()> {
-    if let Some(raw_path) = path.as_deref() {
-        if cloud::is_cloud_path(raw_path) {
-            return map_api_result(state.replace(None).map_err(ListingError::from).map(|_| ()));
-        }
-    }
-    map_api_result(watch::watch_dir_impl(path, state, app))
+    let request = map_api_result(state.begin_request().map_err(ListingError::from))?;
+    run_blocking(move || watch::watch_dir_impl(path, request, app)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::cloud::fs_entry_from_cloud_entry;
-    use super::{bucket_modified, bucket_name, bucket_size};
+    use super::{bucket_modified, bucket_name, bucket_size, build_listing_facets_with_hidden};
     use crate::{
         commands::cloud::types::{CloudCapabilities, CloudEntry, CloudEntryKind},
+        entry::build_stub_entry,
         icons::icon_ids::{
             COMPRESSED, FILE, GENERIC_FOLDER, PDF_FILE, PICTURES_FOLDER, PICTURE_FILE,
         },
@@ -403,36 +401,34 @@ mod tests {
 
     #[test]
     fn bucket_modified_uses_naive_day_boundaries() {
-        let now = parse_dt("2026-03-10 12:00");
-
-        assert_eq!(
-            bucket_modified(parse_dt("2026-03-10 11:01"), now).0,
-            "Today"
-        );
-        assert_eq!(
-            bucket_modified(parse_dt("2026-03-09 13:00"), now).0,
-            "Today"
-        );
-        assert_eq!(
-            bucket_modified(parse_dt("2026-03-09 12:00"), now).0,
-            "Yesterday"
-        );
-        assert_eq!(
-            bucket_modified(parse_dt("2026-03-08 12:00"), now).0,
-            "2 days ago"
-        );
-        assert_eq!(
-            bucket_modified(parse_dt("2026-03-03 12:00"), now).0,
-            "1 week ago"
-        );
-        assert_eq!(
-            bucket_modified(parse_dt("2026-01-01 12:00"), now).0,
-            "3 months ago"
-        );
-        assert_eq!(
-            bucket_modified(parse_dt("2025-03-10 12:00"), now).0,
-            "1 year ago"
-        );
+        let now = parse_dt("2026-12-25 09:00");
+        for (modified, label, rank) in [
+            ("2027-01-01 00:00", "Today", 0),
+            ("2026-12-25 23:59", "Today", 0),
+            ("2026-12-25 00:05", "Today", 0),
+            ("2026-12-24 23:00", "Yesterday", 1),
+            ("2026-12-24 00:00", "Yesterday", 1),
+            ("2026-12-23 21:00", "2 days ago", 2),
+            ("2026-12-19 12:00", "6 days ago", 6),
+            ("2026-12-18 12:00", "1 week ago", 7),
+            ("2026-12-12 12:00", "1 week ago", 7),
+            ("2026-12-11 12:00", "2 weeks ago", 14),
+            ("2026-11-26 12:00", "4 weeks ago", 28),
+            ("2026-11-25 12:00", "1 month ago", 30),
+            ("2026-10-27 12:00", "1 month ago", 30),
+            ("2026-10-26 12:00", "2 months ago", 60),
+            ("2025-12-26 12:00", "11 months ago", 330),
+            ("2025-12-25 12:00", "1 year ago", 365),
+            ("2025-12-24 09:00", "1 year ago", 365),
+            ("2024-12-26 12:00", "1 year ago", 365),
+            ("2024-12-25 12:00", "2 years ago", 730),
+        ] {
+            assert_eq!(
+                bucket_modified(parse_dt(modified), now),
+                (label.to_string(), rank),
+                "{modified}"
+            );
+        }
     }
 
     #[test]
@@ -523,5 +519,19 @@ mod tests {
 
         let dotted = fs_entry_from_cloud_entry(cloud_entry("foo.bar", CloudEntryKind::Dir));
         assert_eq!(dotted.icon_id, GENERIC_FOLDER);
+    }
+
+    #[test]
+    fn the_type_filter_offers_a_dotted_folder_as_a_folder() {
+        let entries = [
+            build_stub_entry("/tmp/release-1.2".as_ref(), "dir", false),
+            build_stub_entry("/tmp/notes.TXT".as_ref(), "file", false),
+        ];
+        let labels: Vec<_> = build_listing_facets_with_hidden(&entries, true)
+            .type_values
+            .into_iter()
+            .map(|option| option.label)
+            .collect();
+        assert_eq!(labels, ["dir", "txt"]);
     }
 }

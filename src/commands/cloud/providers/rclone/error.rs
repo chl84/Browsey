@@ -68,6 +68,19 @@ pub(super) fn is_rclone_not_found_text(stderr: &str, stdout: &str) -> bool {
         || lower.contains("file not found")
 }
 
+/// Whether rclone reports that the item itself does not exist. The text alone does
+/// not tell: rclone repeats file names in its messages, whatever went wrong.
+pub(super) fn is_missing_item(error: &RcloneCliError) -> bool {
+    const DIRECTORY_NOT_FOUND: i32 = 3;
+    const FILE_NOT_FOUND: i32 = 4;
+    matches!(
+        error,
+        RcloneCliError::NonZero { status, stderr, stdout }
+            if matches!(status.code(), Some(DIRECTORY_NOT_FOUND | FILE_NOT_FOUND))
+                && is_rclone_not_found_text(stderr, stdout)
+    )
+}
+
 fn provider_kind_for_remote(remote_id: &str) -> Option<CloudProviderKind> {
     crate::commands::cloud::list_cloud_remotes_sync_best_effort(false)
         .into_iter()

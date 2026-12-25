@@ -49,6 +49,9 @@
     },
     "readdir-glob": {
       "minimatch": "^11.0.8"
-    }
+    },
+    "css-what": "^8.1.0",
+    "domutils": "^4.1.2",
+    "parse5": "^8.1.1"
   }
 }

@@ -258,7 +258,7 @@ generated tree unchanged. Same-parent copies create distinct targets. Synthetic
 production-core regressions cover canonical local parent aliases separately;
 that guard suite does not introduce symlinks. The separate opt-in local link
 suite verifies exact generated leaf links without relaxing its default refusal. Cloud name reservation and mixed
-collision handling stop after 50 candidates; unknown writes never replay.
+collision handling stop after 1000 candidates; unknown writes never replay.
 `--suite guards-aliases-mobile` selects only both cloud aliases and the nine
 mobile parts for a scoped follow-up; it does not imply the omitted parts passed.
 Norwegian native cloud URI input explicitly uses Shift+period for colon and
@@ -665,8 +665,8 @@ retained earlier attempts. NT4-1 covers 29 unique parts in two candidate runs.
 `--suite limits` runs reserved-name outcomes, explicit 512-character-name
 rejection and invalid rename-leaf rejection on all selected providers. Local
 Unix cases distinguish a 255-byte UTF-8 name from 256 bytes, reject an over-limit
-4096-byte pathname below 20 owned levels, and reject unsupported filename bytes
-in actual listing/search. One literal invalid byte is seeded only below an
+4096-byte pathname below 20 owned levels, and leave unsupported filename bytes out
+of actual listing/search with a notice. One literal invalid byte is seeded only below an
 owned local parent; after UI observation, unchanged bytes/inode are retained
 under a UTF-8 name with original-name hex recorded. No recovery is discarded and
 no unsupported name is silently converted into an actionable alias.

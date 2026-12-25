@@ -7,6 +7,7 @@ export type SearchProgressPayload = {
   done: boolean
   error?: string
   facets?: ListingFacets
+  unrepresentableNames?: number
 }
 
 export const createSearchProgressEventName = () =>

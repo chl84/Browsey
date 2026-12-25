@@ -18,7 +18,8 @@ use refresh::{
     list_cloud_dir_interactive, list_cloud_dir_with_retry, schedule_cloud_dir_listing_refresh,
 };
 use store::{
-    cloud_dir_listing_cache, cloud_dir_listing_refresh_inflight, cloud_remote_discovery_cache,
+    clear_cloud_dir_listing_cache_locked, cloud_dir_listing_cache, cloud_dir_listing_generation,
+    cloud_dir_listing_refresh_inflight, cloud_remote_discovery_cache,
     invalidate_cloud_dir_listing_cache_path_locked, lookup_cloud_dir_listing_cache_locked,
     prune_cloud_dir_listing_cache_locked, store_cloud_dir_listing_cache_entry,
     CachedCloudRemoteDiscovery, CloudDirListingCacheLookup, CLOUD_REMOTE_DISCOVERY_CACHE_TTL,
@@ -134,8 +135,9 @@ fn list_cloud_dir_cached_with_fetch(
         }
     }
 
+    let generation = cloud_dir_listing_generation();
     let entries = fetch()?;
-    store_cloud_dir_listing_cache_entry(key, now, entries.clone());
+    store_cloud_dir_listing_cache_entry(key, generation, now, entries.clone());
     Ok(entries)
 }
 
@@ -155,7 +157,7 @@ pub(crate) fn invalidate_all_cloud_caches() {
         *guard = None;
     }
     if let Ok(mut guard) = cloud_dir_listing_cache().lock() {
-        guard.clear();
+        clear_cloud_dir_listing_cache_locked(&mut guard);
     }
     if let Ok(mut inflight) = cloud_dir_listing_refresh_inflight().lock() {
         inflight.clear();
@@ -167,7 +169,12 @@ pub(crate) fn store_cloud_dir_listing_cache_entry_for_tests(
     path: &CloudPath,
     entries: Vec<CloudEntry>,
 ) {
-    store_cloud_dir_listing_cache_entry(path.to_string(), Instant::now(), entries);
+    store_cloud_dir_listing_cache_entry(
+        path.to_string(),
+        cloud_dir_listing_generation(),
+        Instant::now(),
+        entries,
+    );
 }
 
 #[cfg(test)]
@@ -593,5 +600,78 @@ mod tests {
         .unwrap();
         assert_eq!(retained[0].name, "old.txt");
         clear_cloud_listing_test_state();
+    }
+
+    #[test]
+    fn a_listing_read_before_a_write_is_not_cached_after_it() {
+        let _guard = lock_cloud_listing_test_state();
+        clear_cloud_listing_test_state();
+        let path = CloudPath::parse("rclone://race/docs").unwrap();
+        let written = CloudPath::parse("rclone://race/docs/new.txt").unwrap();
+        let before = vec![sample_cloud_file("rclone://race/docs/old.txt", "old.txt")];
+        // The provider answers, then a write finishes, then the answer is stored.
+        super::list_cloud_dir_cached_with_fetch(&path, None, false, || {
+            invalidate_cloud_dir_listing_cache_for_write_paths(std::slice::from_ref(&written));
+            Ok(before.clone())
+        })
+        .unwrap();
+        assert!(!super::cloud_dir_listing_cache_contains_for_tests(&path));
+
+        // The same for a refresh in the background.
+        cloud_dir_listing_cache().lock().unwrap().insert(
+            path.to_string(),
+            CachedCloudDirListing {
+                fetched_at: Instant::now()
+                    - (CLOUD_DIR_LISTING_CACHE_TTL + Duration::from_millis(5)),
+                entries: before.clone(),
+            },
+        );
+        let answer = before.clone();
+        set_cloud_dir_listing_refresh_test_hook(Some(Arc::new(move |_| {
+            invalidate_cloud_dir_listing_cache_for_write_paths(std::slice::from_ref(&written));
+            Ok(answer.clone())
+        })));
+        list_cloud_dir_cached(&path).expect("stale entries are shown meanwhile");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cloud_dir_listing_refresh_inflight()
+            .lock()
+            .unwrap()
+            .contains(&path.to_string())
+        {
+            assert!(Instant::now() < deadline, "refresh did not finish in time");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!super::cloud_dir_listing_cache_contains_for_tests(&path));
+        clear_cloud_listing_test_state();
+    }
+
+    #[test]
+    fn a_cancelled_folder_load_does_not_wait_for_a_remote_permit() {
+        let remote = "permit-cancel-remote";
+        let hold = || {
+            crate::commands::cloud::limits::acquire_cloud_remote_permits(vec![remote.to_string()])
+        };
+        let _transfers = (hold(), hold());
+        let path = CloudPath::parse(&format!("rclone://{remote}/docs")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(true);
+            let _ = tx.send(
+                super::list_cloud_dir_cached_interactive_with_refresh_event(
+                    &path,
+                    None,
+                    Some(&cancel),
+                    true,
+                )
+                .map(|entries| entries.len()),
+            );
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancel must not wait");
+        assert_eq!(
+            result.unwrap_err().code(),
+            super::CloudCommandErrorCode::Cancelled
+        );
     }
 }

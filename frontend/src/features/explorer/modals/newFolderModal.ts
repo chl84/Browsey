@@ -1,6 +1,7 @@
 import type { ActivityApi as SharedActivityApi } from '../hooks/createActivity'
 import { writable } from 'svelte/store'
 import { getErrorMessage } from '@/shared/lib/error'
+import { cloudDisplayPath } from '../cloudPaths'
 import { createFolder } from '../services/files.service'
 
 type ActivityApi = Pick<SharedActivityApi, 'start' | 'hideSoon' | 'cleanup' | 'clearNow' | 'hasHideTimer'>
@@ -20,6 +21,7 @@ export type NewFolderState = {
 export const createNewFolderModal = (deps: Deps) => {
   const { getCurrentPath, loadPath, showToast, activityApi } = deps
   const state = writable<NewFolderState>({ open: false, error: '' })
+  let folder: string | null = null
   let busy = false
   let dialogGeneration = 0
   const isCloudPath = (path: string) => path.startsWith('rclone://')
@@ -28,6 +30,8 @@ export const createNewFolderModal = (deps: Deps) => {
 
   const open = () => {
     ++dialogGeneration
+    // A slow navigation can finish behind the dialog. Create where the user asked for it.
+    folder = getCurrentPath()
     state.set({ open: true, error: '' })
     return defaultName()
   }
@@ -43,7 +47,7 @@ export const createNewFolderModal = (deps: Deps) => {
       state.update((s) => ({ ...s, error: 'Folder name cannot be empty' }))
       return null
     }
-    const base = getCurrentPath()
+    const base = folder
     if (!base) {
       showToast('No current path')
       return null
@@ -62,7 +66,10 @@ export const createNewFolderModal = (deps: Deps) => {
       if (generation === dialogGeneration) close()
       activityApi?.hideSoon(progressEvent)
       const refresh = async () => {
-        if (getCurrentPath() !== base) return
+        if (getCurrentPath() !== base) {
+          showToast(`Folder created in ${cloudDisplayPath(base)}`)
+          return
+        }
         try {
           await loadPath(base)
         } catch {

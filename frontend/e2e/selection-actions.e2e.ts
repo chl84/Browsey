@@ -72,3 +72,19 @@ for (const input of ['keyboard', 'context menu'] as const) {
     await page.evaluate(() => { (window as unknown as { __BROWSEY_E2E__: Control }).__BROWSEY_E2E__.networkDeleteHold = false })
   })
 }
+
+test('closing the window while a delete runs asks first', async ({ page }) => {
+  await page.addInitScript(() => {
+    const folder = '/run/user/1000/gvfs/sftp:host=server/test'
+    ;(window as unknown as { __BROWSEY_E2E__: unknown }).__BROWSEY_E2E__ = {
+      calls: [], windowActions: [], selectionActionsFixture: true, startupPath: folder, networkDeleteHold: true,
+      listingSnapshot: { current: folder, entries: [{ name: 'large.bin', path: `${folder}/large.bin`, kind: 'file', iconId: 12, size: 1, network: true }] },
+    }
+  })
+  await page.goto('/')
+  await page.locator('.row .name', { hasText: 'large' }).click()
+  await page.keyboard.press('Delete')
+  await expect(page.getByRole('button', { name: 'Cancel task', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Close window', exact: true }).click()
+  expect(await page.evaluate(() => (window as unknown as { __BROWSEY_E2E__: { windowActions: string[] } }).__BROWSEY_E2E__.windowActions)).toEqual([])
+})

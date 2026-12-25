@@ -44,13 +44,37 @@ fn retained() -> &'static Mutex<HashSet<PathBuf>> {
     RETAINED.get_or_init(Mutex::default)
 }
 
+fn is_missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
 /// An undo/redo that failed may leave data only in its backups. Never release
 /// them automatically; they remain available through manual recovery.
 pub(super) fn retain(action: &Action) {
     let mut paths = Vec::new();
     releasable_backups(action, &mut paths);
+    paths.retain(|path| !is_missing(path));
     if let Ok(mut retained) = retained().lock() {
         retained.extend(paths);
+    }
+}
+
+/// It succeeded after all, so its backups follow the ordinary rules again.
+pub(super) fn resume(action: &Action) {
+    let mut paths = Vec::new();
+    releasable_backups(action, &mut paths);
+    if let Ok(mut retained) = retained().lock() {
+        for path in &paths {
+            retained.remove(path);
+        }
+    }
+}
+
+/// Clears the bucket and records of a backup that is not there: the item was
+/// never stored, or it was put back.
+pub(crate) fn forget_unused_backup(backup: &Path) {
+    if is_missing(backup) {
+        release_logged(backup, true);
     }
 }
 
@@ -67,7 +91,7 @@ fn queue() -> &'static (Mutex<Queue>, Condvar) {
 }
 
 /// Release the backups of actions that have left history.
-pub(super) fn release(actions: Vec<Action>) {
+pub(crate) fn release(actions: Vec<Action>) {
     let mut paths = Vec::new();
     for action in &actions {
         releasable_backups(action, &mut paths);
@@ -129,9 +153,9 @@ fn worker() {
 /// On a normal exit, history ends. Release it and any queued backups without
 /// waiting for active recovery copies; those backups are simply kept.
 pub(crate) fn release_on_exit(state: &super::UndoState) {
-    let actions = match state.clone_inner().try_lock() {
+    // An undo that still runs keeps what it needs: its entry is not in history.
+    let actions = match state.clone_inner().lock() {
         Ok(mut manager) => manager.take_all(),
-        // An operation still holds history; keep everything it may reference.
         Err(_) => Vec::new(),
     };
     let mut paths = Vec::new();
@@ -369,10 +393,7 @@ mod tests {
         let created = fx.file("archive.zip");
         let backup = fx.backup(&created);
         let mut manager = UndoManager::new();
-        manager.record_applied(Action::Create {
-            path: created.clone(),
-            backup: backup.clone(),
-        });
+        manager.record_applied(Action::created(created.clone(), backup.clone()));
         manager.undo().unwrap();
         assert!(backup.exists() && !created.exists());
 

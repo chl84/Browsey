@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "browsey"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -244,6 +244,7 @@ dependencies = [
  "flate2",
  "gio",
  "gtk",
+ "icu_normalizer",
  "image",
  "jpeg-decoder",
  "libc",

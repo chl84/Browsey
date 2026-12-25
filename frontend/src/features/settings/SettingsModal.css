@@ -1,6 +1,6 @@
 .settings-modal {
   max-height: 80vh;
-  min-height: var(--settings-modal-min-height);
+  min-height: min(var(--settings-modal-min-height), 92vh);
   display: flex;
   flex-direction: column;
 }
@@ -218,5 +218,36 @@
   .settings-modal .shortcuts-columns {
     flex-direction: column;
     gap: var(--settings-shortcuts-column-gap);
+  }
+}
+
+/* Too narrow for labels beside their controls. */
+@media (max-width: 480px) {
+  .settings-modal .settings-header {
+    gap: var(--settings-control-gap);
+    margin-bottom: 0;
+  }
+
+  .settings-modal .settings-header h2 {
+    flex-basis: 100%;
+    text-align: left;
+  }
+
+  .settings-modal .form-rows {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-modal .form-label,
+  .settings-modal .group-heading {
+    text-align: left;
+    justify-self: start;
+  }
+
+  .settings-modal .group-spacer {
+    display: none;
+  }
+
+  .settings-modal .shortcuts-row {
+    grid-column: 1;
   }
 }

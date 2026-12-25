@@ -41,10 +41,23 @@ export const createListState = (initialRowHeight: number = defaultRowHeight) => 
   }
 
   const focusRow = (index: number) => {
-    const el = get(rowsEl)
-    if (!el) return
-    const row = el.querySelector<HTMLButtonElement>(`.row[data-index="${index}"]`)
+    const row = get(rowsEl)?.querySelector<HTMLButtonElement>(`.row[data-index="${index}"]`)
     row?.focus()
+    return Boolean(row)
+  }
+
+  /** Home and End can lead to a row that is drawn only after the list has scrolled there. */
+  const focusRowWhenDrawn = (index: number) => {
+    const el = get(rowsEl)
+    if (focusRow(index) || !el) return
+    // The row that has focus now is about to disappear.
+    el.focus({ preventScroll: true })
+    let attempts = 10
+    const retry = () => {
+      if (document.activeElement !== el || get(caretIndex) !== index) return
+      if (!focusRow(index) && attempts-- > 0) requestAnimationFrame(retry)
+    }
+    requestAnimationFrame(retry)
   }
 
   const handleRowsScroll = () => {
@@ -66,30 +79,23 @@ export const createListState = (initialRowHeight: number = defaultRowHeight) => 
       selected.set(clearSelection())
       anchorIndex.set(null)
       caretIndex.set(null)
-    } else if ((key === 'arrowdown' || key === 'arrowup') && filteredEntries.length > 0) {
+    } else if (['arrowdown', 'arrowup', 'home', 'end'].includes(key) && filteredEntries.length > 0) {
       event.preventDefault()
       event.stopPropagation()
-      const delta = key === 'arrowdown' ? 1 : -1
-      const fallback = delta > 0 ? -1 : filteredEntries.length
+      const fallback = key === 'arrowup' ? filteredEntries.length : -1
       const currentIdx = get(caretIndex) ?? get(anchorIndex) ?? fallback
-      const next = clampIndex(currentIdx + delta, filteredEntries)
+      const target = key === 'home' ? 0
+        : key === 'end' ? filteredEntries.length - 1
+          : currentIdx + (key === 'arrowdown' ? 1 : -1)
+      const next = clampIndex(target, filteredEntries)
 
-      if (event.shiftKey) {
-        const anchor = get(anchorIndex) ?? currentIdx
-        const rangeSet = selectRange(filteredEntries, anchor, next)
-        selected.set(rangeSet)
-        anchorIndex.set(anchor)
-        caretIndex.set(next)
-        focusRow(next)
-      } else {
-        selected.set(new Set([filteredEntries[next].path]))
-        anchorIndex.set(next)
-        caretIndex.set(next)
-        focusRow(next)
-      }
-      if (get(caretIndex) !== null) {
-        ensureRowVisible(get(caretIndex)!)
-      }
+      const anchor = event.shiftKey
+        ? get(anchorIndex) ?? clampIndex(currentIdx, filteredEntries) : next
+      selected.set(selectRange(filteredEntries, anchor, next))
+      anchorIndex.set(anchor)
+      caretIndex.set(next)
+      ensureRowVisible(next)
+      focusRowWhenDrawn(next)
     }
   }
 

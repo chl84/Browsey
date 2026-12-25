@@ -197,3 +197,25 @@ fn native_gio_metadata_totals_count_contents_and_support_cancellation() {
         ClipboardErrorCode::Cancelled
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn gio_copy_keeps_the_date_and_drops_setuid_and_setgid() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("gio-metadata");
+    let source = fixture.0.join("source");
+    let modified = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    for (mode, expected) in [(0o6755, 0o755), (0o600, 0o600)] {
+        let target = fixture.0.join(format!("target-{mode:o}"));
+        fs::write(&source, b"tool").unwrap();
+        fs::File::open(&source)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+        copy(&source, &target, None, || false, |_| {}).unwrap();
+        let copied = fs::metadata(&target).unwrap();
+        assert_eq!(copied.permissions().mode() & 0o7777, expected);
+        assert_eq!(copied.modified().unwrap(), modified);
+    }
+}

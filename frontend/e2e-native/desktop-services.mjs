@@ -13,9 +13,11 @@ import {releasedResources} from './resources.mjs'
 const exec=promisify(execFile),parts=['clipboard-cut-clear','clipboard-copy','trash-mixed','restore-selected','purge-cancel','purge-selected','empty-cancel','empty-private-trash']
 export const servicesManifest=plan=>{assert.deepEqual(plan.targets.map(t=>t.kind),['local']);return [{id:'desktop-services',name:'Isolated clipboard and private trash',providers:['local'],partIds:parts}]}
 async function clipboard(ui) {
-  const result=await exec(path.join(ui.desktop.repo,'target/native-tools/bin/xclip'),['-selection','clipboard','-t','text/uri-list','-o'],{env:ui.desktop.env,timeout:3000,maxBuffer:65536})
-  const lines=result.stdout.split(/\r?\n/).filter(Boolean),paths=lines.filter(s=>!s.startsWith('#')).map(s=>fileURLToPath(s))
-  return {mode:lines.includes('#cut')?'cut':'copy',paths,payload:result.stdout}
+  const read=async type=>(await exec(path.join(ui.desktop.repo,'target/native-tools/bin/xclip'),['-selection','clipboard','-t',type,'-o'],{env:ui.desktop.env,timeout:3000,maxBuffer:65536})).stdout
+  const [mode,...uris]=(await read('x-special/gnome-copied-files')).split('\n').filter(Boolean),payload=await read('text/uri-list')
+  // Whichever format a program reads, it gets the same files and the same intention.
+  assert.deepEqual(payload.split(/\r?\n/).filter(Boolean),uris);assert.equal(await read('application/x-kde-cutselection'),mode==='cut'?'1':'0')
+  return {mode,paths:uris.map(s=>fileURLToPath(s)),payload}
 }
 async function trashCatalog(ui) {
   const root=path.join(ui.desktop.env.XDG_DATA_HOME,'Trash'),info=path.join(root,'info')

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { writable } from 'svelte/store'
 import { createSelectionActions } from './createSelectionActions'
+import { foreignSystemClipboard, resetSystemClipboardSyncForTests, settleSystemClipboardWritesForTests } from './systemClipboardSync'
 import type { Entry } from '../model/types'
 import type { ClipboardApi } from './createClipboard'
 
@@ -8,9 +9,8 @@ const services = vi.hoisted(() => ({
   deleteEntries: vi.fn(), moveToTrashMany: vi.fn(), purgeTrashItems: vi.fn(),
   copyPathsToSystemClipboard: vi.fn(), getSystemClipboardPaths: vi.fn(),
 }))
-vi.mock('../services/trash.service', () => ({
-  ...services,
-  needsNetworkDeleteConfirmation: (error: { code?: string }) => error?.code === 'network_confirmation_required',
+vi.mock('../services/trash.service', async () => ({
+  ...await vi.importActual<typeof import('../services/trash.service')>('../services/trash.service'), ...services,
 }))
 vi.mock('../services/clipboard.service', () => services)
 
@@ -77,7 +77,7 @@ describe('shared selection actions', () => {
     await actions.trash([entry])
     const [label, event, cancel] = vi.mocked(activityApi.start).mock.calls[0]
     expect(label).toBe('Moving to trash…')
-    expect(services.moveToTrashMany).toHaveBeenCalledWith([entry.path], event)
+    expect(services.moveToTrashMany).toHaveBeenCalledWith([entry.path], event, expect.anything())
     cancel?.()
     expect(activityApi.requestCancel).toHaveBeenCalledWith(event)
     expect(activityApi.cleanup).toHaveBeenCalledWith(true, expect.any(String))
@@ -86,8 +86,8 @@ describe('shared selection actions', () => {
   it('uses the existing undo-recording trash command for Wastebasket drops', async () => {
     const { actions, activityApi, confirmDelete, reloadCurrent } = setup()
     expect(await actions.trashDropped([entry.path])).toBe(true)
-    expect(services.moveToTrashMany).toHaveBeenCalledWith([entry.path], expect.any(String))
-    expect(activityApi.start).toHaveBeenCalledWith('Moving to trash…', expect.any(String), expect.any(Function), { completeOnReply: false })
+    expect(services.moveToTrashMany).toHaveBeenCalledWith([entry.path], expect.any(String), expect.anything())
+    expect(activityApi.start).toHaveBeenCalledWith('Moving to trash…', expect.any(String), expect.any(Function), expect.objectContaining({ completeOnReply: false }))
     expect(reloadCurrent).toHaveBeenCalledOnce()
     expect(confirmDelete).not.toHaveBeenCalled()
     expect(services.deleteEntries).not.toHaveBeenCalled()
@@ -107,14 +107,14 @@ describe('shared selection actions', () => {
     const { actions } = setup({ currentView: () => 'trash' })
     expect(await actions.trashDropped([entry.path])).toBe(true)
     expect(services.purgeTrashItems).not.toHaveBeenCalled()
-    expect(services.moveToTrashMany).toHaveBeenCalledWith([entry.path], expect.any(String))
+    expect(services.moveToTrashMany).toHaveBeenCalledWith([entry.path], expect.any(String), expect.anything())
   })
 
   it('routes cloud drops to provider trash without permanent-delete confirmation', async () => {
     const { actions, confirmDelete, showToast } = setup()
     const paths = ['rclone://Google Disk/duplicate~id-one', 'rclone://Google Disk/duplicate~id-two']
     expect(await actions.trashDropped(paths)).toBe(true)
-    expect(services.moveToTrashMany).toHaveBeenCalledWith(paths, expect.any(String))
+    expect(services.moveToTrashMany).toHaveBeenCalledWith(paths, expect.any(String), expect.anything())
     expect(confirmDelete).not.toHaveBeenCalled()
     expect(showToast).toHaveBeenCalledWith('Moved to cloud trash. Restore items from the provider website.')
   })
@@ -251,5 +251,68 @@ describe('shared selection actions', () => {
     expect(showToast).toHaveBeenCalledWith('Delete failed: network disconnected')
     expect(activityApi.cleanup).toHaveBeenCalledWith(true, expect.any(String))
     expect(services.deleteEntries).toHaveBeenCalledTimes(1)
+  })
+
+  it('ranks a cloud copy above what another application left on the desktop clipboard earlier', async () => {
+    resetSystemClipboardSyncForTests()
+    const { actions } = setup()
+    services.getSystemClipboardPaths.mockResolvedValue({ mode: 'copy', paths: [entry.path] })
+    await actions.copy([entry.path])
+    await settleSystemClipboardWritesForTests()
+    services.getSystemClipboardPaths.mockResolvedValue({ mode: 'cut', paths: ['/home/u/other-app.txt'] })
+    await actions.copy(['rclone://work/report.pdf'])
+    expect(await foreignSystemClipboard()).toBeNull()
+  })
+
+  it('tells the running change about Cancel, also when the backend has nothing to cancel yet', async () => {
+    for (const [action, service] of [['trash', services.moveToTrashMany], ['deletePermanently', services.deleteEntries]] as const) {
+      service.mockClear()
+      const { actions, activityApi } = setup({ confirmDeleteEnabled: () => false })
+      const seen: boolean[] = []
+      service.mockImplementationOnce(async (_paths: string[], _event: string, options: { isCancelled: () => boolean }) => {
+        seen.push(options.isCancelled())
+        vi.mocked(activityApi.start).mock.calls[0][2]?.()
+        seen.push(options.isCancelled())
+      })
+      await actions[action]([entry])
+      expect(seen).toEqual([false, true])
+    }
+  })
+
+  it('reports a cancelled change without calling it a failure', async () => {
+    const error = { code: 'cancelled', message: 'Move to cloud trash cancelled after 2 of 6 items.' }
+    services.moveToTrashMany.mockRejectedValueOnce(error)
+    const { actions, showToast, reloadCurrent } = setup()
+    expect(await actions.trash([entry])).toBe(false)
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(error.message)
+    expect(reloadCurrent).toHaveBeenCalledOnce()
+  })
+
+  it('passes on how many items a cloud trash command has reported', async () => {
+    const { actions, activityApi } = setup()
+    services.moveToTrashMany.mockImplementationOnce(async (_paths: string[], _event: string, options: { finishedItems: () => number }) => {
+      const onProgress = vi.mocked(activityApi.start).mock.calls[0][3]?.onProgress
+      expect(options.finishedItems()).toBe(0)
+      onProgress?.({ unit: 'items', items: 2, total: 6 })
+      onProgress?.({ bytes: 9, total: 9 })
+      expect(options.finishedItems()).toBe(2)
+    })
+    expect(await actions.trashDropped(['rclone://work/a'])).toBe(true)
+  })
+
+  it('asks before deleting without undo, also when ordinary confirmation is off', async () => {
+    services.deleteEntries.mockRejectedValueOnce({ code: 'undo_confirmation_required', message: 'Not enough space to keep it for undo' })
+    const { actions, confirmDelete, showToast, reloadCurrent } = setup({ confirmDeleteEnabled: () => false })
+    expect(await actions.deletePermanently([entry])).toBe(true)
+    expect(confirmDelete).toHaveBeenCalledExactlyOnceWith([entry], 'without-undo', 'Not enough space to keep it for undo')
+    expect(services.deleteEntries).toHaveBeenCalledOnce()
+    expect(showToast).not.toHaveBeenCalled()
+    expect(reloadCurrent).not.toHaveBeenCalled()
+  })
+
+  it('says why a deletion is refused while another one runs', async () => {
+    const { actions, showToast } = setup({ isDeletionBusy: () => true })
+    expect(await actions.trashDropped([entry.path])).toBe(false)
+    expect(showToast).toHaveBeenCalledWith('Wait for the current deletion to finish or cancel it first.')
   })
 })

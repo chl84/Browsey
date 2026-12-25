@@ -9,7 +9,7 @@
   import { createRemoveBookmarkModal, formatRemoveBookmarkMessage } from '../modals/removeBookmarkModal'
   import { createUsbFormatModal } from '../modals/createUsbFormatModal'
   import { getErrorMessage } from '@/shared/lib/error'
-  import { get } from 'svelte/store'
+  import { derived, get } from 'svelte/store'
   import { formatItems, formatSelectionLine, formatSize, parentPath } from '@/features/explorer/utils'
   import { createListState } from '@/features/explorer/state/list.store'
   import { ExplorerShell, useGridVirtualizer, createViewObservers } from '@/features/explorer/ui-shell'
@@ -20,6 +20,7 @@
   import { createBookmarkModal } from '@/features/explorer/hooks/createBookmarkModal'
   import { useExplorerDragDrop, createClipboard, createHistoryActions, createSelectionActions, createExplorerFileActions, useExplorerFileOps } from '@/features/explorer/file-ops'
   import { useExplorerInputHandlers } from '@/features/explorer/hooks/useExplorerInputHandlers'
+  import { findVanishedEntries } from '@/features/explorer/helpers/vanishedEntries'
   import { useModalsController } from '@/features/explorer/hooks/useModalsController'
   import { addBookmark, removeBookmark } from '@/features/explorer/services/bookmarks.service'
   import { ejectDrive } from '@/features/explorer/services/drives.service'
@@ -36,7 +37,7 @@
     useExplorerContextMenuOps,
     type CurrentView,
   } from '@/features/explorer/context'
-  import { createSelectionBox } from '@/features/explorer/selection'
+  import { createSelectionBox, createSelectionPruner, selectedEntries } from '@/features/explorer/selection'
   import {
     createTopbarActions,
     createViewSwitchAnchor,
@@ -79,6 +80,7 @@
   } from './explorerPageDeps'
   import { createExplorerSettingsModalProps } from './createExplorerSettingsModalProps'
   import { createExplorerShellProps, type ExplorerShellProps } from './createExplorerShellProps'
+  import CloseWindowDialog from './CloseWindowDialog.svelte'
   import ExplorerPageOverlays from './ExplorerPageOverlays.svelte'
   import { useBookmarkModalFlow } from './useBookmarkModalFlow'
   import { useExplorerPageLifecycle } from './useExplorerPageLifecycle'
@@ -162,7 +164,7 @@
 
   // View / navigation tracking
   let currentView: CurrentView = 'dir'
-  let lastLocation = ''
+  let listedPathText = ''
   let hasShownCloudRefreshHint = false
   useContextMenuBlocker()
 
@@ -223,7 +225,10 @@
       bookmarksStore.update((list) => [...list, entry])
     },
     persistBookmark: (label, path) => {
-      void addBookmark(label, path)
+      void addBookmark(label, path).catch((err) => {
+        bookmarksStore.update((list) => list.filter((bookmark) => bookmark.path !== path))
+        showToast(`Could not save the bookmark: ${getErrorMessage(err)}`)
+      })
     },
     setModalUiState: ({ open, name, candidate }) => {
       bookmarkModalOpen = open
@@ -250,17 +255,20 @@
   const explorer = useExplorerData({
     activityApi,
     onCurrentChange: (path) => {
-      const typingFilterOrSearch = mode === 'filter' || isSearchSessionEnabled
-      if (typingFilterOrSearch) {
-        return
-      }
-      pathInput = path
+      listedPathText = path
+      // Arriving somewhere ends the search or filter that belonged to the last place.
+      resetInputModeForNavigation(get(searchMode), path)
       if (isCloudPath(path)) {
         if (!hasShownCloudRefreshHint) {
           hasShownCloudRefreshHint = true
           showToast('Cloud folders use manual refresh (F5); live watch is not available yet', 2600)
         }
       }
+    },
+    onNamesSkipped: (count) => {
+      showToast(count === 1
+        ? '1 item is not shown because its name is not valid UTF-8. Rename it in a terminal to use it here.'
+        : `${count} items are not shown because their names are not valid UTF-8. Rename them in a terminal to use them here.`)
     },
     onOpenEntry: (entry) => fileActions.open(entry),
   })
@@ -675,9 +683,11 @@
     bookmarkModalFlow.syncDraftNameToModal(bookmarkModalOpen, bookmarkName)
   }
 
+  // Only a folder being listed holds sidebar clicks back. A search can be left any time.
+  const folderLoading = derived([loading, searchRunning], ([isLoading, searching]) => isLoading && !searching)
   const navigation = useExplorerNavigation(createExplorerNavigationDeps({
     current,
-    loading,
+    loading: folderLoading,
     filteredEntries,
     selected,
     anchorIndex,
@@ -709,6 +719,7 @@
   const {
     viewFromPath,
     loadDir,
+    openItemLocation,
     loadRecent,
     loadStarred,
     loadNetwork,
@@ -722,7 +733,7 @@
   } = navigation
   $: currentView = viewFromPath($current)
   $: {
-    $loading
+    $folderLoading
     navigation.flushPendingNavigation()
   }
   $: {
@@ -731,7 +742,7 @@
   }
 
   const searchSession = useExplorerSearchSession({
-    getCurrentPath: () => get(current),
+    getCurrentPath: () => listedPathText,
     getPathInput: () => pathInput,
     setPathInput: (value) => {
       pathInput = value
@@ -745,7 +756,6 @@
     getMode: () => mode,
     isSearchSessionEnabled: () => isSearchSessionEnabled,
     canUseSearch: () => currentView === 'dir',
-    cancelSearch,
     clearSearchResults,
     setSearchMode: (value) => searchMode.set(value),
     setFilterValue: (value) => filter.set(value),
@@ -777,18 +787,9 @@
 
   $: syncSearchSessionWithInput(pathInput, isSearchSessionEnabled)
 
-  $: {
-    const curr = $current
-    if (curr !== lastLocation) {
-      const wasInSearchMode = isSearchSessionEnabled
-      lastLocation = curr
-      resetInputModeForNavigation(wasInSearchMode, curr)
-    }
-  }
-
   const { startResize } = createColumnResize(cols, persistWidths, getListMaxWidth)
   const columnHeaderSizing = createColumnHeaderSizing(cols)
-  const handleColumnResize = (index: number, event: PointerEvent) => {
+  const handleColumnResize = (index: number, event: PointerEvent | KeyboardEvent) => {
     columnHeaderSizing.measure()
     startResize(index, event)
   }
@@ -805,13 +806,17 @@
 
   $: {
     selectionText = buildExplorerSelectionText({
-      entries: $entries,
+      entries: $filteredEntries,
       selectedPaths: $selected,
       filterValue: $filter,
       filteredCount: $filteredEntries.length,
       formatSelectionLine,
     })
   }
+
+  // Results arrive in parts, so compare them with the earlier listing when they are complete.
+  const pruneSelection = createSelectionPruner(selected)
+  $: if (!$searchRunning) pruneSelection($entries)
 
   // Re-anchor keyboard navigation after returning to a view so arrows start from the selected item.
   $: {
@@ -832,14 +837,6 @@
 
   const isHidden = (entry: Entry) => entry.hidden === true || entry.name.startsWith('.')
 
-  const displayName = (entry: Entry) => {
-    if (entry.kind === 'file' && entry.ext) {
-      const suffix = `.${entry.ext}`
-      return entry.name.endsWith(suffix) ? entry.name.slice(0, -suffix.length) : entry.name
-    }
-    return entry.name
-  }
-
   // --- UI sizing & viewport updates ---------------------------------------
   const handleResize = () => viewportLayout.handleResize()
 
@@ -850,6 +847,11 @@
 
   const handleInputBlur = () => {
     inputFocused = false
+    // The breadcrumbs name the listed folder, also after an address that did not open.
+    // The text menu and another window only borrow the focus.
+    if (mode === 'address' && !isSearchSessionEnabled && !get(textMenuOpen) && document.hasFocus()) {
+      pathInput = listedPathText
+    }
   }
 
   const focusPathInput = () => {
@@ -879,7 +881,6 @@
     if (currentView !== 'dir') {
       return
     }
-    await transitionToAddressMode({ path, reloadOnDisable: false })
     await goToPath(path)
   }
 
@@ -897,12 +898,12 @@
     isInputFocused: () => inputFocused,
     getPathInput: () => pathInput,
     setPathInput: (value) => { pathInput = value },
-    getCurrentPath: () => get(current),
+    getCurrentPath: () => listedPathText,
     isSearchSessionEnabled: () => isSearchSessionEnabled,
     setSearchMode: setSearchModeState,
     focusPath: focusPathInput,
     transitionToFilterMode, transitionToAddressMode, enterAddressMode,
-    getSelectedPaths: () => Array.from(get(selected)),
+    getSelectedPaths: () => selectedEntries(get(filteredEntries), get(selected)).map(entry => entry.path),
     getEntries: () => get(entries),
     openBookmarkModal: async (entry) => openBookmarkModal(entry),
     goBack, goForward,
@@ -963,7 +964,16 @@
       await loadTrash(false, { resetScroll: false })
       return
     }
+    if (isSearchSessionEnabled) void dropVanishedResults()
     await loadRaw($current, { recordHistory: false, forceRefresh: true })
+  }
+
+  // Repeating a search can take a while. Do not offer files until then that the
+  // user just deleted, moved or renamed.
+  const dropVanishedResults = async () => {
+    const paths = get(selected)
+    const vanished = await findVanishedEntries(get(entries).filter((entry) => paths.has(entry.path)))
+    if (vanished.size > 0) entries.update((list) => list.filter((entry) => !vanished.has(entry.path)))
   }
 
   const emptyTrashModal = createEmptyTrashModal({
@@ -1176,7 +1186,7 @@
     currentView: () => currentView,
     getCurrentPath: () => get(current),
     confirmDeleteEnabled: () => get(explorer.confirmDelete),
-    confirmDelete: (entries, mode) => modalActions.confirmDelete(entries, mode),
+    confirmDelete: modalActions.confirmDelete,
     isDeletionBusy: () => deleteModal.isDeleting(),
     reloadCurrent,
     showToast,
@@ -1188,7 +1198,6 @@
     currentView: () => currentView,
     getCurrentPath: () => get(current),
     getSelected: () => get(selected),
-    getEntries: () => get(entries),
     getFilteredEntries: () => get(filteredEntries),
     pasteIntoCurrent,
     startRename: (entry) => { renameValue = entry.name; renameModal.open(entry) },
@@ -1231,7 +1240,7 @@
       void modalActions.openProperties(entries)
     },
     openLocation: (entry) => {
-      void openEntryLocation(entry)
+      void openItemLocation(entry.path)
     },
   }))
   const contextMenuOps = useExplorerContextMenuOps(createExplorerContextMenuOpsDeps({
@@ -1317,21 +1326,6 @@
     }
   }
 
-  const openEntryLocation = async (entry: Entry) => {
-    const dir = parentPath(entry.path)
-    await loadDir(dir)
-    const idx = get(entries).findIndex((e) => e.path === entry.path)
-    if (idx >= 0) {
-      selected.set(new Set([entry.path]))
-      anchorIndex.set(idx)
-      caretIndex.set(idx)
-    } else {
-      selected.set(new Set())
-      anchorIndex.set(null)
-      caretIndex.set(null)
-    }
-  }
-
   const dragDropDeps = createExplorerDragDropDeps({
     currentView: () => currentView,
     currentPath: () => get(current),
@@ -1376,7 +1370,7 @@
     },
     getPathInput: () => pathInput,
     isInputFocused: () => inputFocused,
-    getCurrentPath: () => get(current),
+    getCurrentPath: () => listedPathText,
     isSearchSessionEnabled: () => isSearchSessionEnabled,
     getRowsEl: () => rowsElRef,
     getHeaderEl: () => headerElRef,
@@ -1417,27 +1411,8 @@
     canExtractPaths,
     extractEntries,
     open,
+    showToast,
     isBlockingModalOpen: () => get(anyModalOpenStore),
-    isDeleteModalOpen: () => get(deleteState).open,
-    closeDeleteModal: () => deleteModal.close(),
-    isRenameModalOpen: () => get(renameState).open,
-    closeRenameModal: () => renameModal.close(),
-    isAdvancedRenameModalOpen: () => get(advancedRenameState).open,
-    closeAdvancedRenameModal: () => advancedRenameModal.close(),
-    isOpenWithModalOpen: () => get(openWithState).open,
-    closeOpenWithModal: () => openWithModal.close(),
-    isPropertiesModalOpen: () => get(propertiesState).open,
-    closePropertiesModal: () => propertiesModal.close(),
-    isCompressModalOpen: () => get(compressState).open,
-    closeCompressModal: () => compressModal.close(),
-    isCheckDuplicatesModalOpen: () => get(checkDuplicatesState).open,
-    closeCheckDuplicatesModal: () => closeCheckDuplicatesModal(),
-    isNewFolderModalOpen: () => get(newFolderState).open,
-    closeNewFolderModal: () => newFolderModal.close(),
-    isNewFileModalOpen: () => get(newFileState).open,
-    closeNewFileModal: () => newFileModal.close(),
-    isBookmarkModalOpen: () => bookmarkModalOpen,
-    closeBookmarkModal,
     isContextMenuOpen: () => get(contextMenu).open,
     closeContextMenu,
     isBlankMenuOpen: () => get(blankMenu).open,
@@ -1543,6 +1518,16 @@
   const usbFormatState = usbFormatModal.state
   const handleSidebarPartitionFormat = usbFormatModal.open
 
+  let closeDialog: CloseWindowDialog
+  const askBeforeClosing = () => {
+    const work = [
+      ...(get(pasteBusy) ? ['Copying or moving files'] : []),
+      ...(selectionActions.isDeleting() || deleteModal.isDeleting() ? ['Deleting files'] : []),
+    ]
+    if (work.length > 0) closeDialog.ask(work)
+    return work.length > 0
+  }
+
   const handleSettingsDefaultViewChange = (val: 'list' | 'grid') => {
     viewMode = val
     defaultViewPref = val
@@ -1625,8 +1610,10 @@
     transitionToAddressMode,
     currentPathValue: $current,
     navigateToBreadcrumb,
+    askBeforeClosing,
     handleTopbarAction,
     handleTopbarViewModeChange,
+    shortcutBindings,
     errorMessage: $error || $networkNotice,
     searchRunning: $searchRunning,
     filterActive,
@@ -1635,6 +1622,7 @@
     gridTemplate: $gridTemplate,
     filterSourceEntries: $filterSourceEntries,
     filteredEntries: $filteredEntries,
+    hiddenCount: $entries.length - $filterSourceEntries.length,
     visibleEntries: $visibleEntries,
     columnFilters: $columnFilters,
     columnFacets: $columnFacets,
@@ -1647,7 +1635,6 @@
     sortField: $sortField,
     sortDirection: $sortDirection,
     isHidden,
-    displayName,
     formatSize,
     formatItems,
     clipboardMode,
@@ -1836,14 +1823,6 @@
 <CloudExportModal bind:paths={cloudExportPaths} {activityApi} />
 <CloudSaveStatus {activityApi} />
 
-<ArchivePasswordModal
-  open={$archivePasswordState.open}
-  path={$archivePasswordState.path}
-  error={$archivePasswordState.error}
-  onSubmit={fileOps.archivePasswordModal.submit}
-  onCancel={fileOps.cancelExtraction}
-/>
-
 <!-- Render root: keep composition at page level; push glue/helpers out over time. -->
 <svelte:document
   on:keydown|capture={handleDocumentKeydown}
@@ -1901,12 +1880,22 @@
     statusProps={explorerShellStatusProps}
   />
 </ExplorerPageOverlays>
+<!-- Dialogs share one layer, so a later one covers those before it. The password
+     prompt can appear while another dialog is open and must not hide behind it. -->
+<ArchivePasswordModal
+  open={$archivePasswordState.open}
+  path={$archivePasswordState.path}
+  error={$archivePasswordState.error}
+  onSubmit={fileOps.archivePasswordModal.submit}
+  onCancel={fileOps.cancelExtraction}
+/>
 {#if settingsOpen}
   <SettingsModal {...settingsModalProps} />
 {/if}
 <FormatUsbModal
   open={$usbFormatState.target !== null}
   volumeLabel={$usbFormatState.target?.label ?? ''}
+  volumePath={$usbFormatState.target?.path ?? ''}
   info={$usbFormatState.info}
   bind:filesystem={$usbFormatState.filesystem}
   bind:label={$usbFormatState.label}
@@ -1939,3 +1928,4 @@
   onConfirm={() => void removeBookmarkModal.confirm()}
   onCancel={removeBookmarkModal.close}
 />
+<CloseWindowDialog bind:this={closeDialog} onCancelWork={() => $activity?.cancel?.()} />

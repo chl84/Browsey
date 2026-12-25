@@ -302,3 +302,81 @@ fn a_fresh_listing_reports_manual_edits_after_an_earlier_confirmed_save() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_failed_open_leaves_no_session_directory_behind() {
+    let fixture = fixture();
+    let base = fixture.join("workspaces");
+    let source = CloudPath::parse("rclone://remote/report.txt").unwrap();
+    assert!(create_at(&base, &source, &fixture.join("missing"), None, None).is_err());
+    let left = fs::read_dir(&base).unwrap().count();
+    fs::remove_dir_all(fixture).unwrap();
+    assert_eq!(left, 0);
+}
+
+/// Runs in a process of its own, where no file may grow beyond a few kilobytes. To the code
+/// under test that is a disk that runs full.
+#[cfg(target_os = "linux")]
+#[test]
+fn full_disk_child() {
+    let Some(root) = std::env::var_os("BROWSEY_TEST_FULL_DISK_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let limit = libc::rlimit {
+        rlim_cur: 8192,
+        rlim_max: 8192,
+    };
+    // SAFETY: plain calls with a valid struct, in a process that runs only this test.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+    }
+    let base = root.join("workspaces");
+    let source = CloudPath::parse("rclone://remote/report.txt").unwrap();
+    assert!(create_at(&base, &source, &root.join("large"), None, None).is_err());
+    let id = fs::read_to_string(root.join("id")).unwrap();
+    let mut copy = load_at(&base, &id).unwrap();
+    let snapshot = base.join(&id).join("save-1.snapshot");
+    assert!(copy_stable(Path::new(&copy.local_path), &snapshot).is_err());
+    copy.save_message = Some("x".repeat(10_000));
+    assert!(save_at(&base, &copy).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disk_that_runs_full_keeps_the_copy_and_leaves_nothing_else_behind() {
+    let root = fixture();
+    let base = root.join("workspaces");
+    let source = CloudPath::parse("rclone://remote/report.txt").unwrap();
+    fs::write(root.join("large"), vec![b'x'; 64 * 1024]).unwrap();
+    let copy = create_at(&base, &source, &root.join("large"), None, None).unwrap();
+    fs::write(root.join("id"), &copy.id).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "commands::cloud::workspace::tests::full_disk_child",
+            "--nocapture",
+        ])
+        .env("BROWSEY_TEST_FULL_DISK_ROOT", &root)
+        .output()
+        .unwrap();
+    let names = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let (sessions, files) = (names(&base), names(&base.join(&copy.id)));
+    let kept = load_at(&base, &copy.id).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(sessions, std::slice::from_ref(&copy.id));
+    assert_eq!(files, ["files", "manifest.json"]);
+    assert_eq!(kept, copy);
+}

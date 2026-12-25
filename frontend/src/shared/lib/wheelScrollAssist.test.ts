@@ -68,16 +68,20 @@ describe('applyContainedWheelScrollAssist', () => {
     modal.style.overflowY = 'auto'
     defineScrollableMetrics(modal, { clientHeight: 200, scrollHeight: 600 })
     document.body.append(modal)
-    for (const options of [{ ctrlKey: true, cancelable: true }, { cancelable: false }]) {
+    // With its own clock, the burst does not end early when the test runs slowly.
+    const wheelAt = (timeStamp: number, options: WheelEventInit) => {
       const event = new WheelEvent('wheel', { deltaY: 40, ...options })
-      Object.defineProperty(event, 'target', { value: modal })
+      Object.defineProperties(event, { target: { value: modal }, timeStamp: { value: timeStamp } })
+      return event
+    }
+    for (const options of [{ ctrlKey: true, cancelable: true }, { cancelable: false }]) {
+      const event = wheelAt(1_000, options)
       expect(applyContainedWheelScrollAssist(modal, event)).toBe(false)
       expect(event.defaultPrevented).toBe(false)
       expect(modal.scrollTop).toBe(0)
     }
     // Later cancelable events in a native burst also retain their default.
-    const event = new WheelEvent('wheel', { deltaY: 40, cancelable: true })
-    Object.defineProperty(event, 'target', { value: modal })
+    const event = wheelAt(1_100, { cancelable: true })
     expect(applyContainedWheelScrollAssist(modal, event)).toBe(false)
     expect(event.defaultPrevented).toBe(false)
   })

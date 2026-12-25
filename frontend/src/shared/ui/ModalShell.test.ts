@@ -1,5 +1,5 @@
 import { mount, unmount, tick } from 'svelte'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import ModalShell from './ModalShell.svelte'
 
 it('uses an explicit accessible name without also labelling the dialog from its header', async () => {
@@ -124,4 +124,49 @@ it('removes relocated overlays when nested dialogs are unmounted and reopened', 
     expect(target.querySelector('.overlay')).toBeNull()
     target.remove()
   }
+})
+
+it('keeps Escape in a busy nested dialog from closing its parent dialog', async () => {
+  const target = document.createElement('div')
+  document.body.append(target)
+  const closeParent = vi.fn(), closeNested = vi.fn()
+  const parent = mount(ModalShell, { target, props: { open: true, title: 'Settings', onClose: closeParent } })
+  await tick()
+  const parentDialog = target.querySelector<HTMLElement>('[role="dialog"]')!
+  const nested = mount(ModalShell, { target: parentDialog, props: { open: true, title: 'Recovery backups', closeOnEscape: false, onClose: closeNested } })
+  await tick()
+  try {
+    const dialog = Array.from(target.querySelectorAll<HTMLElement>('[role="dialog"]')).find(element => element !== parentDialog)!
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    expect(closeNested).not.toHaveBeenCalled()
+    expect(closeParent).not.toHaveBeenCalled()
+  } finally { await unmount(nested); await unmount(parent); target.remove() }
+})
+
+it('sends Escape and Tab to the dialog on top when the focus has fallen back to the page', async () => {
+  const target = document.createElement('div')
+  document.body.append(target)
+  const closeParent = vi.fn(), closeNested = vi.fn()
+  const parent = mount(ModalShell, { target, props: { open: true, title: 'Settings', onClose: closeParent } })
+  const nested = mount(ModalShell, { target, props: { open: true, title: 'Busy', closeOnEscape: false, onClose: closeNested } })
+  await tick(); await tick()
+  const press = (key: string) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+    document.body.dispatchEvent(event)
+    return event
+  }
+  try {
+    ;(document.activeElement as HTMLElement).blur()
+    expect(document.activeElement).toBe(document.body)
+    expect(press('Escape').defaultPrevented).toBe(true)
+    expect(closeNested).not.toHaveBeenCalled()
+    expect(closeParent).not.toHaveBeenCalled()
+    press('Tab')
+    expect(document.activeElement?.textContent).toContain('Busy')
+    await unmount(nested)
+    ;(document.activeElement as HTMLElement).blur()
+    press('Escape')
+    expect(closeParent).toHaveBeenCalledOnce()
+    expect(press('a').defaultPrevented).toBe(false)
+  } finally { await unmount(parent); target.remove() }
 })

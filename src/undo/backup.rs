@@ -414,8 +414,32 @@ pub(super) fn temp_backup_path_at(base: &Path, original: &Path) -> UndoResult<Pa
         candidate = session.directory.join(&bucket).join(alternate);
         idx += 1;
     }
-    super::backup_origin::record(&candidate, original)?;
+    // Only "Recover" in Settings uses this record, and without it asks for a
+    // folder. A disk too full for it must not stop the operation itself.
+    if let Err(error) = super::backup_origin::record(&candidate, original) {
+        warn!(%error, "Undo backup will not know its original location");
+    }
     Ok(candidate)
+}
+
+/// Creates the private folder that holds one backup.
+pub(super) fn create_bucket(backup: &Path) -> UndoResult<()> {
+    let bucket = backup
+        .parent()
+        .ok_or_else(|| UndoError::invalid_input("Invalid backup path"))?;
+    crate::path_guard::ensure_no_symlink_components_existing_prefix(bucket)
+        .map_err(|error| UndoError::invalid_input(format!("Unsafe undo directory: {error}")))?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(bucket)
+        .map_err(|error| UndoError::from_io_error("Create undo backup directory", error))?;
+    super::path_checks::ensure_existing_dir_nonsymlink(bucket)
 }
 
 #[cfg(test)]
@@ -425,17 +449,68 @@ pub(super) fn forget_test_session(base: &Path) {
     }
 }
 
-pub(super) fn base_undo_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("BROWSEY_UNDO_DIR") {
-        return PathBuf::from(custom);
+/// The user's data directory. Home or `.local/share` can be a link, for example
+/// to a larger disk. That is the user's choice, so it is followed, once. Below it
+/// every folder is Browsey's own, and a link there is still refused.
+struct DataDirectory {
+    configured: PathBuf,
+    resolved: PathBuf,
+}
+
+impl DataDirectory {
+    fn new(configured: PathBuf) -> Self {
+        Self {
+            resolved: resolve_existing(&configured),
+            configured,
+        }
     }
-    default_undo_dir()
+
+    fn current() -> &'static Self {
+        static CURRENT: OnceLock<DataDirectory> = OnceLock::new();
+        CURRENT.get_or_init(|| Self::new(dirs_next::data_dir().unwrap_or_else(std::env::temp_dir)))
+    }
+
+    /// `path` as it is reached without the links above and at the data directory.
+    fn resolve(&self, path: &Path) -> PathBuf {
+        match path.strip_prefix(&self.configured) {
+            Ok(below) => self.resolved.join(below),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+}
+
+/// Resolves links in the part of `path` that exists.
+#[cfg(unix)]
+fn resolve_existing(path: &Path) -> PathBuf {
+    let existing = path
+        .ancestors()
+        .find_map(|ancestor| Some((ancestor, fs::canonicalize(ancestor).ok()?)));
+    match existing {
+        Some((ancestor, resolved)) if ancestor != path => {
+            resolved.join(path.strip_prefix(ancestor).unwrap_or(path))
+        }
+        Some((_, resolved)) => resolved,
+        None => path.to_path_buf(),
+    }
+}
+
+#[cfg(not(unix))]
+fn resolve_existing(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+pub(super) fn base_undo_dir() -> PathBuf {
+    let configured = match std::env::var("BROWSEY_UNDO_DIR") {
+        Ok(custom) => PathBuf::from(custom),
+        Err(_) => default_undo_dir(),
+    };
+    DataDirectory::current().resolve(&configured)
 }
 
 #[cfg(not(test))]
 fn default_undo_dir() -> PathBuf {
-    dirs_next::data_dir()
-        .unwrap_or_else(std::env::temp_dir)
+    DataDirectory::current()
+        .resolved
         .join("browsey")
         .join("undo-sessions")
 }
@@ -1009,5 +1084,54 @@ mod tests {
         );
         assert!(session.join("bucket.recovery-required").exists());
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_storage_works_below_a_symlinked_data_directory() {
+        use super::super::{Action, UndoManager};
+        let real = unique_base();
+        fs::create_dir_all(&real).unwrap();
+        let link = real.with_extension("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The folder itself need not exist yet when Browsey starts.
+        for missing in ["", ".local/share"] {
+            let data = DataDirectory::new(link.join(missing));
+            let base = data.resolve(&data.configured.join("browsey/undo-sessions"));
+            assert!(base.starts_with(&real), "{}", base.display());
+            let deleted = real.join("report.txt");
+            fs::write(&deleted, b"report").unwrap();
+            let backup = temp_backup_path_at(&base, &deleted).unwrap();
+            let mut manager = UndoManager::new();
+            manager
+                .apply(Action::Delete {
+                    path: deleted.clone(),
+                    backup: backup.clone(),
+                    protection: None,
+                })
+                .unwrap();
+            assert!(backup.is_file() && !deleted.exists());
+            manager.undo().unwrap();
+            assert_eq!(fs::read(&deleted).unwrap(), b"report");
+            forget_test_session(&base);
+        }
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir_all(&real).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_below_the_data_directory_is_still_refused() {
+        let real = unique_base();
+        let elsewhere = real.join("elsewhere");
+        fs::create_dir_all(real.join("data")).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, real.join("data/browsey")).unwrap();
+        let data = DataDirectory::new(real.join("data"));
+        let base = data.resolve(&data.configured.join("browsey/undo-sessions"));
+        let result = temp_backup_path_at(&base, Path::new("/home/user/report.txt"));
+        let untouched = fs::read_dir(&elsewhere).unwrap().count() == 0;
+        fs::remove_dir_all(&real).unwrap();
+        assert!(result.is_err() && untouched, "{result:?}");
     }
 }

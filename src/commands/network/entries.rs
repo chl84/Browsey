@@ -207,15 +207,11 @@ pub(super) fn list_network_entries_sync(force_refresh: bool) -> NetworkResult<Ve
     }
     let mut entries = to_network_entries(&mounts_list);
     merge_saved_connections(&mut entries, &saved::list()?, |uri| {
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
         {
-            use gio::prelude::*;
-            // path() only maps an existing mount; it does not mount/contact servers.
-            gio::File::for_uri(uri)
-                .path()
-                .map(|path| path.to_string_lossy().into_owned())
+            super::native_mount::mounted_path(uri)
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = uri;
             None
@@ -223,10 +219,32 @@ pub(super) fn list_network_entries_sync(force_refresh: bool) -> NetworkResult<Ve
     });
     entries.extend(
         cloud::list_cloud_remotes_sync_best_effort(force_refresh)
-            .into_iter()
-            .map(|remote| to_cloud_network_entry(&remote)),
+            .iter()
+            .map(to_cloud_network_entry),
     );
+    let stars = crate::db::stars_or_none();
+    for entry in &mut entries {
+        entry.starred = stars.contains(&crate::db::star_key(std::path::Path::new(&entry.path)));
+    }
     Ok(entries)
+}
+
+/// Whether a saved path is the address of a server, which only opens after connecting.
+pub(crate) fn is_server_address(path: &str) -> bool {
+    uri::classify_uri(path).kind == uri::NetworkUriKind::Mountable
+}
+
+/// A row for a starred server. Building it does not contact the server.
+pub(crate) fn server_entry(address: &str) -> FsEntry {
+    let uri = saved::connection_uri(address, None).unwrap_or_else(|_| address.to_owned());
+    to_network_entry(&MountInfo {
+        label: saved::connection_label(&uri).unwrap_or_default(),
+        path: address.to_owned(),
+        fs: uri::classify_uri(address).scheme.unwrap_or_default(),
+        removable: false,
+        formattable: false,
+        size_bytes: None,
+    })
 }
 
 fn merge_saved_connections(
@@ -247,6 +265,7 @@ fn merge_saved_connections(
                     .scheme
                     .unwrap_or_default(),
                 removable: false,
+                formattable: false,
                 size_bytes: None,
             })
         })
@@ -583,6 +602,7 @@ mod tests {
             path: path.to_string(),
             fs: fs.to_string(),
             removable: false,
+            formattable: false,
             size_bytes: None,
         }
     }

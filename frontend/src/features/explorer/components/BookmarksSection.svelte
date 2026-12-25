@@ -4,6 +4,7 @@
   import { iconPath } from '../utils'
   import BrowseyIcon from '@/shared/icons/BrowseyIcon.svelte'
   import TextField from '../../../shared/ui/TextField.svelte'
+  import { visibleText } from '../../../shared/ui/visibleText'
 
   export let bookmarks: { label: string; path: string }[] = []
   export let onSelect: (path: string) => void = () => {}
@@ -93,7 +94,7 @@
       }}
     >
       <BrowseyIcon className="nav-icon" src={bookmarkIcon} />
-      <span class="nav-label">{mark.label}</span>
+      <span class="nav-label">{visibleText(mark.label)}</span>
       <span
         class="remove-bookmark"
         data-drop-blocked

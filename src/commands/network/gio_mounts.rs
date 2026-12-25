@@ -1,6 +1,8 @@
 //! Helpers for GVFS-backed mounts (e.g., MTP over GVFS).
 
 #[cfg(not(target_os = "windows"))]
+use super::limited_command::output_within;
+#[cfg(not(target_os = "windows"))]
 use super::sftp;
 #[cfg(not(target_os = "windows"))]
 use super::uri::{canonical_scheme_or_raw, normalize_uri_for_compare};
@@ -11,15 +13,24 @@ use crate::fs_utils::debug_log;
 #[cfg(not(target_os = "windows"))]
 use once_cell::sync::OnceCell;
 #[cfg(not(target_os = "windows"))]
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 #[cfg(not(target_os = "windows"))]
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+/// How long the drive list waits for one answer. A server that is gone never answers.
+#[cfg(not(target_os = "windows"))]
+const ANSWER_LIMIT: Duration = Duration::from_secs(2);
+#[cfg(not(target_os = "windows"))]
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(60);
+/// A slow server gets longer before it counts as gone.
+#[cfg(not(target_os = "windows"))]
+const SERVER_PROBE_LIMIT: Duration = Duration::from_secs(5);
 
 #[cfg(not(target_os = "windows"))]
 fn instant_ago(d: Duration) -> Instant {
@@ -109,12 +120,7 @@ fn parse_gio_default_location_uris(stdout: &str) -> HashSet<String> {
 
 #[cfg(not(target_os = "windows"))]
 fn run_gio_mount_list() -> Option<String> {
-    let output = match Command::new("gio")
-        .arg("mount")
-        .arg("-li")
-        .stderr(Stdio::null())
-        .output()
-    {
+    let output = match output_within(Command::new("gio").arg("mount").arg("-li"), ANSWER_LIMIT) {
         Ok(out) if out.status.success() => out,
         _ => return None,
     };
@@ -336,12 +342,20 @@ pub fn mount_uri_status(_uri: &str) -> MountUriStatus {
 #[cfg(not(target_os = "windows"))]
 fn display_name(path: &Path) -> Option<String> {
     // Use `gio info` to fetch the user-facing name. Falls back to directory name on failure.
-    let output = Command::new("gio")
-        .arg("info")
-        .arg("--attributes=standard::display-name")
-        .arg(path)
-        .output()
-        .ok()?;
+    let output = output_within(
+        Command::new("gio")
+            .arg("info")
+            .arg("--attributes=standard::display-name")
+            .arg(path),
+        ANSWER_LIMIT,
+    )
+    .map_err(|error| {
+        debug_log(&format!(
+            "gio info gave no name for {}: {error}",
+            path.display()
+        ))
+    })
+    .ok()?;
 
     if !output.status.success() {
         debug_log(&format!(
@@ -371,6 +385,130 @@ fn display_name(path: &Path) -> Option<String> {
     None
 }
 
+/// Whether the server or phone behind `location` still answers. An error is an answer too.
+#[cfg(not(target_os = "windows"))]
+pub(super) fn server_answers(location: &str) -> bool {
+    let mut command = Command::new("gio");
+    command.args(["info", "--attributes=standard::type", "--", location]);
+    !output_within(&mut command, SERVER_PROBE_LIMIT)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+}
+
+/// Names of mounted servers by their folder in the GVFS root, and when they were asked for.
+/// A mount keeps its name, so each server is asked once. One that does not answer is left
+/// alone for a while and cannot hold up every refresh.
+#[cfg(not(target_os = "windows"))]
+static MOUNT_NAMES: Mutex<BTreeMap<String, (Option<String>, Instant)>> =
+    Mutex::new(BTreeMap::new());
+
+#[cfg(not(target_os = "windows"))]
+fn mount_names() -> MutexGuard<'static, BTreeMap<String, (Option<String>, Instant)>> {
+    MOUNT_NAMES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn mount_name(folder: &str, ask: impl FnOnce() -> Option<String>) -> String {
+    let known = mount_names()
+        .get(folder)
+        .filter(|(name, asked)| name.is_some() || asked.elapsed() < ASK_AGAIN_AFTER)
+        .cloned();
+    let name = match known {
+        Some((name, _)) => name,
+        None => {
+            let name = ask();
+            mount_names().insert(folder.to_owned(), (name.clone(), Instant::now()));
+            name
+        }
+    };
+    name.unwrap_or_else(|| folder.to_owned())
+}
+
+/// The folders in the GVFS root, one per mount. The bridge lists them without asking a server,
+/// but not while all its workers wait for servers that are gone.
+#[cfg(not(target_os = "windows"))]
+struct GvfsFolders {
+    last: Vec<String>,
+    unfinished: Option<mpsc::Receiver<Vec<String>>>,
+}
+
+#[cfg(not(target_os = "windows"))]
+static GVFS_FOLDERS: Mutex<GvfsFolders> = Mutex::new(GvfsFolders {
+    last: Vec::new(),
+    unfinished: None,
+});
+
+#[cfg(not(target_os = "windows"))]
+impl GvfsFolders {
+    /// Lists again, or repeats the last answer when none comes within `limit`. A listing
+    /// that is stuck is neither waited for again nor joined by another.
+    fn refresh(
+        &mut self,
+        limit: Duration,
+        list: impl FnOnce() -> Vec<String> + Send + 'static,
+    ) -> Vec<String> {
+        let (listing, limit) = match self.unfinished.take() {
+            Some(listing) => (listing, Duration::ZERO),
+            None => {
+                let (sender, receiver) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = sender.send(list());
+                });
+                (receiver, limit)
+            }
+        };
+        match listing.recv_timeout(limit) {
+            Ok(folders) => self.last = folders,
+            Err(mpsc::RecvTimeoutError::Timeout) => self.unfinished = Some(listing),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+        self.last.clone()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_gvfs_root(root: &Path) -> Vec<String> {
+    match fs::read_dir(root) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                debug_log(&format!(
+                    "Failed to read gvfs dir {}: {error}",
+                    root.display()
+                ));
+            }
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn gvfs_folders(root: &Path) -> Vec<String> {
+    let root = root.to_owned();
+    GVFS_FOLDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .refresh(ANSWER_LIMIT, move || read_gvfs_root(&root))
+}
+
+/// Whether the server behind a local GVFS path is still mounted. GIO keeps answering with the
+/// path of a mount that another program ended, and Browsey itself unmounts through `gio`.
+#[cfg(target_os = "linux")]
+pub(super) fn is_still_mounted(path: &Path) -> bool {
+    let Some(root) = gvfs_root() else {
+        return true;
+    };
+    let Ok(inside) = path.strip_prefix(&root) else {
+        return true;
+    };
+    inside.components().next().is_some_and(|folder| {
+        let folder = folder.as_os_str().to_string_lossy();
+        gvfs_folders(&root).iter().any(|listed| *listed == folder)
+    })
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn list_gvfs_mounts() -> Vec<MountInfo> {
     let mut mounts = Vec::new();
@@ -387,49 +525,34 @@ pub fn list_gvfs_mounts() -> Vec<MountInfo> {
         None => return mounts,
     };
 
-    if !root.exists() {
-        // continue; we might still discover mountable volumes via gio mount -li
-    }
-
-    if root.exists() {
-        let entries = match fs::read_dir(&root) {
-            Ok(rd) => rd,
-            Err(e) => {
-                debug_log(&format!("Failed to read gvfs dir {}: {e}", root.display()));
-                return mounts;
-            }
+    let folders = gvfs_folders(&root);
+    // A server that is mounted again later is asked again.
+    mount_names().retain(|folder, _| folders.contains(folder));
+    for name in folders {
+        let Some((fs, removable)) = name
+            .split_once(':')
+            .map(|(prefix, _)| prefix)
+            .and_then(canonical_gvfs_fs)
+        else {
+            continue;
         };
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-
-            let Some((fs, removable)) = name
-                .split_once(':')
-                .map(|(prefix, _)| prefix)
-                .and_then(canonical_gvfs_fs)
-            else {
-                continue;
-            };
-
-            // The GIO snapshot owns phone identity and mount state. Do not add
-            // a second entry from the FUSE directory (or keep a stale one).
-            #[cfg(target_os = "linux")]
-            if fs == "mtp" && phones.is_some() {
-                continue;
-            }
-
-            let label = display_name(&path).unwrap_or_else(|| name.clone());
-            let path_str = path.to_string_lossy().into_owned();
-
-            mounts.push(MountInfo {
-                label: short_label(fs, &label, &name),
-                path: path_str,
-                fs: fs.to_string(),
-                removable,
-                size_bytes: None,
-            });
+        // The GIO snapshot owns phone identity and mount state. Do not add
+        // a second entry from the FUSE directory (or keep a stale one).
+        #[cfg(target_os = "linux")]
+        if fs == "mtp" && phones.is_some() {
+            continue;
         }
+
+        let path = root.join(&name);
+        mounts.push(MountInfo {
+            label: mount_name(&name, || display_name(&path)),
+            path: path.to_string_lossy().into_owned(),
+            fs: fs.to_string(),
+            removable,
+            formattable: false,
+            size_bytes: None,
+        });
     }
 
     for (label, uri) in sftp::list_sftp_mountables() {
@@ -439,16 +562,12 @@ pub fn list_gvfs_mounts() -> Vec<MountInfo> {
             fs: "sftp".to_string(),
             // Mountable addresses are not mounted yet and should not expose "eject".
             removable: false,
+            formattable: false,
             size_bytes: None,
         });
     }
 
     mounts
-}
-#[cfg(not(target_os = "windows"))]
-fn short_label(fs: &str, display: &str, raw_name: &str) -> String {
-    let _ = (fs, raw_name);
-    display.to_string()
 }
 
 #[cfg(target_os = "windows")]
@@ -510,5 +629,93 @@ Mount(Storage)
         assert!(has_mount_prefix_in_entries(&entries, "smb"));
         assert!(has_mount_prefix_in_entries(&entries, "sftp"));
         assert!(!has_mount_prefix_in_entries(&entries, "nfs"));
+    }
+
+    #[test]
+    fn each_mounted_server_is_asked_for_its_name_once() {
+        let answers = std::cell::Cell::new(0);
+        let ask = |answer: Option<&str>| {
+            answers.set(answers.get() + 1);
+            answer.map(str::to_owned)
+        };
+        let folder = "sftp:host=name-test";
+        assert_eq!(mount_name(folder, || ask(Some("nas"))), "nas");
+        assert_eq!(mount_name(folder, || ask(None)), "nas");
+        assert_eq!(answers.get(), 1);
+
+        // No answer: the folder name is shown, and the server is left alone for a while.
+        let silent = "sftp:host=silent-name-test";
+        assert_eq!(mount_name(silent, || ask(None)), silent);
+        assert_eq!(mount_name(silent, || ask(Some("back"))), silent);
+        assert_eq!(answers.get(), 2);
+        let long_ago = Instant::now().checked_sub(ASK_AGAIN_AFTER).unwrap();
+        mount_names().insert(silent.to_owned(), (None, long_ago));
+        assert_eq!(mount_name(silent, || ask(Some("back"))), "back");
+    }
+
+    #[test]
+    fn a_stuck_gvfs_bridge_keeps_the_last_list_and_one_waiting_thread() {
+        let mut folders = GvfsFolders {
+            last: Vec::new(),
+            unfinished: None,
+        };
+        let long = Duration::from_secs(20);
+        let first = || vec!["sftp:host=nas".to_owned()];
+        assert_eq!(folders.refresh(long, first), first());
+
+        let (answer, stuck) = mpsc::channel::<()>();
+        let blocked = move || {
+            let _ = stuck.recv();
+            vec!["sftp:host=after".to_owned()]
+        };
+        assert_eq!(folders.refresh(Duration::from_millis(50), blocked), first());
+        let started = Instant::now();
+        assert_eq!(
+            folders.refresh(long, || panic!("a second listing must not start")),
+            first()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        drop(answer);
+        for _ in 0..500 {
+            if folders.refresh(long, || panic!("not started")) != first() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(folders.last, ["sftp:host=after"]);
+        assert!(folders.unfinished.is_none());
+        assert_eq!(folders.refresh(long, first), first());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unresponsive_mount_does_not_block_the_drive_list() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("BROWSEY_SLOW_GIO_CHILD").is_some() {
+            let started = Instant::now();
+            assert_eq!(
+                display_name(Path::new("/run/user/1000/gvfs/sftp:host=dead")),
+                None
+            );
+            assert!(started.elapsed() < Duration::from_secs(8));
+            return;
+        }
+        let bin = std::env::temp_dir().join(format!("browsey-slow-gio-{}", std::process::id()));
+        fs::create_dir_all(&bin).unwrap();
+        let gio = bin.join("gio");
+        fs::write(&gio, "#!/bin/sh\nexec sleep 12\n").unwrap();
+        fs::set_permissions(&gio, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "commands::network::gio_mounts::tests::unresponsive_mount_does_not_block_the_drive_list"])
+        .env("BROWSEY_SLOW_GIO_CHILD", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output().unwrap();
+        fs::remove_dir_all(&bin).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }

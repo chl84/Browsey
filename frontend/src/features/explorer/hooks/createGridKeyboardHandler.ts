@@ -44,16 +44,17 @@ export const createGridKeyboardHandler = ({
     if (key === 'enter') {
       event.preventDefault()
       event.stopPropagation()
-      const idx =
-        get(caretIndex) ??
-        get(anchorIndex) ??
-        list.findIndex((entry) => selectedSet.has(entry.path))
-      if (idx !== null && idx >= 0) {
-        const entry = list[idx]
-        if (entry) {
-          void handleOpenEntry(entry)
-        }
-      }
+      // A focused card opens itself, like a row in the list. Otherwise only an item
+      // that is still selected: another file may have moved into the caret's place.
+      const focusedPath = event.target instanceof Element
+        ? event.target.closest<HTMLElement>('.card')?.dataset.path : undefined
+      const caretEntry = list[get(caretIndex) ?? get(anchorIndex) ?? -1]
+      const entry = focusedPath !== undefined
+        ? list.find((item) => item.path === focusedPath)
+        : caretEntry && selectedSet.has(caretEntry.path)
+          ? caretEntry
+          : list.find((item) => selectedSet.has(item.path))
+      if (entry) void handleOpenEntry(entry)
       return
     }
 

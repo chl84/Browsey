@@ -92,3 +92,19 @@ it('reports mounted NTFS success without offering another erase', async () => {
   expect(document.body.textContent).toContain('/media/BACKUP')
   expect(document.querySelector('button.danger')).toBeNull()
 })
+
+it('names the drive label and device it is about to erase', async () => {
+  await open({ volumeLabel: 'PHOTOS' })
+  expect(document.body.textContent).toContain('PHOTOS')
+  expect(document.body.textContent).toContain(info.device)
+})
+
+it.each([
+  ['/run/media/user/PHOTOS', '/run/media/user/PHOTOS'],
+  ['usb-volume:///dev/test-only1', 'Not mounted'],
+])('says where the volume at %s is mounted', async (volumePath, shown) => {
+  await open({ volumeLabel: 'PHOTOS', volumePath })
+  const row = Array.from(document.querySelectorAll('.details div')).find(item => item.querySelector('dt')?.textContent === 'Mounted at')!
+  expect(row.querySelector('dd')!.textContent).toBe(shown)
+  expect(document.body.textContent).toContain('32.0 GB')
+})

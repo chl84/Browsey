@@ -154,6 +154,45 @@ describe('createActivity', () => {
     expect(eventHandlers.has('preparing')).toBe(false)
   })
 
+  it('keeps asking until the running command can be cancelled, and stops asking when the operation ends', async () => {
+    vi.useFakeTimers()
+    try {
+      const notFound = { code: 'task_not_found', message: 'Task not found' }
+      const onError = vi.fn()
+      const api = createActivity({ onError })
+      await api.start('Deleting…', 'late', () => {})
+      vi.mocked(cancelTask).mockRejectedValueOnce(notFound).mockRejectedValueOnce(notFound)
+      void api.requestCancel('late')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(cancelTask).toHaveBeenCalledTimes(3)
+      await api.cleanup(false, 'late')
+
+      vi.mocked(cancelTask).mockReset().mockRejectedValue(notFound)
+      await api.start('Deleting…', 'ended', () => {})
+      void api.requestCancel('ended')
+      await vi.advanceTimersByTimeAsync(150)
+      const asked = vi.mocked(cancelTask).mock.calls.length
+      expect(asked).toBeGreaterThan(1)
+      await api.cleanup(true, 'ended')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(cancelTask).toHaveBeenCalledTimes(asked)
+      expect(onError).not.toHaveBeenCalled()
+    } finally {
+      vi.mocked(cancelTask).mockReset().mockResolvedValue(undefined)
+      vi.useRealTimers()
+    }
+  })
+
+  it('hands progress to its owner as well as to the display', async () => {
+    const onProgress = vi.fn()
+    const api = createActivity()
+    await api.start('Moving to trash…', 'owned', undefined, { completeOnReply: true, onProgress })
+    const payload = { unit: 'items' as const, items: 2, total: 6 }
+    eventHandlers.get('owned')?.({ payload })
+    expect(onProgress).toHaveBeenCalledExactlyOnceWith(payload)
+    await api.cleanup()
+  })
+
   it('still reports an unexpected cancellation failure and releases its listener', async () => {
     const onError = vi.fn()
     const activityApi = createActivity({ onError })

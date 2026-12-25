@@ -3,7 +3,7 @@ import { invoke } from '@/shared/lib/tauri'
 import { getErrorCode, getErrorMessage } from '@/shared/lib/error'
 import type { Entry, Partition } from '../model/types'
 import { getVolumeUsage, isMtpPartition, isUnmountedPartition, isUnmountedUsb, type VolumeUsage } from '../services/drives.service'
-import { parentPath } from '../utils'
+import { normalizePath, parentPath } from '../utils'
 
 type AccessBit = boolean | 'mixed'
 type Access = { read: AccessBit; write: AccessBit; exec: AccessBit }
@@ -298,6 +298,9 @@ const userOwnershipErrorMessage = (code: string | null, message: string): string
   }
   return userPermissionsErrorMessage(code, message)
 }
+
+const describeItems = (names: string[]): string =>
+  names.length <= 3 ? names.join(', ') : `${names.slice(0, 3).join(', ')} and ${names.length - 3} more`
 
 export type HiddenEntryUpdate = { path: string; entry: Entry }
 
@@ -712,7 +715,7 @@ export const createPropertiesModal = (deps: Deps) => {
         },
       }))
     } catch (err) {
-      if (activeToken !== token) return
+      const stillShown = activeToken === token
       const code = getErrorCode(err)
       const rawMessage = getErrorMessage(err)
       const message = userPermissionsErrorMessage(code, rawMessage)
@@ -729,10 +732,12 @@ export const createPropertiesModal = (deps: Deps) => {
           console.error('Failed to update permissions', { targets, opts, message: rawMessage, err })
         }
 
-        showToast(`Permissions update failed: ${message}`)
+        // Without the dialog, only the message can say which item it was.
+        const subject = stillShown ? '' : ` for ${describeItems(targets.map(stdPathName))}`
+        showToast(`Permissions update failed${subject}: ${message}`)
       }
 
-      if (prevState) {
+      if (stillShown && prevState) {
         state.update((s) => ({ ...s, permissions: prevState }))
       }
     } finally {
@@ -805,14 +810,14 @@ export const createPropertiesModal = (deps: Deps) => {
         },
       }))
     } catch (err) {
-      if (activeToken !== token) return
       const code = getErrorCode(err)
       const rawMessage = getErrorMessage(err)
       const message = userOwnershipErrorMessage(code, rawMessage)
       if (!isExpectedOwnershipError(code)) {
         console.warn('Ownership update failed:', message)
       }
-      state.update((s) => ({ ...s, ownershipError: message }))
+      if (activeToken === token) state.update((s) => ({ ...s, ownershipError: message }))
+      else showToast(`Ownership change failed for ${describeItems(targets.map(stdPathName))}: ${message}`)
     } finally {
       if (activeToken === token) {
         state.update((s) => ({ ...s, ownershipApplying: false }))
@@ -854,6 +859,10 @@ export const createPropertiesModal = (deps: Deps) => {
       const targets = current.targets.length > 0 ? current.targets : current.entry ? [current.entry] : []
       if (targets.length === 0) return
       const activeToken = token
+      const reportFailure = (names: string[], reason: string) =>
+        showToast(`Could not ${next ? 'hide' : 'unhide'} ${describeItems(names)}${reason ? `: ${reason}` : ''}`)
+      // The box already shows the new value. Follow it, so that a failure can take it back.
+      state.update((s) => ({ ...s, hidden: next }))
 
       let batch: HiddenBatchPayload
       try {
@@ -862,13 +871,19 @@ export const createPropertiesModal = (deps: Deps) => {
           hidden: next,
         })
       } catch (err) {
-        if (activeToken !== token) return
         console.error('Failed to toggle hidden', err)
-        showToast('Failed to toggle hidden')
+        reportFailure(targets.map((t) => t.name), getErrorMessage(err))
+        if (activeToken === token) state.update((s) => ({ ...s, hidden: current.hidden }))
         return
       }
 
       const results = Array.isArray(batch.per_item) ? batch.per_item : []
+      const failures = targets.flatMap((target, idx) =>
+        results[idx]?.ok ? [] : [{ name: target.name, error: results[idx]?.error }])
+      if (failures.length > 0) {
+        const cause = failures.find(({ error }) => error)?.error
+        reportFailure(failures.map(({ name }) => name), cause ? getErrorMessage(cause) : '')
+      }
       const updates = targets.flatMap((target, idx): HiddenEntryUpdate[] => {
         const result = results[idx]
         if (!result?.ok) return []
@@ -896,11 +911,6 @@ export const createPropertiesModal = (deps: Deps) => {
         )
       }
 
-      const failures = targets
-        .map((target, idx) => ({ target, result: results[idx] }))
-        .filter(({ result }) => !result || !result.ok)
-        .map(({ target }) => target.name)
-
       state.update((s) => {
         const updatedTargets = s.targets.map((t, idx) => {
           const result = results[idx]
@@ -924,15 +934,12 @@ export const createPropertiesModal = (deps: Deps) => {
         return { ...s, targets: updatedTargets, entry: updatedEntry, hidden: combine(hiddenBits) }
       })
 
-      if (failures.length > 0) {
-        showToast(`Hidden toggle skipped for: ${failures.join(', ')}`)
-      }
       await notifyChanged()
     },
   }
 }
 
 const stdPathName = (p: string): string => {
-  const parts = p.split(/[\\/]/)
-  return parts[parts.length - 1] ?? p
+  const path = normalizePath(p)
+  return path.slice(path.lastIndexOf('/') + 1) || path
 }

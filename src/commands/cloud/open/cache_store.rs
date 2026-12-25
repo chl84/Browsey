@@ -24,13 +24,18 @@ pub(super) fn lock_cache() -> CloudCommandResult<std::sync::RwLockReadGuard<'sta
     })
 }
 
+/// Never waits: a download can take as long as the file is large.
 pub(super) fn lock_cache_for_clear() -> CloudCommandResult<std::sync::RwLockWriteGuard<'static, ()>>
 {
-    CACHE_LOCK.write().map_err(|_| {
-        CloudCommandError::new(
+    CACHE_LOCK.try_write().map_err(|error| match error {
+        std::sync::TryLockError::WouldBlock => CloudCommandError::new(
+            CloudCommandErrorCode::Conflict,
+            "Cloud files are being downloaded. Try again when that has finished.",
+        ),
+        std::sync::TryLockError::Poisoned(_) => CloudCommandError::new(
             CloudCommandErrorCode::TaskFailed,
             "Cloud preview cache is unavailable",
-        )
+        ),
     })
 }
 const CLOUD_OPEN_PART_SUFFIX: &str = ".part";
@@ -384,6 +389,8 @@ pub(super) fn enforce_cloud_open_cache_size_cap(
         return Ok(());
     }
     items.sort_by_key(|(stamp, _, _, _)| *stamp);
+    // The newest entry was just downloaded for someone, so it stays whatever its size.
+    items.pop();
     for (_, entry_bytes, data_path, pair_meta) in items {
         if total_bytes <= max_bytes {
             break;

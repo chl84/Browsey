@@ -10,6 +10,9 @@ import { isGvfsPath } from '../helpers/location'
 
 const isCloudPath = (path: string | null | undefined) => !!path && path.startsWith('rclone://')
 const CLOUD_DIR_REFRESHED_EVENT = 'cloud-dir-refreshed'
+// Wait for a burst of changes to settle, but not for a file that keeps growing.
+const REFRESH_QUIET_MS = 300
+const REFRESH_MAX_WAIT_MS = 2000
 
 type CloudDirRefreshedEvent = {
   path: string
@@ -19,6 +22,7 @@ type CloudDirRefreshedEvent = {
 type Options = {
   onEntriesChanged?: () => void
   onCurrentChange?: (path: string) => void
+  onNamesSkipped?: (count: number) => void
   onOpenEntry?: (entry: Entry) => void | Promise<void>
   initialPath?: string
   partitionsPollMs?: number
@@ -30,6 +34,7 @@ export const useExplorerData = (options: Options = {}) => {
   const explorer = createExplorerState({
     onEntriesChanged: options.onEntriesChanged,
     onCurrentChange: options.onCurrentChange,
+    onNamesSkipped: options.onNamesSkipped,
     onOpenEntry: options.onOpenEntry,
     onNavigateDir: async (path, opts) => {
       if (loadDirForHistory) {
@@ -116,9 +121,12 @@ export const useExplorerData = (options: Options = {}) => {
   let unlistenEntryMetaBatch: UnlistenFn | null = null
   let unlistenCloudDirRefreshed: UnlistenFn | null = null
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
+  let changedSince: number | null = null
+  let refreshRunning: object | null = null
+  let restUntil = 0
   let gvfsRefresh: ReturnType<typeof setInterval> | null = null
-  let gvfsInFlightPath: string | null = null
-  let cloudRefreshInFlightPath: string | null = null
+  let drivesLoading = false
+  let drivesChanged = false
   let unsubscribeCurrent: (() => void) | null = null
   let userNavActive = false
   let userNavGen = 0
@@ -139,66 +147,105 @@ export const useExplorerData = (options: Options = {}) => {
     document.documentElement.style.setProperty('--scrollbar-size', `${width}px`)
   }
 
-  const refreshGvfsPath = (path: string | null | undefined) => {
-    if (disposed || get(searchMode) || get(loading)) return
-    if (!path || !isGvfsPath(path)) return
-    if (userNavActive) return
-    // Debounce: skip if same path already refreshing
-    if (gvfsInFlightPath === path) return
-    // Early bail: path already changed
-    if (get(current) !== path) return
-    gvfsInFlightPath = path
-    void (async () => {
-      try {
-        await load(path, { recordHistory: false, silent: true })
-      } finally {
-        // Clear only if we still point at the same path
-        if (gvfsInFlightPath === path) {
-          gvfsInFlightPath = null
-        }
-      }
-    })()
+  const forgetFolderChanges = () => {
+    if (refreshTimer) clearTimeout(refreshTimer)
+    refreshTimer = null
+    changedSince = null
   }
 
-  const ensureGvfsRefresh = (path: string | null | undefined) => {
-    const shouldPoll = isGvfsPath(path)
-    if (shouldPoll) {
-      if (!gvfsRefresh) {
-        gvfsRefresh = setInterval(() => {
-          const latest = get(current)
-          if (!latest || !isGvfsPath(latest)) return
-          refreshGvfsPath(latest)
-        }, 5000)
+  // Background refresh of the listed folder: one at a time, and never while the
+  // user is searching, loading or going somewhere else.
+  const refreshListedFolder = async () => {
+    if (disposed || get(searchMode) || get(loading) || userNavActive || refreshRunning) return
+    forgetFolderChanges()
+    const path = get(current)
+    const run = {}
+    refreshRunning = run
+    const started = performance.now()
+    try {
+      await load(path, { recordHistory: false, silent: true })
+    } finally {
+      if (refreshRunning === run) {
+        refreshRunning = null
+        if (isGvfsPath(path)) {
+          // Servers and phones are listed again every few seconds anyway.
+          forgetFolderChanges()
+        } else {
+          // A folder that is slow to read gets at least as long a rest.
+          const ended = performance.now()
+          restUntil = ended + (ended - started)
+          // This listing may lack changes that came while it was read.
+          if (changedSince !== null) scheduleFolderRefresh()
+        }
       }
-    } else if (gvfsRefresh) {
-      clearInterval(gvfsRefresh)
-      gvfsRefresh = null
-      gvfsInFlightPath = null
     }
   }
 
-  const refreshCloudPath = (path: string | null | undefined) => {
-    if (!path || !isCloudPath(path)) return
-    if (userNavActive) return
-    if (cloudRefreshInFlightPath === path) return
-    if (get(current) !== path) return
-    cloudRefreshInFlightPath = path
-    void (async () => {
-      try {
-        await load(path, { recordHistory: false, silent: true })
-      } finally {
-        if (cloudRefreshInFlightPath === path) {
-          cloudRefreshInFlightPath = null
-        }
+  const scheduleFolderRefresh = (quietMs = REFRESH_QUIET_MS) => {
+    const now = performance.now()
+    changedSince ??= now
+    const due = Math.max(Math.min(now + quietMs, changedSince + REFRESH_MAX_WAIT_MS), restUntil)
+    armFolderRefresh(Math.max(0, due - now))
+  }
+
+  const armFolderRefresh = (delayMs: number) => {
+    if (refreshTimer) clearTimeout(refreshTimer)
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null
+      if (get(searchMode)) {
+        // Leaving the search lists the folder again.
+        changedSince = null
+      } else if (userNavActive || get(loading)) {
+        // That load may have missed the change, or may not leave this folder.
+        armFolderRefresh(REFRESH_MAX_WAIT_MS)
+      } else {
+        // A refresh that is still running schedules the next one when it ends.
+        void refreshListedFolder()
       }
-    })()
+    }, delayMs)
+  }
+
+  const folderChanged = (path: string | null | undefined, quietMs?: number) => {
+    if (disposed || !path || path !== get(current)) return
+    scheduleFolderRefresh(quietMs)
+  }
+
+  const followCurrentFolder = (path: string) => {
+    // Nothing seen or started for the previous folder concerns the new one.
+    forgetFolderChanges()
+    refreshRunning = null
+    restUntil = 0
+    if (!isGvfsPath(path)) {
+      if (gvfsRefresh) clearInterval(gvfsRefresh)
+      gvfsRefresh = null
+    } else if (!gvfsRefresh) {
+      gvfsRefresh = setInterval(() => void refreshListedFolder(), 5000)
+    }
+  }
+
+  // An unreachable server can hold up the drive list. Never stack another
+  // request on top; a change seen meanwhile runs one more afterwards.
+  const refreshDrives = async () => {
+    if (drivesLoading) {
+      drivesChanged = true
+      return
+    }
+    drivesLoading = true
+    try {
+      do {
+        drivesChanged = false
+        await loadPartitions()
+      } while (drivesChanged && !disposed)
+    } finally {
+      drivesLoading = false
+    }
   }
 
   const setup = async () => {
     if (disposed) return
     void loadSavedWidths()
     void loadBookmarks()
-    void loadPartitions()
+    void refreshDrives()
     await loadMountsPollPref()
     if (disposed) return
     await Promise.all([
@@ -234,7 +281,7 @@ export const useExplorerData = (options: Options = {}) => {
       }
       if (ms > 0) {
         partitionsPoll = setInterval(() => {
-          void loadPartitions()
+          if (!drivesLoading) void refreshDrives()
         }, ms)
       }
     }
@@ -281,8 +328,7 @@ export const useExplorerData = (options: Options = {}) => {
       explorer.error.set(getErrorMessage(error))
     }
     if (disposed) return
-    ensureGvfsRefresh(get(current))
-    unsubscribeCurrent = current.subscribe((p) => ensureGvfsRefresh(p))
+    unsubscribeCurrent = current.subscribe(followCurrentFolder)
     if (disposed) {
       unsubscribeCurrent()
       unsubscribeCurrent = null
@@ -294,7 +340,7 @@ export const useExplorerData = (options: Options = {}) => {
       if (volumesRefreshTimer) clearTimeout(volumesRefreshTimer)
       volumesRefreshTimer = setTimeout(() => {
         volumesRefreshTimer = null
-        if (!disposed) void loadPartitions()
+        if (!disposed) void refreshDrives()
       }, 200)
     })
     if (disposed) {
@@ -303,25 +349,9 @@ export const useExplorerData = (options: Options = {}) => {
     }
     unlistenVolumesChanged = unlistenVolumes
     // Cover devices attached between the initial listing and listener registration.
-    void loadPartitions()
+    void refreshDrives()
 
-    const unlistenDir = await listen<string>('dir-changed', (event) => {
-      if (disposed) return
-      const curr = get(current)
-      const payload = event.payload
-      if (!curr || payload === curr) {
-        if (refreshTimer) {
-          clearTimeout(refreshTimer)
-        }
-        refreshTimer = setTimeout(() => {
-          if (disposed || userNavActive || get(searchMode) || get(loading)) return
-          const latest = get(current)
-          if (!latest || latest !== payload) return
-          if (isGvfsPath(latest)) refreshGvfsPath(latest)
-          else void load(latest, { recordHistory: false, silent: true })
-        }, 300)
-      }
-    })
+    const unlistenDir = await listen<string>('dir-changed', (event) => folderChanged(event.payload))
     if (disposed) {
       unlistenDir()
       return
@@ -330,10 +360,7 @@ export const useExplorerData = (options: Options = {}) => {
 
     const unlistenCloudRefresh = await listen<CloudDirRefreshedEvent>(
       CLOUD_DIR_REFRESHED_EVENT,
-      (event) => {
-        if (disposed) return
-        refreshCloudPath(event.payload?.path)
-      },
+      (event) => folderChanged(event.payload?.path, 0),
     )
     if (disposed) {
       await unlistenCloudRefresh()
@@ -365,10 +392,7 @@ export const useExplorerData = (options: Options = {}) => {
   }
 
   const cleanup = () => {
-    if (refreshTimer) {
-      clearTimeout(refreshTimer)
-      refreshTimer = null
-    }
+    forgetFolderChanges()
     if (partitionsPoll) {
       clearInterval(partitionsPoll)
       partitionsPoll = null
@@ -389,8 +413,6 @@ export const useExplorerData = (options: Options = {}) => {
       clearInterval(gvfsRefresh)
       gvfsRefresh = null
     }
-    gvfsInFlightPath = null
-    cloudRefreshInFlightPath = null
     if (metaTimer) {
       clearTimeout(metaTimer)
       metaTimer = null
@@ -452,8 +474,10 @@ export const useExplorerData = (options: Options = {}) => {
   ) => {
     userNavActive = true
     const gen = ++userNavGen
+    // Refreshing search results repeats the search instead of listing the folder.
+    const repeatsSearch = get(searchMode) && opts?.recordHistory === false && path === get(current)
     try {
-      if (!opts?.silent && typeof path === 'string' && isCloudPath(path) && options.activityApi) {
+      if (!opts?.silent && typeof path === 'string' && isCloudPath(path) && options.activityApi && !repeatsSearch) {
         await runCloudInteractiveLoad(path, opts)
         return
       }

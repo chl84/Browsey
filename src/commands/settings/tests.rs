@@ -20,16 +20,23 @@ use crate::commands::cloud::{
     store_cloud_remote_discovery_cache_entry_for_tests,
     types::{CloudCapabilities, CloudProviderKind, CloudRemote},
 };
+use crate::errors::api_error::ApiResult;
 use once_cell::sync::Lazy;
 use std::{
     ffi::OsString,
     fs,
+    future::Future,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     sync::Mutex,
 };
 
 static TEST_ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+/// The commands work in the background; each test waits for them one by one.
+fn run<T>(command: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
+    tauri::async_runtime::block_on(command)
+}
 
 struct TempDataHomeGuard {
     previous: Option<OsString>,
@@ -84,7 +91,10 @@ fn store_rclone_path_invalidates_cloud_caches() {
     ));
     assert!(cloud_dir_listing_cache_contains_for_tests(&path));
 
-    store_rclone_path("/usr/bin/rclone-does-not-exist".to_string()).expect("store rclone path");
+    run(store_rclone_path(
+        "/usr/bin/rclone-does-not-exist".to_string(),
+    ))
+    .expect("store rclone path");
 
     assert!(!cloud_remote_discovery_cache_contains_remote_for_tests(
         &remote_id
@@ -98,19 +108,19 @@ fn store_cloud_thumbs_roundtrip() {
     let _data_home = temp_data_home_guard();
 
     assert_eq!(
-        load_cloud_thumbs().expect("load default cloud thumbs"),
+        run(load_cloud_thumbs()).expect("load default cloud thumbs"),
         None
     );
 
-    store_cloud_thumbs(true).expect("store cloud thumbs true");
+    run(store_cloud_thumbs(true)).expect("store cloud thumbs true");
     assert_eq!(
-        load_cloud_thumbs().expect("load cloud thumbs true"),
+        run(load_cloud_thumbs()).expect("load cloud thumbs true"),
         Some(true)
     );
 
-    store_cloud_thumbs(false).expect("store cloud thumbs false");
+    run(store_cloud_thumbs(false)).expect("store cloud thumbs false");
     assert_eq!(
-        load_cloud_thumbs().expect("load cloud thumbs false"),
+        run(load_cloud_thumbs()).expect("load cloud thumbs false"),
         Some(false)
     );
 }
@@ -136,7 +146,7 @@ fn store_cloud_enabled_roundtrip_and_invalidates_cloud_caches() {
     store_cloud_dir_listing_cache_entry_for_tests(&path, Vec::new());
 
     assert_eq!(
-        load_cloud_enabled().expect("load default cloudEnabled"),
+        run(load_cloud_enabled()).expect("load default cloudEnabled"),
         None
     );
     assert!(cloud_remote_discovery_cache_contains_remote_for_tests(
@@ -144,10 +154,10 @@ fn store_cloud_enabled_roundtrip_and_invalidates_cloud_caches() {
     ));
     assert!(cloud_dir_listing_cache_contains_for_tests(&path));
 
-    store_cloud_enabled(false).expect("store cloudEnabled false");
+    run(store_cloud_enabled(false)).expect("store cloudEnabled false");
 
     assert_eq!(
-        load_cloud_enabled().expect("load cloudEnabled false"),
+        run(load_cloud_enabled()).expect("load cloudEnabled false"),
         Some(false)
     );
     assert!(!cloud_remote_discovery_cache_contains_remote_for_tests(
@@ -155,9 +165,9 @@ fn store_cloud_enabled_roundtrip_and_invalidates_cloud_caches() {
     ));
     assert!(!cloud_dir_listing_cache_contains_for_tests(&path));
 
-    store_cloud_enabled(true).expect("store cloudEnabled true");
+    run(store_cloud_enabled(true)).expect("store cloudEnabled true");
     assert_eq!(
-        load_cloud_enabled().expect("load cloudEnabled true"),
+        run(load_cloud_enabled()).expect("load cloudEnabled true"),
         Some(true)
     );
 }
@@ -168,32 +178,32 @@ fn bounded_linux_ui_settings_roundtrip() {
     let _data_home = temp_data_home_guard();
 
     assert_eq!(
-        load_mounts_poll_ms().expect("load default mountsPollMs"),
+        run(load_mounts_poll_ms()).expect("load default mountsPollMs"),
         None
     );
     assert_eq!(
-        load_double_click_ms().expect("load default doubleClickMs"),
+        run(load_double_click_ms()).expect("load default doubleClickMs"),
         None
     );
     assert_eq!(
-        load_scrollbar_width().expect("load default scrollbarWidth"),
+        run(load_scrollbar_width()).expect("load default scrollbarWidth"),
         None
     );
 
-    store_mounts_poll_ms(500).expect("store min mountsPollMs");
-    store_double_click_ms(600).expect("store max doubleClickMs");
-    store_scrollbar_width(16).expect("store max scrollbarWidth");
+    run(store_mounts_poll_ms(500)).expect("store min mountsPollMs");
+    run(store_double_click_ms(600)).expect("store max doubleClickMs");
+    run(store_scrollbar_width(16)).expect("store max scrollbarWidth");
 
     assert_eq!(
-        load_mounts_poll_ms().expect("load stored mountsPollMs"),
+        run(load_mounts_poll_ms()).expect("load stored mountsPollMs"),
         Some(500)
     );
     assert_eq!(
-        load_double_click_ms().expect("load stored doubleClickMs"),
+        run(load_double_click_ms()).expect("load stored doubleClickMs"),
         Some(600)
     );
     assert_eq!(
-        load_scrollbar_width().expect("load stored scrollbarWidth"),
+        run(load_scrollbar_width()).expect("load stored scrollbarWidth"),
         Some(16)
     );
 }
@@ -203,7 +213,7 @@ fn bounded_linux_ui_settings_reject_invalid_store_values() {
     let _lock = TEST_ENV_LOCK.lock().expect("settings test env lock");
     let _data_home = temp_data_home_guard();
 
-    let err = store_mounts_poll_ms(499).expect_err("mountsPollMs below range should fail");
+    let err = run(store_mounts_poll_ms(499)).expect_err("mountsPollMs below range should fail");
     assert!(
         err.message.contains("mounts poll must be 500-10000 ms"),
         "unexpected mounts poll error: {:?}",
@@ -211,7 +221,7 @@ fn bounded_linux_ui_settings_reject_invalid_store_values() {
     );
     assert_eq!(err.code, "invalid_input");
 
-    let err = store_double_click_ms(149).expect_err("doubleClickMs below range should fail");
+    let err = run(store_double_click_ms(149)).expect_err("doubleClickMs below range should fail");
     assert!(
         err.message
             .contains("double click speed must be 150-600 ms"),
@@ -220,7 +230,7 @@ fn bounded_linux_ui_settings_reject_invalid_store_values() {
     );
     assert_eq!(err.code, "invalid_input");
 
-    let err = store_scrollbar_width(17).expect_err("scrollbarWidth above range should fail");
+    let err = run(store_scrollbar_width(17)).expect_err("scrollbarWidth above range should fail");
     assert!(
         err.message.contains("scrollbar width must be 6-16 px"),
         "unexpected scrollbar width error: {:?}",
@@ -240,15 +250,15 @@ fn bounded_linux_ui_settings_ignore_legacy_or_malformed_db_values() {
     crate::db::set_setting_string(&conn, "scrollbarWidth", "5").expect("seed scrollbarWidth");
 
     assert_eq!(
-        load_mounts_poll_ms().expect("load invalid mountsPollMs"),
+        run(load_mounts_poll_ms()).expect("load invalid mountsPollMs"),
         None
     );
     assert_eq!(
-        load_double_click_ms().expect("load invalid doubleClickMs"),
+        run(load_double_click_ms()).expect("load invalid doubleClickMs"),
         None
     );
     assert_eq!(
-        load_scrollbar_width().expect("load invalid scrollbarWidth"),
+        run(load_scrollbar_width()).expect("load invalid scrollbarWidth"),
         None
     );
 }
@@ -258,12 +268,16 @@ fn store_rclone_path_trims_and_roundtrips() {
     let _lock = TEST_ENV_LOCK.lock().expect("settings test env lock");
     let _data_home = temp_data_home_guard();
 
-    assert_eq!(load_rclone_path().expect("load default rclonePath"), None);
+    assert_eq!(
+        run(load_rclone_path()).expect("load default rclonePath"),
+        None
+    );
 
-    store_rclone_path("  /usr/local/bin/rclone  ".to_string()).expect("store trimmed rclonePath");
+    run(store_rclone_path("  /usr/local/bin/rclone  ".to_string()))
+        .expect("store trimmed rclonePath");
 
     assert_eq!(
-        load_rclone_path().expect("load trimmed rclonePath"),
+        run(load_rclone_path()).expect("load trimmed rclonePath"),
         Some("/usr/local/bin/rclone".to_string())
     );
 }
@@ -274,19 +288,19 @@ fn hardware_acceleration_roundtrips() {
     let _data_home = temp_data_home_guard();
 
     assert_eq!(
-        load_hardware_acceleration().expect("load default hardwareAcceleration"),
+        run(load_hardware_acceleration()).expect("load default hardwareAcceleration"),
         None
     );
 
-    store_hardware_acceleration(true).expect("store hardwareAcceleration true");
+    run(store_hardware_acceleration(true)).expect("store hardwareAcceleration true");
     assert_eq!(
-        load_hardware_acceleration().expect("load hardwareAcceleration true"),
+        run(load_hardware_acceleration()).expect("load hardwareAcceleration true"),
         Some(true)
     );
 
-    store_hardware_acceleration(false).expect("store hardwareAcceleration false");
+    run(store_hardware_acceleration(false)).expect("store hardwareAcceleration false");
     assert_eq!(
-        load_hardware_acceleration().expect("load hardwareAcceleration false"),
+        run(load_hardware_acceleration()).expect("load hardwareAcceleration false"),
         Some(false)
     );
 }
@@ -297,17 +311,17 @@ fn load_log_level_normalizes_persisted_values() {
     let _data_home = temp_data_home_guard();
     let conn = crate::db::open().expect("open settings db");
 
-    assert_eq!(load_log_level().expect("load default logLevel"), None);
+    assert_eq!(run(load_log_level()).expect("load default logLevel"), None);
 
     crate::db::set_setting_string(&conn, "logLevel", "DEBUG").expect("seed uppercase logLevel");
     assert_eq!(
-        load_log_level().expect("load normalized logLevel"),
+        run(load_log_level()).expect("load normalized logLevel"),
         Some("debug".to_string())
     );
 
     crate::db::set_setting_string(&conn, "logLevel", " warn ").expect("seed trimmed logLevel");
     assert_eq!(
-        load_log_level().expect("load trimmed logLevel"),
+        run(load_log_level()).expect("load trimmed logLevel"),
         Some("warn".to_string())
     );
 }
@@ -317,7 +331,8 @@ fn log_level_rejects_invalid_values_and_ignores_legacy_db_value() {
     let _lock = TEST_ENV_LOCK.lock().expect("settings test env lock");
     let _data_home = temp_data_home_guard();
 
-    let err = store_log_level("verbose".to_string()).expect_err("invalid logLevel should fail");
+    let err =
+        run(store_log_level("verbose".to_string())).expect_err("invalid logLevel should fail");
     assert_eq!(err.code, "invalid_input");
     assert!(
         err.message.contains("invalid log level"),
@@ -328,7 +343,7 @@ fn log_level_rejects_invalid_values_and_ignores_legacy_db_value() {
     let conn = crate::db::open().expect("open settings db");
     crate::db::set_setting_string(&conn, "logLevel", "trace").expect("seed invalid logLevel");
     assert_eq!(
-        load_log_level().expect("load legacy invalid logLevel"),
+        run(load_log_level()).expect("load legacy invalid logLevel"),
         None
     );
 }
@@ -347,14 +362,23 @@ fn enum_settings_ignore_legacy_invalid_values() {
         .expect("seed invalid sortDirection");
     crate::db::set_setting_string(&conn, "themeMode", "automatic").expect("seed invalid themeMode");
 
-    assert_eq!(load_default_view().expect("load invalid defaultView"), None);
-    assert_eq!(load_density().expect("load invalid density"), None);
-    assert_eq!(load_sort_field().expect("load invalid sortField"), None);
     assert_eq!(
-        load_sort_direction().expect("load invalid sortDirection"),
+        run(load_default_view()).expect("load invalid defaultView"),
         None
     );
-    assert_eq!(load_theme_mode().expect("load invalid themeMode"), None);
+    assert_eq!(run(load_density()).expect("load invalid density"), None);
+    assert_eq!(
+        run(load_sort_field()).expect("load invalid sortField"),
+        None
+    );
+    assert_eq!(
+        run(load_sort_direction()).expect("load invalid sortDirection"),
+        None
+    );
+    assert_eq!(
+        run(load_theme_mode()).expect("load invalid themeMode"),
+        None
+    );
 }
 
 #[test]
@@ -367,11 +391,11 @@ fn trimmed_string_settings_normalize_when_loaded() {
     crate::db::set_setting_string(&conn, "ffmpegPath", "/usr/bin/ffmpeg").expect("seed ffmpegPath");
 
     assert_eq!(
-        load_archive_name().expect("load normalized archiveName"),
+        run(load_archive_name()).expect("load normalized archiveName"),
         Some("Backup".to_string())
     );
     assert_eq!(
-        load_ffmpeg_path().expect("load ffmpegPath"),
+        run(load_ffmpeg_path()).expect("load ffmpegPath"),
         Some("/usr/bin/ffmpeg".to_string())
     );
 }
@@ -381,104 +405,125 @@ fn linux_settings_surface_roundtrips_through_backend_commands() {
     let _lock = TEST_ENV_LOCK.lock().expect("settings test env lock");
     let _data_home = temp_data_home_guard();
 
-    store_show_hidden(true).expect("store showHidden");
-    store_hidden_files_last(true).expect("store hiddenFilesLast");
-    store_high_contrast(true).expect("store highContrast");
-    store_folders_first(false).expect("store foldersFirst");
-    store_default_view("grid".to_string()).expect("store defaultView");
-    store_start_dir("/tmp/browsey".to_string()).expect("store startDir");
-    store_confirm_delete(false).expect("store confirmDelete");
-    store_sort_field("size".to_string()).expect("store sortField");
-    store_sort_direction("desc".to_string()).expect("store sortDirection");
-    store_archive_name("Release.zip".to_string()).expect("store archiveName");
-    store_density("compact".to_string()).expect("store density");
-    store_theme_mode("system".to_string()).expect("store themeMode");
-    store_archive_level(9).expect("store archiveLevel");
-    store_open_dest_after_extract(true).expect("store openDestAfterExtract");
-    store_video_thumbs(false).expect("store videoThumbs");
-    store_cloud_thumbs(true).expect("store cloudThumbs");
-    store_cloud_enabled(true).expect("store cloudEnabled");
-    store_hardware_acceleration(true).expect("store hardwareAcceleration");
-    store_ffmpeg_path("  /usr/local/bin/ffmpeg  ".to_string()).expect("store ffmpegPath");
-    store_thumb_cache_mb(512).expect("store thumbCacheMb");
-    store_mounts_poll_ms(2400).expect("store mountsPollMs");
-    store_double_click_ms(450).expect("store doubleClickMs");
-    store_scrollbar_width(14).expect("store scrollbarWidth");
-    store_rclone_path("  /usr/local/bin/rclone  ".to_string()).expect("store rclonePath");
+    run(store_show_hidden(true)).expect("store showHidden");
+    run(store_hidden_files_last(true)).expect("store hiddenFilesLast");
+    run(store_high_contrast(true)).expect("store highContrast");
+    run(store_folders_first(false)).expect("store foldersFirst");
+    run(store_default_view("grid".to_string())).expect("store defaultView");
+    run(store_start_dir("/tmp/browsey".to_string())).expect("store startDir");
+    run(store_confirm_delete(false)).expect("store confirmDelete");
+    run(store_sort_field("size".to_string())).expect("store sortField");
+    run(store_sort_direction("desc".to_string())).expect("store sortDirection");
+    run(store_archive_name("Release.zip".to_string())).expect("store archiveName");
+    run(store_density("compact".to_string())).expect("store density");
+    run(store_theme_mode("system".to_string())).expect("store themeMode");
+    run(store_archive_level(9)).expect("store archiveLevel");
+    run(store_open_dest_after_extract(true)).expect("store openDestAfterExtract");
+    run(store_video_thumbs(false)).expect("store videoThumbs");
+    run(store_cloud_thumbs(true)).expect("store cloudThumbs");
+    run(store_cloud_enabled(true)).expect("store cloudEnabled");
+    run(store_hardware_acceleration(true)).expect("store hardwareAcceleration");
+    run(store_ffmpeg_path("  /usr/local/bin/ffmpeg  ".to_string())).expect("store ffmpegPath");
+    run(store_thumb_cache_mb(512)).expect("store thumbCacheMb");
+    run(store_mounts_poll_ms(2400)).expect("store mountsPollMs");
+    run(store_double_click_ms(450)).expect("store doubleClickMs");
+    run(store_scrollbar_width(14)).expect("store scrollbarWidth");
+    run(store_rclone_path("  /usr/local/bin/rclone  ".to_string())).expect("store rclonePath");
 
-    assert_eq!(load_show_hidden().expect("load showHidden"), Some(true));
     assert_eq!(
-        load_hidden_files_last().expect("load hiddenFilesLast"),
+        run(load_show_hidden()).expect("load showHidden"),
         Some(true)
     );
-    assert_eq!(load_high_contrast().expect("load highContrast"), Some(true));
     assert_eq!(
-        load_folders_first().expect("load foldersFirst"),
+        run(load_hidden_files_last()).expect("load hiddenFilesLast"),
+        Some(true)
+    );
+    assert_eq!(
+        run(load_high_contrast()).expect("load highContrast"),
+        Some(true)
+    );
+    assert_eq!(
+        run(load_folders_first()).expect("load foldersFirst"),
         Some(false)
     );
     assert_eq!(
-        load_default_view().expect("load defaultView"),
+        run(load_default_view()).expect("load defaultView"),
         Some("grid".to_string())
     );
     assert_eq!(
-        load_start_dir().expect("load startDir"),
+        run(load_start_dir()).expect("load startDir"),
         Some("/tmp/browsey".to_string())
     );
     assert_eq!(
-        load_confirm_delete().expect("load confirmDelete"),
+        run(load_confirm_delete()).expect("load confirmDelete"),
         Some(false)
     );
     assert_eq!(
-        load_sort_field().expect("load sortField"),
+        run(load_sort_field()).expect("load sortField"),
         Some("size".to_string())
     );
     assert_eq!(
-        load_sort_direction().expect("load sortDirection"),
+        run(load_sort_direction()).expect("load sortDirection"),
         Some("desc".to_string())
     );
     assert_eq!(
-        load_archive_name().expect("load archiveName"),
+        run(load_archive_name()).expect("load archiveName"),
         Some("Release".to_string())
     );
     assert_eq!(
-        load_density().expect("load density"),
+        run(load_density()).expect("load density"),
         Some("compact".to_string())
     );
     assert_eq!(
-        load_theme_mode().expect("load themeMode"),
+        run(load_theme_mode()).expect("load themeMode"),
         Some("system".to_string())
     );
-    assert_eq!(load_archive_level().expect("load archiveLevel"), Some(9));
     assert_eq!(
-        load_open_dest_after_extract().expect("load openDestAfterExtract"),
-        Some(true)
+        run(load_archive_level()).expect("load archiveLevel"),
+        Some(9)
     );
-    assert_eq!(load_video_thumbs().expect("load videoThumbs"), Some(false));
-    assert_eq!(load_cloud_thumbs().expect("load cloudThumbs"), Some(true));
-    assert_eq!(load_cloud_enabled().expect("load cloudEnabled"), Some(true));
     assert_eq!(
-        load_hardware_acceleration().expect("load hardwareAcceleration"),
+        run(load_open_dest_after_extract()).expect("load openDestAfterExtract"),
         Some(true)
     );
     assert_eq!(
-        load_ffmpeg_path().expect("load ffmpegPath"),
+        run(load_video_thumbs()).expect("load videoThumbs"),
+        Some(false)
+    );
+    assert_eq!(
+        run(load_cloud_thumbs()).expect("load cloudThumbs"),
+        Some(true)
+    );
+    assert_eq!(
+        run(load_cloud_enabled()).expect("load cloudEnabled"),
+        Some(true)
+    );
+    assert_eq!(
+        run(load_hardware_acceleration()).expect("load hardwareAcceleration"),
+        Some(true)
+    );
+    assert_eq!(
+        run(load_ffmpeg_path()).expect("load ffmpegPath"),
         Some("/usr/local/bin/ffmpeg".to_string())
     );
-    assert_eq!(load_thumb_cache_mb().expect("load thumbCacheMb"), Some(512));
     assert_eq!(
-        load_mounts_poll_ms().expect("load mountsPollMs"),
+        run(load_thumb_cache_mb()).expect("load thumbCacheMb"),
+        Some(512)
+    );
+    assert_eq!(
+        run(load_mounts_poll_ms()).expect("load mountsPollMs"),
         Some(2400)
     );
     assert_eq!(
-        load_double_click_ms().expect("load doubleClickMs"),
+        run(load_double_click_ms()).expect("load doubleClickMs"),
         Some(450)
     );
     assert_eq!(
-        load_scrollbar_width().expect("load scrollbarWidth"),
+        run(load_scrollbar_width()).expect("load scrollbarWidth"),
         Some(14)
     );
     assert_eq!(
-        load_rclone_path().expect("load rclonePath"),
+        run(load_rclone_path()).expect("load rclonePath"),
         Some("/usr/local/bin/rclone".to_string())
     );
 }
@@ -571,4 +616,22 @@ fn settings_migration_preserves_a_newer_schema() {
         crate::db::get_setting_string(&migrated, "density").expect("load future setting value"),
         Some("roomy".to_string())
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn stars_stay_readable_when_the_data_folder_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = TEST_ENV_LOCK.lock().expect("settings test env lock");
+    let data_home = temp_data_home_guard();
+    let folder = data_home.dir.join("browsey");
+    let conn = crate::db::open().expect("create state db");
+    assert!(crate::db::toggle_star(&conn, "/tmp/starred").expect("store star"));
+    drop(conn);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).expect("lock folder");
+    let stars = crate::db::open().and_then(|conn| crate::db::starred_set(&conn));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("unlock folder");
+    assert!(stars
+        .expect("stars of a read-only profile")
+        .contains("/tmp/starred"));
 }

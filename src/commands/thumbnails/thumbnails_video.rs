@@ -31,40 +31,49 @@ pub fn render_video_thumbnail(
     let tmp_path = cache_path.with_extension("tmp.png");
     let _cleanup = super::cache_flow::PendingFile(tmp_path.clone());
 
-    // Seek to 1.5s to avoid black intro frames.
-    let mut cmd = Command::new(ffmpeg);
-    cmd.arg("-y")
-        .arg("-v")
-        .arg("error")
-        .arg("-hide_banner")
-        .arg("-protocol_whitelist")
-        .arg("file")
-        .arg("-ss")
-        .arg("1.5")
-        .arg("-i")
-        .arg(path)
-        .arg("-frames:v")
-        .arg("1")
-        .arg("-vf")
-        .arg(format!(
-            "scale=min({0}\\,1280):-2:force_original_aspect_ratio=decrease",
-            max_dim
-        ))
-        .arg(tmp_path.as_os_str());
+    // The first frames are often black. ffmpeg makes no picture, and reports no error, when
+    // the video ends before that point.
+    for start in [Some("1.5"), None] {
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.arg("-y")
+            .arg("-v")
+            .arg("error")
+            .arg("-hide_banner")
+            .arg("-protocol_whitelist")
+            .arg("file");
+        if let Some(start) = start {
+            cmd.arg("-ss").arg(start);
+        }
+        cmd.arg("-i")
+            .arg(path)
+            .arg("-frames:v")
+            .arg("1")
+            .arg("-vf")
+            .arg(format!(
+                "scale=min({0}\\,1280):-2:force_original_aspect_ratio=decrease",
+                max_dim
+            ))
+            .arg(tmp_path.as_os_str());
 
-    let status = run_with_timeout(cmd, Duration::from_secs(10), control)?;
-
-    if !status.success() {
-        return Err(ThumbnailError::from_external_message(format!(
-            "ffmpeg failed with status {status}"
-        )));
+        let status = run_with_timeout(cmd, Duration::from_secs(10), control)?;
+        if !status.success() {
+            return Err(ThumbnailError::from_external_message(format!(
+                "ffmpeg failed with status {status}"
+            )));
+        }
+        if tmp_path.exists() {
+            break;
+        }
     }
 
-    if tmp_path.exists() {
-        std::fs::rename(&tmp_path, cache_path).map_err(|e| {
-            ThumbnailError::from_external_message(format!("Move generated thumb failed: {e}"))
-        })?;
+    if !tmp_path.exists() {
+        return Err(ThumbnailError::from_external_message(
+            "No picture could be read from the video",
+        ));
     }
+    std::fs::rename(&tmp_path, cache_path).map_err(|e| {
+        ThumbnailError::from_external_message(format!("Move generated thumb failed: {e}"))
+    })?;
 
     let dims = ImageReader::open(cache_path)
         .map_err(|e| {
@@ -177,5 +186,48 @@ mod tests {
             Some(value) => env::set_var("PATH", value),
             None => env::remove_var("PATH"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_video_that_ends_before_the_usual_moment_gets_its_first_picture() {
+        use std::process::{Command, Stdio};
+        let folder = uniq_path("short clip");
+        std::fs::create_dir_all(&folder).unwrap();
+        image::RgbImage::new(8, 6)
+            .save(folder.join("picture.png"))
+            .unwrap();
+        // Like ffmpeg, which reports success without a picture past the end of the video.
+        // Another process writes it, so nothing started by other tests can hold it open.
+        let ffmpeg = folder.join("ffmpeg");
+        let written = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\" && chmod 700 \"$0\""])
+            .arg(&ffmpeg)
+            .stdin(Stdio::piped())
+            .spawn()
+            .and_then(|mut shell| {
+                use std::io::Write;
+                shell.stdin.take().unwrap().write_all(
+                    b"#!/bin/sh\nfor output; do case $output in -ss) exit 0;; esac; done\ncp \"${0%/*}/picture.png\" \"$output\"\n",
+                )?;
+                shell.wait()
+            });
+        assert!(written.unwrap().success());
+        let control = crate::commands::thumbnails::control::Control::new(
+            Default::default(),
+            Duration::from_secs(10),
+        );
+        let cache = folder.join("cache.png");
+        let size = render_video_thumbnail(
+            &folder.join("clip.mp4"),
+            &cache,
+            96,
+            Some(&ffmpeg),
+            &control,
+        );
+        let made = cache.exists();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(size.unwrap(), (8, 6));
+        assert!(made);
     }
 }

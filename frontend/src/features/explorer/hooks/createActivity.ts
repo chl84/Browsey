@@ -20,6 +20,8 @@ type Options = {
   onError?: (message: string) => void
 }
 
+const CANCEL_RETRY_MS = 100
+
 export const createActivity = (opts: Options = {}) => {
   const { onError } = opts
   const activity = writable<ActivityState | null>(null)
@@ -79,7 +81,7 @@ export const createActivity = (opts: Options = {}) => {
   const hasHideTimer = (eventName?: string) => resolve(eventName)?.hideTimer != null
 
   const start = async (label: string, eventName: string, onCancel?: () => void,
-    options?: { completeOnReply?: boolean }) => {
+    options?: { completeOnReply?: boolean; onProgress?: (payload: ProgressPayload) => void }) => {
     // Restarting one operation replaces only its own registration. Other
     // operations keep their state/listener and reappear when newer work ends.
     const previous = activities.get(eventName)
@@ -94,6 +96,7 @@ export const createActivity = (opts: Options = {}) => {
     let phaseLabel = label
     const report = (payload: ProgressPayload) => {
       if (activities.get(eventName) !== item || !item.active || !item.state) return
+      options?.onProgress?.(payload)
       if (payload.phase) phaseLabel = payload.phase
       const { percent: pct, detail } = progressPresentation(payload)
       const existing = item.state
@@ -141,21 +144,31 @@ export const createActivity = (opts: Options = {}) => {
     const previous = item.state
     item.state = { ...previous, label: 'Cancelling…', cancel: null, cancelling: true }
     publish()
-    try {
-      await cancelTask(eventName)
-    } catch (err) {
-      if (activities.get(eventName) !== item || !item.active) return
-      if (normalizeError(err).code === 'task_not_found') return
-      if (visible() !== item) {
-        // Retain a background operation's controls so cancellation can be
-        // retried when it becomes visible, without changing newer feedback.
-        item.state = previous
-        publish()
+    const running = () => activities.get(eventName) === item && item.active
+    for (;;) {
+      try {
+        await cancelTask(eventName)
         return
+      } catch (err) {
+        if (!running()) return
+        if (normalizeError(err).code !== 'task_not_found') {
+          if (visible() !== item) {
+            // Retain a background operation's controls so cancellation can be
+            // retried when it becomes visible, without changing newer feedback.
+            item.state = previous
+            publish()
+            return
+          }
+          onError?.(`Cancel failed: ${getErrorMessage(err)}`)
+          clearNow(eventName)
+          await cleanup(false,eventName)
+          return
+        }
       }
-      onError?.(`Cancel failed: ${getErrorMessage(err)}`)
-      clearNow(eventName)
-      await cleanup(false,eventName)
+      // A command can be cancelled only a little after it was called, and work that
+      // calls one command per item has none between two items. Ask until it stops.
+      await new Promise(resolve => setTimeout(resolve, CANCEL_RETRY_MS))
+      if (!running()) return
     }
   }
 

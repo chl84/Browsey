@@ -9,7 +9,12 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
+    /// Stands in for the result of the no-replace rename itself.
     Rename,
+    /// Fails the hard link that replaces an unsupported no-replace rename.
+    HardLink,
+    /// `bytes` need to fit in backup storage; an error means they do not.
+    BackupSpace,
     Read,
     Write,
     Sync,

@@ -1,4 +1,5 @@
 import { cloudParentPath } from './cloudPaths'
+import { isWindowsPath } from './helpers/location'
 import type { Partition } from './model/types'
 import { formatSize } from '@/shared/lib/formatSize'
 
@@ -32,7 +33,7 @@ export const partitionIcon = (part: Partition) => {
 
 export const normalizePath = (p: string) => {
   if (!p) return ''
-  const withSlashes = p.replace(/\\/g, '/')
+  const withSlashes = isWindowsPath(p) ? p.replace(/\\/g, '/') : p
   const trimmed = withSlashes.replace(/\/+$/, '')
   if (trimmed === '') return withSlashes.startsWith('/') ? '/' : ''
   if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}/`

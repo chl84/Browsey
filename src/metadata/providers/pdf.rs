@@ -1,9 +1,18 @@
 use crate::metadata::types::{ExtraMetadataField, ExtraMetadataSection};
 use crate::metadata::{MetadataError, MetadataErrorCode, MetadataResult};
+use crate::render_helper::Job;
 use pdfium_render::prelude::*;
 use std::path::Path;
 
+/// A document can store texts of any length, and Properties shows one line each.
+const MAX_TEXT_CHARS: usize = 1000;
+
 pub fn collect(path: &Path) -> Vec<ExtraMetadataSection> {
+    super::read_in_helper(Job::PdfMetadata(path.into()))
+}
+
+/// Runs in the helper process.
+pub(crate) fn read(path: &Path) -> Vec<ExtraMetadataSection> {
     let Ok(pdfium) = load_pdfium() else {
         return Vec::new();
     };
@@ -34,9 +43,9 @@ pub fn collect(path: &Path) -> Vec<ExtraMetadataSection> {
         ("producer", "Producer", PdfDocumentMetadataTagType::Producer),
     ] {
         if let Some(tag) = metadata.get(tag_type) {
-            let value = tag.value().trim();
+            let value: String = tag.value().trim().chars().take(MAX_TEXT_CHARS).collect();
             if !value.is_empty() {
-                fields.push(ExtraMetadataField::new(key, label, value.to_string()));
+                fields.push(ExtraMetadataField::new(key, label, value));
             }
         }
     }

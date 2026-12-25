@@ -1,4 +1,5 @@
-use super::error::{ThumbnailError, ThumbnailResult};
+use super::{control::Control, error::ThumbnailResult, render_in_helper};
+use crate::render_helper::{Job, ThumbnailJob};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::Tree;
 use std::path::Path;
@@ -7,16 +8,26 @@ pub fn render_svg_thumbnail(
     path: &Path,
     cache_path: &Path,
     max_dim: u32,
+    control: &Control,
 ) -> ThumbnailResult<(u32, u32)> {
-    let data = crate::svg_options::read_svg_bytes(path, crate::svg_options::MAX_SVG_BYTES)
-        .map_err(|e| ThumbnailError::from_external_message(format!("Read SVG failed: {e}")))?;
-    let opt = crate::svg_options::usvg_options_for_path(path);
+    let job = ThumbnailJob::new(path, cache_path, max_dim, None);
+    render_in_helper(Job::SvgThumbnail(job), control)
+}
 
-    let tree = Tree::from_data(&data, &opt)
-        .map_err(|e| ThumbnailError::from_external_message(format!("SVG parse failed: {e}")))?;
+/// Runs in the helper process.
+pub(crate) fn draw_svg_thumbnail(
+    path: &Path,
+    cache_path: &Path,
+    max_dim: u32,
+) -> Result<(u32, u32), String> {
+    let data = crate::svg_options::read_svg_bytes(path, crate::svg_options::MAX_SVG_BYTES)
+        .map_err(|e| format!("Read SVG failed: {e}"))?;
+    let opt = crate::svg_options::usvg_options_for_data(&data);
+
+    let tree = Tree::from_data(&data, &opt).map_err(|e| format!("SVG parse failed: {e}"))?;
     let size = tree.size();
     if size.width() == 0.0 || size.height() == 0.0 {
-        return Err(ThumbnailError::from_external_message("SVG has zero size"));
+        return Err("SVG has zero size".into());
     }
 
     let max_side = size.width().max(size.height()) as f32;
@@ -24,31 +35,38 @@ pub fn render_svg_thumbnail(
     let target_w = (size.width() as f32 * scale).round() as u32;
     let target_h = (size.height() as f32 * scale).round() as u32;
     if target_w == 0 || target_h == 0 {
-        return Err(ThumbnailError::from_external_message(
-            "SVG scaled size is zero",
-        ));
+        return Err("SVG scaled size is zero".into());
     }
 
-    let mut pixmap = Pixmap::new(target_w, target_h)
-        .ok_or_else(|| ThumbnailError::from_external_message("Failed to allocate pixmap"))?;
+    let mut pixmap = Pixmap::new(target_w, target_h).ok_or("Failed to allocate pixmap")?;
     let transform = Transform::from_scale(scale, scale);
     let mut pixmap_mut = pixmap.as_mut();
     resvg::render(&tree, transform, &mut pixmap_mut);
 
-    pixmap.save_png(cache_path).map_err(|e| {
-        ThumbnailError::from_external_message(format!("Save SVG thumbnail failed: {e}"))
-    })?;
+    pixmap
+        .save_png(cache_path)
+        .map_err(|e| format!("Save SVG thumbnail failed: {e}"))?;
 
     Ok((target_w, target_h))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::render_svg_thumbnail;
+    use super::{Control, ThumbnailResult};
     use std::{
         fs,
-        time::{SystemTime, UNIX_EPOCH},
+        path::Path,
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
+
+    fn render_svg_thumbnail(
+        path: &Path,
+        cache_path: &Path,
+        max_dim: u32,
+    ) -> ThumbnailResult<(u32, u32)> {
+        let control = Control::new(Default::default(), Duration::from_secs(8));
+        super::render_svg_thumbnail(path, cache_path, max_dim, &control)
+    }
 
     fn render(svg: &str, max_dim: u32) -> image::RgbaImage {
         let dir = std::env::temp_dir().join(format!(
@@ -228,5 +246,53 @@ mod tests {
         assert_eq!(rendered.dimensions(), size);
         assert!(rendered.get_pixel(32, 32)[1] > 200);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deeply_nested_svg_does_not_abort_the_process() {
+        const CHILD: &str = "BROWSEY_TEST_NESTED_SVG";
+        if let Some(input) = std::env::var_os(CHILD) {
+            let input = std::path::PathBuf::from(input);
+            assert!(render_svg_thumbnail(&input, &input.with_extension("png"), 64).is_err());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("browsey-svg-nested-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let input = dir.join("nested.svg");
+        fs::write(
+            &input,
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg">{}"#,
+                "<g>".repeat(100_000)
+            ),
+        )
+        .unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!(
+                "{module}::deeply_nested_svg_does_not_abort_the_process"
+            ))
+            .env(CHILD, &input)
+            .status()
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(status.success(), "renderer died: {status}");
+    }
+
+    #[test]
+    fn excessive_filter_work_does_not_hold_a_worker_forever() {
+        let dir = std::env::temp_dir().join(format!("browsey-svg-octaves-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let input = dir.join("octaves.svg");
+        fs::write(&input, r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><filter id="f"><feTurbulence numOctaves="4000000000"/></filter><rect width="64" height="64" filter="url(#f)"/></svg>"#).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = render_svg_thumbnail(&input, &input.with_extension("png"), 64);
+            let _ = done.send(());
+        });
+        let outcome = finished.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(outcome.is_ok(), "renderer still running after 10 s");
     }
 }

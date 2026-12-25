@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::fs_utils::TreeSnapshot;
 
-use super::backup::RecoveryMarker;
-use super::path_ops::copy_entry_recorded;
+use super::backup::{create_bucket, RecoveryMarker};
+use super::path_ops::{copy_entry_recorded, discard_partial, display_name, ensure_room};
 use super::{temp_backup_path, CopyReceipt, UndoError, UndoResult};
 
 #[derive(Debug, Clone)]
@@ -40,7 +40,8 @@ impl CopyBackup {
 }
 
 impl CopyReceipt {
-    pub(super) fn preflight_undo(&self, target: &Path) -> UndoResult<()> {
+    /// `false` when there is nothing left to take away.
+    pub(super) fn preflight_undo(&mut self, target: &Path) -> UndoResult<bool> {
         self.preflight_undo_inner(target).map_err(|error| {
             if let Some(backup) = &self.backup {
                 error.with_context(format!(
@@ -53,7 +54,7 @@ impl CopyReceipt {
         })
     }
 
-    fn preflight_undo_inner(&self, target: &Path) -> UndoResult<()> {
+    fn preflight_undo_inner(&mut self, target: &Path) -> UndoResult<bool> {
         if let Some(backup) = &self.backup {
             backup.verify()?;
             if backup.undone {
@@ -61,7 +62,7 @@ impl CopyReceipt {
                     |error| UndoError::invalid_input(format!("Unsafe copy target: {error}")),
                 )?;
                 return match fs::symlink_metadata(target) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
                     Err(error) => Err(UndoError::from_io_error(
                         "Check already undone copy target",
                         error,
@@ -73,49 +74,63 @@ impl CopyReceipt {
                 };
             }
         }
-        self.verify(target)
+        let recorded = self.snapshot.as_ref().and_then(TreeSnapshot::root_identity);
+        if super::path_checks::is_gone(target, recorded)? {
+            return Ok(false);
+        }
+        self.confirm(target)?;
+        Ok(true)
     }
 
-    pub(super) fn execute_backward(&mut self, target: &Path) -> UndoResult<()> {
-        self.preflight_undo(target)?;
-        if self.backup.as_ref().is_some_and(|backup| backup.undone) {
-            return Ok(());
-        }
-        if self.backup.is_none() {
-            let path = temp_backup_path(target)?;
-            let result = (|| {
-                let parent = path
-                    .parent()
-                    .ok_or_else(|| UndoError::invalid_input("Invalid copy backup path"))?;
-                let mut builder = fs::DirBuilder::new();
-                builder.recursive(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder.create(parent).map_err(|error| {
-                    UndoError::from_io_error("Create copy backup directory", error)
-                })?;
-                let backup_receipt = copy_entry_recorded(target, &path)?;
-                backup_receipt.verify(&path)?;
-                // Never remove a changed target or cache a potentially mixed
-                // backup as the original copied bytes after a concurrent edit.
-                self.verify(target)?;
-                Ok(backup_receipt.snapshot(&path)?.clone())
-            })();
-            let snapshot = result.map_err(|error: UndoError| {
-                error.with_context(format!(
-                    "Copy undo backup failed; target not removed. Backup candidate retained at {}",
-                    path.display()
-                ))
-            })?;
-            self.backup = Some(CopyBackup {
+    /// A verified copy of the target, for redo.
+    fn store_copy(&self, target: &Path) -> UndoResult<CopyBackup> {
+        let path = temp_backup_path(target)?;
+        let _backup_use = super::write_backups(&[&path])?;
+        let result = (|| {
+            create_bucket(&path)?;
+            let size = self.snapshot(target)?.copied_size();
+            ensure_room(&display_name(target), size, &path)?;
+            let backup_receipt = copy_entry_recorded(target, &path)?;
+            backup_receipt.verify(&path)?;
+            // Never remove a changed target or cache a potentially mixed
+            // backup as the original copied bytes after a concurrent edit.
+            self.verify(target)?;
+            Ok(backup_receipt.snapshot(&path)?.clone())
+        })();
+        match result {
+            Ok(snapshot) => Ok(CopyBackup {
                 path,
                 snapshot,
                 undone: false,
                 marker: None,
-            });
+            }),
+            Err(error) => {
+                discard_partial(&path);
+                super::release::forget_unused_backup(&path);
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn execute_backward(&mut self, target: &Path) -> UndoResult<()> {
+        let present = self.preflight_undo(target)?;
+        if self.backup.as_ref().is_some_and(|backup| backup.undone) {
+            return Ok(());
+        }
+        self.gone = !present;
+        if self.gone {
+            return Ok(());
+        }
+        if self.backup.is_none() {
+            let backup = self.store_copy(target).map_err(|error: UndoError| {
+                error
+                    .into_backup_unavailable(format!(
+                        "{} cannot be copied to undo storage",
+                        display_name(target)
+                    ))
+                    .with_context("Copy undo backup failed; target not removed")
+            })?;
+            self.backup = Some(backup);
         }
         let path = self
             .backup
@@ -140,6 +155,9 @@ impl CopyReceipt {
     }
 
     pub(super) fn execute_forward(&mut self, source: &Path, target: &Path) -> UndoResult<()> {
+        if self.gone {
+            return Ok(());
+        }
         let Some(backup) = self.backup.as_ref() else {
             *self = copy_entry_recorded(source, target)?;
             return Ok(());

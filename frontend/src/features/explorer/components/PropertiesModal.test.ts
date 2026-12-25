@@ -76,3 +76,29 @@ it('shows the volume mount point without a Copy drive path button', async () => 
   expect(mountRow.querySelector('button')).toBeNull()
   expect(document.body.textContent).not.toContain('Copy drive path')
 })
+
+it('shows a file as hidden only for as long as hiding it is under way or done', async () => {
+  let finish!: () => void
+  const onToggleHidden = vi.fn(() => new Promise<void>(resolve => { finish = resolve }))
+  components.push(mount(PropertiesModal, { target: document.body,
+    props: { open: true, entry: { path: '/read-only/file.pdf', name: 'file.pdf', kind: 'file', iconId: 0 }, hidden: false, onToggleHidden } }))
+  await tick()
+  const box = document.querySelector<HTMLInputElement>('input[aria-label="Hidden attribute"]')!
+  box.click()
+  await tick()
+  expect(onToggleHidden).toHaveBeenCalledExactlyOnceWith(true)
+  expect([box.checked, box.disabled]).toEqual([true, true])
+  finish()
+  await vi.waitFor(() => expect(box.disabled).toBe(false))
+  // The command failed: nothing changed the state of the item, so the box shows it is not hidden.
+  expect(box.checked).toBe(false)
+})
+
+it('names the owner and group choices', async () => {
+  await openPermissions({ ...permissions, restriction: null, ownershipSupported: true })
+  Array.from(document.querySelectorAll<HTMLButtonElement>('.tabs button')).find(button => button.textContent === 'Ownership')!.click()
+  await tick()
+  const names = Array.from(document.querySelectorAll('.combo-btn'), button => button.getAttribute('aria-labelledby')!.split(' ')
+    .map(id => document.getElementById(id)!.textContent!.trim()).join(' '))
+  expect(names).toEqual(['User user', 'Group user'])
+})

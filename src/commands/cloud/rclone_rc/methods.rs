@@ -1,4 +1,4 @@
-use super::{RcloneCliError, RcloneRcClient, RcloneRcMethod};
+use super::{RcJobReport, RcloneCliError, RcloneRcClient, RcloneRcMethod};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -74,7 +74,9 @@ fn cloud_transfer_payload(
     if overwrite {
         payload["_config"] = json!({"IgnoreTimes": true});
     } else if refuse_replace {
-        payload["_config"] = json!({"Immutable": true, "CheckSum": true});
+        // Before 1.76 `Immutable` does not protect single files. `IgnoreExisting`
+        // does, and keeps the source of a move that finds its destination taken.
+        payload["_config"] = json!({"Immutable": true, "CheckSum": true, "IgnoreExisting": true});
     }
     payload
 }
@@ -93,18 +95,6 @@ fn cloud_copy_payload(
 }
 
 impl RcloneRcClient {
-    pub fn core_stats(&self, group: Option<&str>, short: bool) -> Result<Value, RcloneCliError> {
-        let mut payload = json!({ "short": short });
-        if let Some(group) = group {
-            payload["group"] = Value::String(group.to_string());
-        }
-        self.run_method(RcloneRcMethod::CoreStats, payload)
-    }
-
-    pub fn core_stats_delete(&self, group: &str) -> Result<Value, RcloneCliError> {
-        self.run_method(RcloneRcMethod::CoreStatsDelete, json!({ "group": group }))
-    }
-
     pub fn list_remotes(&self) -> Result<Value, RcloneCliError> {
         self.run_method(RcloneRcMethod::ConfigListRemotes, json!({}))
     }
@@ -170,7 +160,7 @@ impl RcloneRcClient {
         fs_spec: &str,
         remote_path: &str,
         cancel_token: Option<&AtomicBool>,
-    ) -> Result<Value, RcloneCliError> {
+    ) -> Result<RcJobReport, RcloneCliError> {
         let payload = json!({
             "fs": fs_spec,
             "remote": remote_path,
@@ -220,7 +210,7 @@ impl RcloneRcClient {
         dst_remote: &str,
         overwrite: bool,
         cancel_token: Option<&AtomicBool>,
-    ) -> Result<Value, RcloneCliError> {
+    ) -> Result<RcJobReport, RcloneCliError> {
         let payload = cloud_transfer_payload(
             src_fs, src_remote, dst_fs, dst_remote, overwrite, !overwrite,
         );
@@ -241,7 +231,7 @@ impl RcloneRcClient {
         refuse_replace: bool,
         cancel: Option<&AtomicBool>,
         on_progress: F,
-    ) -> Result<Value, RcloneCliError>
+    ) -> Result<RcJobReport, RcloneCliError>
     where
         F: FnMut(Value),
     {
@@ -264,7 +254,7 @@ impl RcloneRcClient {
         &self,
         spec: RcCopyFileToLocalProgressSpec<'_>,
         on_progress: F,
-    ) -> Result<Value, RcloneCliError>
+    ) -> Result<RcJobReport, RcloneCliError>
     where
         F: FnMut(Value),
     {
@@ -292,7 +282,7 @@ impl RcloneRcClient {
         &self,
         spec: RcCopyFileFromLocalProgressSpec<'_>,
         on_progress: F,
-    ) -> Result<Value, RcloneCliError>
+    ) -> Result<RcJobReport, RcloneCliError>
     where
         F: FnMut(Value),
     {
@@ -319,7 +309,7 @@ impl RcloneRcClient {
         dst_remote: &str,
         overwrite: bool,
         refuse_replace: bool,
-    ) -> Result<Value, RcloneCliError> {
+    ) -> Result<RcJobReport, RcloneCliError> {
         let payload = cloud_transfer_payload(
             src_fs,
             src_remote,
@@ -329,14 +319,6 @@ impl RcloneRcClient {
             refuse_replace,
         );
         self.run_method_async_if_cancelable(RcloneRcMethod::OperationsMoveFile, payload, None)
-    }
-
-    pub(super) fn job_status(&self, job_id: u64) -> Result<Value, RcloneCliError> {
-        self.run_method(RcloneRcMethod::JobStatus, json!({ "jobid": job_id }))
-    }
-
-    pub(super) fn job_stop(&self, job_id: u64) -> Result<Value, RcloneCliError> {
-        self.run_method(RcloneRcMethod::JobStop, json!({ "jobid": job_id }))
     }
 }
 
@@ -372,7 +354,7 @@ mod tests {
         let non_overwrite = cloud_copy_payload("work:", "src", "work:", "dst", false);
         assert_eq!(
             non_overwrite["_config"],
-            json!({"Immutable": true, "CheckSum": true})
+            json!({"Immutable": true, "CheckSum": true, "IgnoreExisting": true})
         );
         let overwrite = cloud_copy_payload("work:", "src", "work:", "dst", true);
         assert_eq!(overwrite["_config"], json!({"IgnoreTimes": true}));

@@ -7,6 +7,7 @@ use crate::entry::{entry_times, EntryTimes};
 use crate::errors::api_error::ApiResult;
 use crate::fs_utils::sanitize_path_follow;
 use crate::metadata::{collect_extra_metadata, types::ExtraMetadataResult};
+use crate::tasks::run_blocking;
 use error::{map_api_result, EntryMetadataError, EntryMetadataErrorCode, EntryMetadataResult};
 use std::fs;
 use std::path::PathBuf;
@@ -14,8 +15,8 @@ use std::path::PathBuf;
 mod error;
 
 #[tauri::command]
-pub fn entry_times_cmd(path: String) -> ApiResult<EntryTimes> {
-    map_api_result(entry_times_cmd_impl(path))
+pub async fn entry_times_cmd(path: String) -> ApiResult<EntryTimes> {
+    run_blocking(move || entry_times_cmd_impl(path)).await
 }
 
 fn entry_times_cmd_impl(path: String) -> EntryMetadataResult<EntryTimes> {
@@ -24,8 +25,8 @@ fn entry_times_cmd_impl(path: String) -> EntryMetadataResult<EntryTimes> {
 }
 
 #[tauri::command]
-pub fn entry_kind_cmd(path: String) -> ApiResult<String> {
-    map_api_result(entry_kind_cmd_impl(path))
+pub async fn entry_kind_cmd(path: String) -> ApiResult<String> {
+    run_blocking(move || entry_kind_cmd_impl(path)).await
 }
 
 fn entry_kind_cmd_impl(path: String) -> EntryMetadataResult<String> {

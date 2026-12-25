@@ -35,6 +35,19 @@ pub(crate) fn clean_relative_path(path: &Path) -> DecompressResult<PathBuf> {
     Ok(cleaned)
 }
 
+/// Where an entry goes. `None` for the root folder that became `dest_dir` itself.
+pub(crate) fn entry_destination(
+    dest_dir: &Path,
+    name: &Path,
+    strip_prefix: Option<&Path>,
+) -> DecompressResult<Option<PathBuf>> {
+    let clean = clean_relative_path(name)?;
+    let relative = strip_prefix
+        .and_then(|prefix| clean.strip_prefix(prefix).ok())
+        .unwrap_or(&clean);
+    Ok((!relative.as_os_str().is_empty()).then(|| dest_dir.join(relative)))
+}
+
 pub(crate) fn first_component(path: &Path) -> Option<PathBuf> {
     path.components().find_map(|c| match c {
         std::path::Component::Normal(p) => Some(PathBuf::from(p)),
@@ -284,6 +297,29 @@ pub(crate) fn ensure_dir_nofollow(path: &Path) -> DecompressResult<Vec<PathBuf>>
             Ok(vec![path.to_path_buf()])
         }
     }
+}
+
+/// Opens a directory for changing its mode and times.
+pub(super) fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_WRITE_ATTRIBUTES,
+        };
+        options
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
 }
 
 pub(crate) fn path_exists_nofollow(path: &Path) -> DecompressResult<bool> {

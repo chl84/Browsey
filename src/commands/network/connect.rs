@@ -53,7 +53,7 @@ async fn connect_network_uri_impl(
         }),
         NetworkUriKind::External => {
             let target = normalized_uri.unwrap_or_default();
-            discovery::open_network_uri_impl(target)?;
+            discovery::open_network_uri_impl(target).await?;
             Ok(ConnectNetworkUriResult {
                 kind,
                 normalized_uri: classified.normalized_uri,
@@ -123,7 +123,7 @@ async fn connect_network_uri_impl(uri: String) -> NetworkResult<ConnectNetworkUr
         }),
         NetworkUriKind::External => {
             let target = normalized_uri.unwrap_or_default();
-            discovery::open_network_uri_impl(target)?;
+            discovery::open_network_uri_impl(target).await?;
             Ok(ConnectNetworkUriResult {
                 kind,
                 normalized_uri: classified.normalized_uri,

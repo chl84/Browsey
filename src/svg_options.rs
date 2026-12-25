@@ -31,10 +31,26 @@ fn safe_image_href_resolver() -> ImageHrefResolver<'static> {
     }
 }
 
+#[cfg(test)]
 pub fn usvg_options_for_path(_path: &Path) -> Options<'static> {
+    options_with_fonts(SVG_FONT_DB.clone())
+}
+
+/// Loading the system fonts takes far longer than rendering an icon, so only files that can
+/// contain text pay for it, directly or in an embedded SVG image.
+pub fn usvg_options_for_data(data: &[u8]) -> Options<'static> {
+    let mentions = |word: &[u8]| data.windows(word.len()).any(|window| window == word);
+    options_with_fonts(if mentions(b"text") || mentions(b"image/svg") {
+        SVG_FONT_DB.clone()
+    } else {
+        Arc::default()
+    })
+}
+
+fn options_with_fonts(fontdb: Arc<fontdb::Database>) -> Options<'static> {
     Options {
         resources_dir: None,
-        fontdb: SVG_FONT_DB.clone(),
+        fontdb,
         image_href_resolver: safe_image_href_resolver(),
         ..Options::default()
     }

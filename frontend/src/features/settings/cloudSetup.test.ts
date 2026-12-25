@@ -134,6 +134,19 @@ describe('cloud setup helpers', () => {
     expect(run).toHaveBeenCalledWith('/tmp/rclone-b')
   })
 
+  it('runs a pending value at once when flushed, and only once', async () => {
+    vi.useFakeTimers()
+    const run = vi.fn(async (_value: string) => {})
+    const runner = createDebouncedAsyncRunner(run)
+
+    await runner.flush()
+    expect(run).not.toHaveBeenCalled()
+    runner.schedule('/tmp/rclone')
+    await runner.flush()
+    await vi.advanceTimersByTimeAsync(RCLONE_PATH_REFRESH_DEBOUNCE_MS)
+    expect(run).toHaveBeenCalledExactlyOnceWith('/tmp/rclone')
+  })
+
   it('cancels a pending debounced blur refresh', async () => {
     vi.useFakeTimers()
     const run = vi.fn(async (_value: string) => {})

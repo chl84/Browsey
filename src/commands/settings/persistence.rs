@@ -17,7 +17,9 @@ pub(super) fn map_db_error(error: crate::db::DbError) -> SettingsError {
         crate::db::DbErrorCode::OpenFailed | crate::db::DbErrorCode::DataDirUnavailable => {
             SettingsError::new(error::SettingsErrorCode::DbOpenFailed, error.to_string())
         }
-        crate::db::DbErrorCode::ReadFailed | crate::db::DbErrorCode::NotFound => {
+        crate::db::DbErrorCode::ReadFailed
+        | crate::db::DbErrorCode::NotFound
+        | crate::db::DbErrorCode::Damaged => {
             SettingsError::new(error::SettingsErrorCode::DbReadFailed, error.to_string())
         }
         crate::db::DbErrorCode::WriteFailed
@@ -43,7 +45,11 @@ pub(super) fn map_settings_result<T>(result: crate::db::DbResult<T>) -> Settings
 
 pub(super) fn open_connection() -> SettingsResult<rusqlite::Connection> {
     let mut conn = map_settings_result(crate::db::open())?;
-    run_settings_migrations(&mut conn)?;
+    // A full or read-only disk must not hide settings that can still be read.
+    // Loading checks every value again.
+    if let Err(error) = run_settings_migrations(&mut conn) {
+        tracing::warn!(%error, "settings are not brought up to date");
+    }
     Ok(conn)
 }
 

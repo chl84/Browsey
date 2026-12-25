@@ -518,3 +518,194 @@ fn redirects_and_invalid_passwords_fail_without_exposing_credentials() {
         "owned-fixture-password"
     );
 }
+
+/// What a server does with an upload after it has read the headers. The user's
+/// cancel token lets it choose the moment.
+type Handling = fn(&mut std::net::TcpStream, u64, &AtomicBool);
+
+fn respond(socket: &mut std::net::TcpStream) {
+    let _ = socket.write_all(
+        b"HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+}
+
+fn read_upload(socket: &mut std::net::TcpStream, mut left: u64, pause: Duration) {
+    let mut buffer = vec![0u8; 1024 * 1024];
+    while left > 0 {
+        match socket.read(&mut buffer) {
+            Ok(n) if n > 0 => left = left.saturating_sub(n as u64),
+            _ => return,
+        }
+        thread::sleep(pause);
+    }
+}
+
+/// Uploads `size` bytes to a server that treats them as `handling` says.
+fn upload_to(
+    handling: Handling,
+    size: u64,
+    stall_limit: Duration,
+    stop: &Arc<AtomicBool>,
+) -> (CloudCommandResult<Answer>, Duration, u64) {
+    // Setting up the client is no part of what is measured.
+    let client = upload_http().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let token = stop.clone();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut headers = Vec::new();
+        let mut byte = [0u8; 1];
+        while !headers.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+        }
+        handling(&mut socket, size, &token);
+    });
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let path = std::env::temp_dir().join(format!(
+        "browsey-upload-watch-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = fs::File::create_new(&path).unwrap();
+    file.set_len(size).unwrap();
+    let file = fs::File::open(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let activity = Arc::new(UploadActivity::new(size));
+    let reader = UploadReader {
+        file,
+        stop: stop.clone(),
+        activity: activity.clone(),
+        progress: Arc::new(|_, _| {}),
+    };
+    let started = Instant::now();
+    let result = send_watched(
+        client.put(url).body(Body::sized(reader, size)),
+        &activity,
+        stop,
+        stall_limit,
+    );
+    let elapsed = started.elapsed();
+    server.join().unwrap();
+    (result, elapsed, activity.sent.load(Ordering::Relaxed))
+}
+
+const MIB: u64 = 1024 * 1024;
+
+#[test]
+fn a_slow_upload_may_take_longer_than_the_stall_limit() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let limit = Duration::from_secs(1);
+    let (result, elapsed, _) = upload_to(
+        |socket, size, _| {
+            read_upload(socket, size, Duration::from_millis(40));
+            respond(socket);
+        },
+        48 * MIB,
+        limit,
+        &stop,
+    );
+    let answer = result.expect("an upload that moves on is never cut off");
+    assert_eq!(answer.etag.as_deref(), Some("\"v2\""));
+    assert!(
+        elapsed > limit,
+        "the test must outlast the limit: {elapsed:?}"
+    );
+}
+
+#[test]
+fn an_upload_that_stands_still_ends_with_a_timeout() {
+    let limit = Duration::from_secs(1);
+    for handling in [
+        // Accepts no more bytes, or takes them all and never answers.
+        (|_, _, _| thread::sleep(Duration::from_millis(2500))) as Handling,
+        |socket, size, _| {
+            read_upload(socket, size, Duration::ZERO);
+            thread::sleep(Duration::from_millis(2500));
+        },
+    ] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (result, elapsed, _) = upload_to(handling, 48 * MIB, limit, &stop);
+        assert_eq!(result.err().unwrap().code(), CloudCommandErrorCode::Timeout);
+        assert!(elapsed >= limit, "{elapsed:?}");
+    }
+}
+
+#[test]
+fn cancel_ends_an_upload_whose_connection_accepts_nothing() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (result, elapsed, sent) = upload_to(
+        |_, _, cancel| {
+            thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::Relaxed);
+            thread::sleep(Duration::from_secs(3));
+        },
+        48 * MIB,
+        Duration::from_secs(60),
+        &stop,
+    );
+    assert!(sent < 48 * MIB, "the connection must be blocked");
+    assert_eq!(
+        result.err().unwrap().code(),
+        CloudCommandErrorCode::Cancelled
+    );
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[test]
+fn cancel_after_the_last_byte_waits_for_the_answer() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (result, _, _) = upload_to(
+        |socket, size, cancel| {
+            read_upload(socket, size, Duration::ZERO);
+            cancel.store(true, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(500));
+            respond(socket);
+        },
+        16,
+        Duration::from_secs(60),
+        &stop,
+    );
+    // The provider has saved the file; saying otherwise would leave the outcome open.
+    assert!(result.is_ok());
+}
+
+#[test]
+fn a_drive_refusal_for_its_rate_is_not_a_missing_right() {
+    let body = |reason: &str| {
+        serde_json::json!({"error":{"errors":[{"domain":"usageLimits","reason":reason}],
+            "code":403,"message":"refused"}})
+        .to_string()
+        .into_bytes()
+    };
+    for (status, body, expected) in [
+        (
+            StatusCode::FORBIDDEN,
+            body("userRateLimitExceeded"),
+            CloudCommandErrorCode::RateLimited,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            body("rateLimitExceeded"),
+            CloudCommandErrorCode::RateLimited,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            body("insufficientFilePermissions"),
+            CloudCommandErrorCode::PermissionDenied,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            b"<html>".to_vec(),
+            CloudCommandErrorCode::PermissionDenied,
+        ),
+        (
+            StatusCode::PRECONDITION_FAILED,
+            body("conditionNotMet"),
+            CloudCommandErrorCode::Conflict,
+        ),
+    ] {
+        assert_eq!(refusal(status, &body).code(), expected);
+    }
+}

@@ -4,6 +4,7 @@
   import Radio from '../../../shared/ui/Radio.svelte'
   import ModalShell from '../../../shared/ui/ModalShell.svelte'
   import { autoSelectOnOpen } from '../../../shared/ui/modalUtils'
+  import { visibleText } from '../../../shared/ui/visibleText'
   import type { Entry } from '../model/types'
   import type {
     AdvancedRenamePayload,
@@ -39,6 +40,17 @@
   export let previewError = ''
   export let previewLoading = false
   $: visibleError = error || previewError
+
+  // Every key press changes every name, and updating thousands of rows takes longer than
+  // that. The rest are drawn when the user scrolls towards them.
+  const PREVIEW_ROWS = 200
+  let previewRows = PREVIEW_ROWS
+  $: if (!open) previewRows = PREVIEW_ROWS
+  const showMoreRows = (event: Event) => {
+    const box = event.currentTarget as HTMLElement
+    const below = box.scrollHeight - box.scrollTop - box.clientHeight
+    if (previewRows < entries.length && below < box.clientHeight) previewRows += PREVIEW_ROWS
+  }
 
   const handleChange = () => {
     onChange({
@@ -120,7 +132,7 @@
 
     <div class="content-scroll">
       {#if visibleError}
-        <div class="pill error">{visibleError}</div>
+        <div class="pill error" role="alert">{visibleText(visibleError)}</div>
       {/if}
 
       <div class="layout-grid">
@@ -222,18 +234,21 @@
           style={pairedPreviewPanelHeightPx ? `--paired-preview-panel-height:${pairedPreviewPanelHeightPx}px` : undefined}
         >
           <span>Preview</span>
-          <div class="preview-box" aria-busy={previewLoading}>
+          <div class="preview-box" aria-busy={previewLoading} on:scroll={showMoreRows}>
             {#if entries.length === 0}
               <div class="muted">No items selected</div>
             {:else}
               <ul>
-                {#each entries as entry, idx}
+                {#each entries.slice(0, previewRows) as entry, idx}
                   <li>
-                    <span class="old">{entry.name}</span>
+                    <span class="old">{visibleText(entry.name)}</span>
                     <span class="arrow">→</span>
-                    <span class="new">{preview[idx]?.next ?? '(preview)'}</span>
+                    <span class="new">{visibleText(preview[idx]?.next ?? '(preview)')}</span>
                   </li>
                 {/each}
+                {#if entries.length > previewRows}
+                  <li class="muted">{entries.length - previewRows} more…</li>
+                {/if}
               </ul>
             {/if}
           </div>

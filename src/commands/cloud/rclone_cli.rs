@@ -28,6 +28,8 @@ const RCLONE_DEFAULT_GLOBAL_ARGS: &[(&str, &str)] = &[
     ("--stats", "0"),
 ];
 const RCLONE_SHUTDOWN_POLL_SLICE_MS: u64 = 100;
+/// rclone normally ends within milliseconds of being asked to.
+const RCLONE_STOP_GRACE: Duration = Duration::from_secs(2);
 const RCLONE_SPAWN_ETXTBSY_RETRY_BACKOFFS_MS: &[u64] = &[10, 25, 50];
 
 type SharedChild = Arc<Mutex<Option<Child>>>;
@@ -166,6 +168,43 @@ impl RcloneCommandSpec {
 pub struct RcloneTextOutput {
     pub stdout: String,
     pub stderr: String,
+}
+
+impl RcloneTextOutput {
+    /// Items a folder transfer left out, because rclone takes two names in one folder for the
+    /// same: only the way accents are stored differs, or upper and lower case where the
+    /// destination ignores that. It still reports success.
+    pub(crate) fn left_out(&self) -> Vec<String> {
+        const NOTICE: &str = " found in source - ignoring";
+        let from_json = |line: &str| {
+            let record: serde_json::Value = serde_json::from_str(line).ok()?;
+            let said = record["msg"].as_str()?.ends_with(NOTICE);
+            said.then(|| record["object"].as_str().unwrap_or("an item").to_owned())
+        };
+        let from_text = |line: &str| {
+            let (_, rest) = line.strip_suffix(NOTICE)?.split_once("NOTICE: ")?;
+            Some(rest.rsplit_once(": Duplicate ")?.0.to_owned())
+        };
+        self.stderr
+            .lines()
+            .filter_map(|line| from_json(line).or_else(|| from_text(line.trim_end())))
+            .collect()
+    }
+
+    /// Says what a folder transfer left out, or `None` when everything arrived.
+    pub(crate) fn left_out_message(&self, moved: bool) -> Option<String> {
+        let names = self.left_out();
+        let first = names.first()?;
+        let others = match names.len() - 1 {
+            0 => String::new(),
+            1 => " and one other item".to_owned(),
+            count => format!(" and {count} other items"),
+        };
+        let rest = if moved { "moved" } else { "copied" };
+        Some(format!(
+            "\"{first}\"{others} was left out, and everything else was {rest}. Another item in the same folder has the same name, except for how accents are stored or for upper and lower case. Rename one of them and try again."
+        ))
+    }
 }
 
 pub enum RcloneCliError {
@@ -489,7 +528,7 @@ impl RcloneCli {
             activity.as_deref(),
         );
         if matches!(&outcome, Err(RcloneCliError::Io(_))) {
-            let _ = child_kill(&child);
+            let _ = child_stop(&child, RCLONE_STOP_GRACE);
             let _ = child_wait_with_output(&child);
         }
         let captured = pipes.finish();
@@ -557,7 +596,7 @@ impl RcloneCli {
     }
 }
 
-fn spawn_with_etxtbsy_retry(
+pub(super) fn spawn_with_etxtbsy_retry(
     command: &mut Command,
     subcommand: RcloneSubcommand,
 ) -> Result<Child, std::io::Error> {
@@ -600,19 +639,21 @@ pub(crate) fn begin_shutdown_and_kill_children() -> usize {
         Ok(registry) => registry.values().cloned().collect::<Vec<_>>(),
         Err(_) => return 0,
     };
-    let mut killed = 0usize;
-    for child in children {
-        if child_kill(&child).is_ok() {
-            killed += 1;
+    // Ask all of them first, so that they clean up at the same time.
+    let asked = Instant::now();
+    for child in &children {
+        child_ask_to_stop(child);
+    }
+    let mut stopped = 0usize;
+    for child in &children {
+        if child_stop(child, RCLONE_STOP_GRACE.saturating_sub(asked.elapsed())).is_ok() {
+            stopped += 1;
         }
     }
-    if killed > 0 {
-        debug!(
-            killed,
-            "requested shutdown of running rclone child processes"
-        );
+    if stopped > 0 {
+        debug!(stopped, "stopped running rclone child processes");
     }
-    killed
+    stopped
 }
 
 fn wait_for_child_output_or_cancel(
@@ -626,7 +667,7 @@ fn wait_for_child_output_or_cancel(
     let poll = Duration::from_millis(RCLONE_SHUTDOWN_POLL_SLICE_MS);
     loop {
         if RCLONE_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            let _ = child_kill(child);
+            let _ = child_stop(child, RCLONE_STOP_GRACE);
             let _ = child_wait_with_output(child);
             return Err(RcloneCliError::Shutdown { subcommand });
         }
@@ -634,7 +675,7 @@ fn wait_for_child_output_or_cancel(
             .map(|token| token.load(Ordering::SeqCst))
             .unwrap_or(false)
         {
-            let _ = child_kill(child);
+            let _ = child_stop(child, RCLONE_STOP_GRACE);
             let _ = child_wait_with_output(child);
             return Err(RcloneCliError::Cancelled { subcommand });
         }
@@ -649,7 +690,7 @@ fn wait_for_child_output_or_cancel(
             },
         );
         if elapsed >= timeout {
-            let _ = child_kill(child);
+            let _ = child_stop(child, RCLONE_STOP_GRACE);
             let output = child_wait_with_output(child).map_err(RcloneCliError::Io)?;
             if activity.is_some() {
                 warn!(
@@ -733,14 +774,53 @@ fn child_wait_timeout(
     child.wait_timeout(timeout)
 }
 
-fn child_kill(child: &SharedChild) -> std::io::Result<()> {
+fn child_stop(child: &SharedChild, grace: Duration) -> std::io::Result<()> {
     let mut guard = child
         .lock()
         .map_err(|_| std::io::Error::other("failed to lock rclone child process"))?;
     match guard.as_mut() {
-        Some(child) => child.kill(),
+        Some(child) => stop_child_within(child, grace),
         None => Ok(()),
     }
+}
+
+fn child_ask_to_stop(child: &SharedChild) {
+    if let Ok(mut guard) = child.lock() {
+        if let Some(child) = guard.as_mut() {
+            ask_child_to_stop(child);
+        }
+    }
+}
+
+/// Ends an rclone process. It is asked first and only killed when that does not
+/// help: a killed rclone leaves the `*.partial` files of its running transfers.
+pub(crate) fn stop_child(child: &mut Child) -> std::io::Result<()> {
+    stop_child_within(child, RCLONE_STOP_GRACE)
+}
+
+fn stop_child_within(child: &mut Child, grace: Duration) -> std::io::Result<()> {
+    if ask_child_to_stop(child) && matches!(child.wait_timeout(grace), Ok(Some(_))) {
+        return Ok(());
+    }
+    child.kill()?;
+    child.wait().map(|_| ())
+}
+
+/// Returns whether the process was asked, or has already ended.
+#[cfg(unix)]
+fn ask_child_to_stop(child: &mut Child) -> bool {
+    match child.try_wait() {
+        Ok(Some(_)) => true,
+        // Not reaped, so its number still belongs to this process.
+        // SAFETY: `kill` has no memory effects.
+        Ok(None) => unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) == 0 },
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn ask_child_to_stop(_child: &mut Child) -> bool {
+    false
 }
 
 fn child_wait_with_output(child: &SharedChild) -> std::io::Result<Output> {
@@ -760,6 +840,23 @@ mod tests {
         scrub_log_text, truncate_failure_output, RcloneCli, RcloneCommandSpec, RcloneSubcommand,
     };
     use std::ffi::OsString;
+
+    #[test]
+    fn items_that_rclone_leaves_out_are_found_in_both_log_formats() {
+        let output = |stderr: &str| super::RcloneTextOutput {
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+        };
+        let json = r#"{"level":"notice","msg":"Duplicate file found in source - ignoring","object":"menus/café.txt"}
+{"level":"notice","msg":"Transferred: 1 / 1, 100%","stats":{"bytes":1}}
+{"level":"notice","msg":"Duplicate directory found in source - ignoring","object":"Å: old"}"#;
+        assert_eq!(output(json).left_out(), ["menus/café.txt", "Å: old"]);
+        let message = output(json).left_out_message(false).unwrap();
+        assert!(message.starts_with("\"menus/café.txt\" and one other item was left out, and everything else was copied."), "{message}");
+        let text = "2026/12/25 03:00:00 NOTICE: a: b.txt: Duplicate file found in source - ignoring\n2026/12/25 03:00:01 NOTICE: Duplicate file found in source - ignoring.txt: Skipped";
+        assert_eq!(output(text).left_out(), ["a: b.txt"]);
+        assert_eq!(output("").left_out_message(true), None);
+    }
 
     #[test]
     fn command_spec_builds_expected_argv() {
@@ -903,6 +1000,82 @@ mod tests {
             ));
             assert!(start.elapsed() < std::time::Duration::from_secs(1));
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_transfer_removes_its_partial_file_before_it_ends() {
+        let root = test_dir("partial");
+        let partial = root.join("big.bin.partial");
+        // Like rclone, which removes the partial file when it is asked to stop.
+        let script = format!(
+            "import os,signal,sys,time\npath={partial:?}\nopen(path,'w').write('half')\n\
+             def stop(*_):\n time.sleep(.2); os.unlink(path); sys.exit(143)\n\
+             signal.signal(signal.SIGTERM, stop)\nopen(path+'.ready','w').close()\ntime.sleep(30)\n"
+        );
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                wait_for(&root.join("big.bin.partial.ready"));
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let result = controlled_transfer(
+                &script,
+                std::time::Duration::from_secs(20),
+                true,
+                Some(&cancel),
+            );
+            assert!(matches!(
+                result,
+                Err(super::RcloneCliError::Cancelled { .. })
+            ));
+        });
+        let left = partial.exists();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(!left, "the partial file must not stay behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_ignores_the_request_to_stop_is_still_ended() {
+        let root = test_dir("ignores-stop");
+        let ready = root.join("ready");
+        let mut child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import signal,sys,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+                 open(sys.argv[1],'w').close()\ntime.sleep(60)",
+            ])
+            .arg(&ready)
+            .spawn()
+            .unwrap();
+        wait_for(&ready);
+        let started = std::time::Instant::now();
+        super::stop_child_within(&mut child, std::time::Duration::from_millis(200)).unwrap();
+        let waited = started.elapsed();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(child.try_wait().unwrap().is_some(), "must be reaped");
+        assert!(waited >= std::time::Duration::from_millis(200));
+        assert!(waited < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    fn test_dir(label: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "browsey-rclone-stop-{label}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    fn wait_for(path: &std::path::Path) {
+        let started = std::time::Instant::now();
+        while !path.exists() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

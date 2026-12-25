@@ -26,7 +26,7 @@ test('USB context menu reuses Properties with ownership and permissions', async 
   await expect(dialog.getByRole('button', { name: 'Copy drive path' })).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Ownership', exact: true }).click()
   await expect(dialog.getByRole('button', { name: 'Apply ownership' })).toBeEnabled()
-  await expect(dialog.getByRole('button', { name: 'chris', exact: true })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'User chris', exact: true })).toBeVisible()
   await dialog.getByRole('button', { name: 'Permissions', exact: true }).click()
   await expect(dialog.getByLabel('Owner write permission')).toBeChecked()
   await expect(dialog.getByLabel('Other users write permission')).not.toBeChecked()

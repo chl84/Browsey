@@ -96,7 +96,7 @@ test('native Ctrl-wheel zooms files, not the page, and compact density keeps zoo
   await zoom(page, -120)
   await expectSize(page, 64)
   await settings.getByPlaceholder('Filter settings').fill('density')
-  await settings.getByRole('button', { name: 'Cozy' }).click()
+  await settings.getByRole('combobox', { name: 'Density Cozy' }).click()
   await page.getByRole('option', { name: 'Compact' }).click()
   await page.keyboard.press('Escape')
   await expect(settings).toBeHidden()

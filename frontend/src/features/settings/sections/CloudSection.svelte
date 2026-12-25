@@ -8,6 +8,7 @@
     describeCloudSetupStatus,
   } from '../cloudSetup'
   import TextField from '../../../shared/ui/TextField.svelte'
+  import { visibleText } from '../../../shared/ui/visibleText'
   import type { Settings } from '../settingsTypes'
   import CloudWorkingCopies from '../CloudWorkingCopies.svelte'
   import type { ActivityApi } from '@/features/explorer'
@@ -85,7 +86,7 @@
         {#if settings.cloudEnabled && cloudSetupStatus?.resolvedBinaryPath}
           <div class="cloud-setup-meta">
             <span class="cloud-setup-meta-label">Binary</span>
-            <code>{cloudSetupStatus.resolvedBinaryPath}</code>
+            <code>{visibleText(cloudSetupStatus.resolvedBinaryPath)}</code>
           </div>
         {/if}
 
@@ -119,9 +120,10 @@
       </div>
     </div>
 
-    <div class="form-label">Rclone path</div>
+    <label class="form-label" for="settings-rclone-path">Rclone path</label>
     <div class="form-control column">
       <TextField
+        id="settings-rclone-path"
         type="text"
         disabled={!settings.cloudEnabled}
         value={settings.rclonePath}
@@ -136,9 +138,10 @@
     </div>
 
     {#if settings.cloudEnabled && cloudSetupStatus?.state === 'ready' && probeOptions.length > 0}
-      <div class="form-label">Test cloud connection</div>
+      <div class="form-label" id="settings-cloud-probe">Test cloud connection</div>
       <div class="form-control column">
         <ComboBox
+          ariaLabelledby="settings-cloud-probe"
           value={selectedProbeRemoteId}
           options={probeOptions}
           on:change={(e) => onSelectProbeRemote(e.detail)}

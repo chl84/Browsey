@@ -57,15 +57,11 @@ async function invalidEncoding(fixture, base, label, observe) {
   } finally { await handle.close() }
   return { bytes: content.toString('utf8'), nameBytesHex: leaf.toString('hex'), retainedName: retained.split('/').at(-1) }
 }
-async function encodingError(ui) {
-  let message
+async function skippedNameNotice(ui) {
   await ui.browser.waitUntil(async () => {
-    const error = await ui.browser.$('.notice-error')
-    if (!await error.isExisting() || !await error.isDisplayed()) return false
-    message = await error.getText()
-    return Boolean(message)
-  }, { timeout: 180_000, interval: 100, timeoutMsg: 'Expected readable filename-encoding error notice' })
-  assert.match(message, /filename.*(?:not valid UTF-8|unsupported.*encoding)/i)
+    const text = await ui.browser.execute(() => document.body.innerText)
+    return /not shown because (?:its name is|their names are) not valid UTF-8/i.test(text)
+  }, { timeout: 180_000, interval: 100, timeoutMsg: 'Expected a notice about the item that cannot be shown' })
   const paths = await ui.browser.execute(() => [...document.querySelectorAll('[data-path]')].map(node => node.dataset.path))
   for (const raw of paths) ownedPath(ui.roots, raw)
   assert.ok(paths.every(raw => !raw.includes('\ufffd')), 'An unrepresentable name must not become a lossy actionable alias')
@@ -125,7 +121,7 @@ export async function limits(plan, fixture, ui, record) {
         const observed = await invalidEncoding(fixture, base, mode, async () => {
           if (mode === 'list') await ui.browser.keys([Key.F5])
           else { await ui.fill(await ui.browser.$('#explorer-path-input'), 'invalid'); await ui.browser.keys([Key.Enter]) }
-          await encodingError(ui)
+          await skippedNameNotice(ui)
         })
         expected.set(observed.retainedName, observed.bytes); part.nameBytesHex = observed.nameBytesHex
         // One deliberate request after the fixture is represented safely clears

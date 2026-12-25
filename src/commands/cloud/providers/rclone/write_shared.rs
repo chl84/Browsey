@@ -1,19 +1,27 @@
 use super::{
-    CloudCommandError, CloudCommandErrorCode, CloudCommandResult, CloudPath, CloudProvider,
-    RcloneCliError,
+    CloudCommandError, CloudCommandErrorCode, CloudCommandResult, CloudPath, RcloneCliError,
+    RcloneCloudProvider, RcloneReadOptions,
 };
 use std::sync::atomic::AtomicBool;
 
 pub(super) fn ensure_destination_overwrite_policy(
-    provider: &impl CloudProvider,
+    provider: &RcloneCloudProvider,
     src: &CloudPath,
     dst: &CloudPath,
     overwrite: bool,
+    cancel: Option<&AtomicBool>,
 ) -> CloudCommandResult<()> {
     if overwrite || src == dst {
         return Ok(());
     }
-    if provider.stat_path(dst)?.is_some() {
+    let options = RcloneReadOptions {
+        cancel,
+        ..Default::default()
+    };
+    if provider
+        .stat_path_with_read_options(dst, options)?
+        .is_some()
+    {
         return Err(CloudCommandError::new(
             CloudCommandErrorCode::DestinationExists,
             format!("Destination already exists: {dst}"),

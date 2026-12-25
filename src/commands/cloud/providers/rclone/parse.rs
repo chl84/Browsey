@@ -246,6 +246,16 @@ pub(super) fn parse_lsjson_stat_item(stdout: &str) -> RcloneParseResult<LsJsonIt
     })
 }
 
+pub(super) fn parse_lsjson_stat_id(stdout: &str) -> RcloneParseResult<String> {
+    let item: DriveLsJsonItem = serde_json::from_str(stdout).map_err(|e| {
+        parse_err(
+            CloudCommandErrorCode::UnknownError,
+            format!("Invalid rclone lsjson --stat output: {e}"),
+        )
+    })?;
+    Ok(item.id.unwrap_or_default())
+}
+
 pub(super) fn parse_lsjson_items_value(value: Value) -> RcloneParseResult<Vec<LsJsonItem>> {
     serde_json::from_value(value).map_err(|e| {
         parse_err(

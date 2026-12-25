@@ -7,6 +7,7 @@
   export let shortcutCaptureBusy = false
   export let shortcutCaptureError = ''
   export let onBeginShortcutCapture: (commandId: ShortcutCommandId) => void = () => {}
+  export let onCancelShortcutCapture: () => void = () => {}
 </script>
 
 {#if show}
@@ -18,19 +19,22 @@
         <div class="shortcuts-column">
           {#each column as shortcut (shortcut.commandId)}
             <div class="shortcut-item">
-              <span class="shortcut-action">{shortcut.label}</span>
+              <span class="shortcut-action" id={`shortcut-${shortcut.commandId}`}>{shortcut.label}</span>
               <button
                 type="button"
                 class="key shortcut-key"
+                id={`shortcut-${shortcut.commandId}-key`}
+                aria-labelledby={`shortcut-${shortcut.commandId} shortcut-${shortcut.commandId}-key`}
                 class:capturing={shortcutCaptureId === shortcut.commandId}
                 disabled={shortcutCaptureBusy && shortcutCaptureId !== shortcut.commandId}
                 on:click={() => onBeginShortcutCapture(shortcut.commandId)}
+                on:blur={() => { if (shortcutCaptureId === shortcut.commandId) onCancelShortcutCapture() }}
               >
                 {#if shortcutCaptureId === shortcut.commandId}
                   {#if shortcutCaptureBusy}
                     Saving...
                   {:else}
-                    Press keys
+                    Press keys (Esc cancels)
                   {/if}
                 {:else}
                   {shortcut.accelerator}
@@ -42,7 +46,7 @@
       {/each}
     </div>
     {#if shortcutCaptureError}
-      <div class="shortcuts-error">{shortcutCaptureError}</div>
+      <div class="shortcuts-error" role="alert">{shortcutCaptureError}</div>
     {/if}
   </div>
 {/if}

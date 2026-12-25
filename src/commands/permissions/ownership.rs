@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, ffi::OsString};
 
 #[cfg(not(unix))]
 use super::error::{PermissionsError, PermissionsErrorCode};
@@ -117,10 +117,15 @@ pub(super) fn set_ownership_batch(
     ))
 }
 
+/// `args` as the process got them. A start folder in there may have any name, also one that
+/// is not valid Unicode, and it is not for this function to judge.
+fn asks_for_ownership_helper(mut args: impl Iterator<Item = OsString>) -> bool {
+    args.nth(1)
+        .is_some_and(|flag| flag == OWNERSHIP_HELPER_FLAG)
+}
+
 pub fn maybe_run_ownership_helper_from_args() -> Option<i32> {
-    let mut args = std::env::args();
-    let _ = args.next();
-    if args.next().as_deref() != Some(OWNERSHIP_HELPER_FLAG) {
+    if !asks_for_ownership_helper(std::env::args_os()) {
         return None;
     }
 
@@ -139,6 +144,23 @@ pub fn maybe_run_ownership_helper_from_args() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_first_argument_selects_the_ownership_helper() {
+        use std::os::unix::ffi::OsStringExt;
+        let folder = OsString::from_vec(b"/mnt/caf\xe9".to_vec());
+        let asks = |args: &[OsString]| asks_for_ownership_helper(args.iter().cloned());
+        assert!(asks(&["browsey".into(), OWNERSHIP_HELPER_FLAG.into()]));
+        assert!(!asks(&["browsey".into(), folder.clone()]));
+        assert!(!asks(&[
+            "browsey".into(),
+            folder,
+            OWNERSHIP_HELPER_FLAG.into()
+        ]));
+        assert!(!asks(&["browsey".into()]));
+        assert!(!asks(&[]));
+    }
 
     #[test]
     fn filter_principal_names_applies_query_limit_and_dedup() {

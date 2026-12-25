@@ -24,6 +24,8 @@
 
   let overlayPointerDown = false
   const titleId = `browsey-dialog-title-${++nextDialogId}`
+  const dialog = Symbol('dialog')
+  let overlayEl: HTMLDivElement | null = null
   let modalEl: HTMLDivElement | null = null
   let countedAsOpen = false
   let restoreFocusTarget: HTMLElement | null = null
@@ -116,10 +118,10 @@
   $: {
     if (open && !countedAsOpen) {
       captureRestoreFocusTarget()
-      modalOpenState.enter()
+      modalOpenState.enter(dialog)
       countedAsOpen = true
     } else if (!open && countedAsOpen) {
-      modalOpenState.leave()
+      modalOpenState.leave(dialog)
       countedAsOpen = false
       restoreFocusAfterClose()
     }
@@ -128,7 +130,7 @@
   onDestroy(() => {
     destroyed = true
     if (!countedAsOpen) return
-    modalOpenState.leave()
+    modalOpenState.leave(dialog)
     countedAsOpen = false
     restoreFocusAfterClose()
   })
@@ -169,12 +171,20 @@
       return
     }
     if (blurTextEntryTargetOnEscape(e)) return
-    if (!closeOnEscape) return
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      e.stopPropagation()
-      onClose()
-    }
+    if (e.key !== 'Escape') return
+    // Escape ends here even when this dialog has to stay, so that no dialog below it closes instead.
+    e.preventDefault()
+    e.stopPropagation()
+    if (closeOnEscape) onClose()
+  }
+
+  // Focus falls back to the page when the focused control is disabled or removed. These keys still
+  // belong to the dialog on top.
+  const handleStrayKeydown = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' && e.key !== 'Tab') return
+    if (!open || e.defaultPrevented || !modalOpenState.isTopmost(dialog)) return
+    if (e.target instanceof Node && overlayEl?.contains(e.target)) return
+    handleKeydown(e)
   }
 
   const handleWheel = (event: WheelEvent) => {
@@ -188,8 +198,11 @@
   }
 </script>
 
+<svelte:window on:keydown={handleStrayKeydown} />
+
 {#if open}
   <div
+    bind:this={overlayEl}
     use:placeOverlay
     class={`overlay ${overlayClass}`.trim()}
     role="presentation"

@@ -12,18 +12,19 @@ fn run_query(
     mut cancelled: impl FnMut() -> bool,
 ) -> (usize, bool) {
     let query = parse_query(text).unwrap();
-    let needle = simple_name_contains_needle_lc(&query);
+    let needle = simple_name_contains_needle(&query);
     let (mut count, mut done) = (0, false);
     scan_search(
         root,
         &query,
         needle.as_deref(),
         &HashSet::new(),
+        |_| true,
         &mut cancelled,
-        |entries, finished, code, error, _| {
-            assert!(code.is_none() && error.is_none());
-            count += entries.len();
-            done |= finished;
+        |progress| {
+            assert!(progress.error_code.is_none() && progress.error.is_none());
+            count += progress.entries.len();
+            done |= progress.done;
         },
     );
     (count, done)
@@ -114,37 +115,87 @@ fn recursive_search_workloads() {
     }
 }
 
-#[test]
-fn recursive_search_rejects_unsupported_filename_encoding_without_aliasing() {
-    use std::os::unix::ffi::OsStrExt;
-    let fixture = Fixture::new("invalid-search-filename");
-    let root = fixture.entries(1, false);
-    let raw = root.join(std::ffi::OsStr::from_bytes(b"invalid-\xff"));
-    std::fs::write(&raw, b"invalid-name bytes").unwrap();
-    let query = parse_query("invalid").unwrap();
-    let mut terminal = Vec::new();
+/// Every event of a search for `text`, where the folders in `silent` do not answer.
+fn events(root: &Path, text: &str, silent: &[&str]) -> Vec<SearchProgress> {
+    let query = parse_query(text).unwrap();
+    let mut events = Vec::new();
     scan_search(
-        root,
+        root.to_path_buf(),
         &query,
-        Some("invalid"),
+        simple_name_contains_needle(&query).as_deref(),
         &HashSet::new(),
+        |folder| !silent.iter().any(|name| folder.ends_with(name)),
         || false,
-        |entries, done, code, error, _| {
-            assert!(entries.iter().all(|entry| !entry.path.contains('\u{fffd}')));
-            if done {
-                terminal.push((code, error));
-            }
-        },
+        |progress| events.push(progress),
     );
-    assert_eq!(terminal.len(), 1);
+    let (last, earlier) = events.split_last().expect("a final event");
+    assert!(last.done && earlier.iter().all(|event| !event.done));
+    events
+}
+
+fn names(events: &[SearchProgress]) -> Vec<&str> {
+    let mut names: Vec<_> = events
+        .iter()
+        .flat_map(|event| &event.entries)
+        .map(|entry| entry.name.as_str())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn matches_found_before_an_unrepresentable_name_are_delivered() {
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = Fixture::new("mixed-encoding-search");
+    let root = fixture.entries(1, false);
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let raw = nested.join(std::ffi::OsStr::from_bytes(b"needle-\xff"));
+    std::fs::write(&raw, b"unrepresentable").unwrap();
+    // The name a lossy conversion would produce belongs to another file.
+    std::fs::write(nested.join("needle-\u{fffd}"), b"other").unwrap();
+    std::fs::create_dir(root.join(std::ffi::OsStr::from_bytes(b"r\xe6v"))).unwrap();
+
+    let events = events(&root, "needle", &[]);
     assert_eq!(
-        terminal[0].0.as_deref(),
-        Some("unsupported_filename_encoding")
+        names(&events),
+        ["item-000000-needle.txt", "needle-\u{fffd}"]
     );
-    assert!(terminal[0]
-        .1
-        .as_deref()
-        .unwrap()
-        .contains("filename is not valid UTF-8"));
-    assert_eq!(std::fs::read(raw).unwrap(), b"invalid-name bytes");
+    let last = events.last().unwrap();
+    assert!(last.error.is_none());
+    let payload = serde_json::to_value(last).unwrap();
+    assert_eq!(payload["unrepresentableNames"], 2);
+    assert_eq!(std::fs::read(raw).unwrap(), b"unrepresentable");
+}
+
+#[test]
+fn a_mount_that_does_not_answer_is_named_and_the_rest_is_searched() {
+    let fixture = Fixture::new("silent-mount-search");
+    let root = fixture.entries(1, false);
+    for (folder, file) in [("needle-nas", "needle-remote"), ("other", "needle-local")] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join(file), b"x").unwrap();
+    }
+
+    let complete = events(&root, "needle", &[]);
+    assert_eq!(names(&complete).len(), 4);
+    assert!(complete.last().unwrap().error.is_none());
+
+    let events = events(&root, "needle", &["needle-nas"]);
+    assert_eq!(
+        names(&events),
+        ["item-000000-needle.txt", "needle-local", "needle-nas"]
+    );
+    let last = events.last().unwrap();
+    assert_eq!(last.error_code.as_deref(), Some("timeout"));
+    assert!(last.error.as_deref().unwrap().contains("needle-nas"));
+}
+
+#[test]
+fn a_final_event_leaves_out_what_there_is_nothing_to_say_about() {
+    let fixture = Fixture::new("search-payload");
+    let events = events(&fixture.entries(1, false), "needle", &[]);
+    let payload = serde_json::to_value(events.last().unwrap()).unwrap();
+    assert!(payload.get("unrepresentableNames").is_none());
+    assert!(payload.get("error_code").is_none());
 }

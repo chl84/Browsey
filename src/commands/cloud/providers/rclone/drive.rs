@@ -2,11 +2,15 @@
 //! ID mutations/metadata use the Drive API, sharing a lazy pooled HTTP client.
 //! Authentication remains owned by rclone, including refresh/encrypted configs.
 use super::*;
-use reqwest::{blocking::Client, Method};
+use reqwest::{
+    blocking::{Client, RequestBuilder, Response},
+    Method, StatusCode,
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     ffi::OsString,
+    io::Read,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -27,6 +31,35 @@ thread_local! { static API_BASE: std::cell::RefCell<Option<String>> = const { st
 mod tests;
 
 const FIELDS: &str = "id,name,mimeType,size,modifiedTime,parents,trashed,shortcutDetails";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
+const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
+/// Lists native documents under their own type instead of as Office files, and also
+/// those without an export format, which rclone otherwise leaves out without a word.
+const NATIVE_DOCUMENT_ARGS: &[&str] = &["--drive-show-all-gdocs", "--drive-skip-gdocs=false"];
+#[cfg(not(test))]
+const RATE_LIMIT_BACKOFFS_MS: [u64; 3] = [500, 1000, 2000];
+#[cfg(test)]
+const RATE_LIMIT_BACKOFFS_MS: [u64; 3] = [5, 10, 20];
+
+/// What rclone is about to do with every item in a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveTreeUse {
+    Copy,
+    /// Google moves native documents as they are.
+    MoveWithinDrive,
+    MoveOutOfDrive,
+}
+
+/// How an object leaves its place in Drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DriveRemoval {
+    Trash,
+    /// Refuses a folder that still holds something. There is no permanent variant:
+    /// deleting a folder also erases everything the user has trashed from it.
+    TrashEmptyFolder,
+    Permanent,
+}
 
 fn error(code: CloudCommandErrorCode, message: &str) -> CloudCommandError {
     CloudCommandError::new(code, message)
@@ -40,6 +73,69 @@ fn cancelled(cancel: Option<&AtomicBool>) -> CloudCommandResult<()> {
     } else {
         Ok(())
     }
+}
+fn pause(duration: Duration, cancel: Option<&AtomicBool>) -> CloudCommandResult<()> {
+    let until = std::time::Instant::now() + duration;
+    loop {
+        cancelled(cancel)?;
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+/// Drive answers 403 both for missing rights and for requests that come too fast.
+/// Only the reason in the body tells them apart.
+pub(super) fn is_rate_limit_refusal(status: StatusCode, body: &[u8]) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && serde_json::from_slice::<Value>(body).is_ok_and(|body| {
+                body["error"]["errors"].as_array().is_some_and(|errors| {
+                    errors.iter().any(|error| {
+                        matches!(
+                            error["reason"].as_str(),
+                            Some("rateLimitExceeded" | "userRateLimitExceeded")
+                        )
+                    })
+                })
+            }))
+}
+fn http() -> CloudCommandResult<&'static Client> {
+    HTTP.get_or_init(|| {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|_| "Cannot initialize Google Drive HTTP client".to_owned())
+    })
+    .as_ref()
+    .map_err(|s| error(CloudCommandErrorCode::TaskFailed, s))
+}
+fn refused(code: CloudCommandErrorCode, message: &str) -> CloudCommandError {
+    if code == CloudCommandErrorCode::RateLimited {
+        return error(
+            code,
+            "Google Drive is limiting requests right now; wait a moment and try again",
+        );
+    }
+    error(code, message)
+}
+fn api_url(id: Option<&str>) -> CloudCommandResult<url::Url> {
+    let base = "https://www.googleapis.com/drive/v3/files".to_owned();
+    #[cfg(test)]
+    let base = API_BASE.with(|v| v.borrow().clone()).unwrap_or(base);
+    let url = match id {
+        Some(id) => format!("{base}/{id}"),
+        None => base,
+    };
+    url::Url::parse(&url).map_err(|_| {
+        error(
+            CloudCommandErrorCode::TaskFailed,
+            "Cannot construct Google Drive API URL",
+        )
+    })
 }
 pub(crate) fn reset_auth() {
     if let Some(cache) = AUTH.get() {
@@ -203,6 +299,59 @@ impl RcloneCloudProvider {
             .map(|auth| Zeroizing::new(auth.token.to_string()))
     }
 
+    /// Sends a request and returns the answer, whatever its status. Drive did nothing
+    /// for a request that came too fast, so that one is repeated after a pause. A
+    /// request without an answer is not: it may have been carried out.
+    fn drive_send(
+        &self,
+        request: impl Fn(&Client) -> RequestBuilder,
+        unanswered: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> CloudCommandResult<Result<Response, CloudCommandErrorCode>> {
+        let http = http()?;
+        let mut backoffs = RATE_LIMIT_BACKOFFS_MS.into_iter();
+        loop {
+            cancelled(cancel)?;
+            let response = request(http).send().map_err(|e| {
+                error(
+                    if e.is_timeout() {
+                        CloudCommandErrorCode::Timeout
+                    } else {
+                        CloudCommandErrorCode::NetworkError
+                    },
+                    unanswered,
+                )
+            })?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(Ok(response));
+            }
+            let mut body = Vec::new();
+            let _ = response.take(64 * 1024).read_to_end(&mut body);
+            if is_rate_limit_refusal(status, &body) {
+                let Some(backoff_ms) = backoffs.next() else {
+                    return Ok(Err(CloudCommandErrorCode::RateLimited));
+                };
+                tracing::debug!(
+                    http_status = status.as_u16(),
+                    backoff_ms,
+                    "Google Drive is limiting requests; trying again"
+                );
+                pause(Duration::from_millis(backoff_ms), cancel)?;
+                continue;
+            }
+            return Ok(Err(match status {
+                StatusCode::UNAUTHORIZED => {
+                    reset_auth();
+                    CloudCommandErrorCode::AuthRequired
+                }
+                StatusCode::FORBIDDEN => CloudCommandErrorCode::PermissionDenied,
+                StatusCode::NOT_FOUND => CloudCommandErrorCode::NotFound,
+                _ => CloudCommandErrorCode::TaskFailed,
+            }));
+        }
+    }
+
     fn drive_request(
         &self,
         path: &CloudPath,
@@ -215,70 +364,36 @@ impl RcloneCloudProvider {
         cancelled(cancel)?;
         self.is_drive_remote(path)?;
         let auth = self.drive_auth(path, cancel)?;
-        let http = HTTP
-            .get_or_init(|| {
-                Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .map_err(|_| "Cannot initialize Google Drive HTTP client".to_owned())
-            })
-            .as_ref()
-            .map_err(|s| error(CloudCommandErrorCode::TaskFailed, s))?;
-        #[cfg(test)]
-        let base = API_BASE
-            .with(|v| v.borrow().clone())
-            .unwrap_or_else(|| "https://www.googleapis.com/drive/v3/files".into());
-        #[cfg(not(test))]
-        let base = "https://www.googleapis.com/drive/v3/files";
-        let mut url = url::Url::parse(&format!("{base}/{id}")).map_err(|_| {
-            error(
-                CloudCommandErrorCode::TaskFailed,
-                "Cannot construct Google Drive API URL",
-            )
-        })?;
+        let mut url = api_url(Some(id))?;
         url.query_pairs_mut()
             .extend_pairs([("supportsAllDrives", "true"), ("fields", FIELDS)])
             .extend_pairs(query.iter().map(|(key, value)| (*key, value.as_str())));
-        let mut request = http
-            .request(method.clone(), url)
-            .bearer_auth(auth.token.as_str());
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request.send().map_err(|e| {
-            error(
-                if e.is_timeout() {
-                    CloudCommandErrorCode::Timeout
-                } else {
-                    CloudCommandErrorCode::NetworkError
-                },
-                if method == Method::GET {
-                    "Google Drive metadata request failed"
-                } else {
-                    "Google Drive change could not be confirmed; refresh before retrying"
-                },
-            )
-        })?;
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND && method == Method::GET {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            let code = match status.as_u16() {
-                401 => {
-                    reset_auth();
-                    CloudCommandErrorCode::AuthRequired
+        let response = self.drive_send(
+            |http| {
+                let request = http
+                    .request(method.clone(), url.clone())
+                    .bearer_auth(auth.token.as_str());
+                match &body {
+                    Some(body) => request.json(body),
+                    None => request,
                 }
-                403 => CloudCommandErrorCode::PermissionDenied,
-                404 => CloudCommandErrorCode::NotFound,
-                429 => CloudCommandErrorCode::RateLimited,
-                _ => CloudCommandErrorCode::TaskFailed,
-            };
-            return Err(error(code, "Google Drive refused the selected-object operation; refresh or check account permissions before retrying"));
-        }
-        if status == reqwest::StatusCode::NO_CONTENT {
+            },
+            if method == Method::GET {
+                "Google Drive metadata request failed"
+            } else {
+                "Google Drive change could not be confirmed; refresh before retrying"
+            },
+            cancel,
+        )?;
+        let response = match response {
+            Ok(response) => response,
+            Err(CloudCommandErrorCode::NotFound) if method == Method::GET => return Ok(None),
+            Err(code) => return Err(refused(
+                code,
+                "Google Drive refused the selected-object operation; refresh or check account permissions before retrying",
+            )),
+        };
+        if response.status() == StatusCode::NO_CONTENT {
             return Ok(Some(Value::Null));
         }
         response.json().map(Some).map_err(|_| {
@@ -308,31 +423,7 @@ impl RcloneCloudProvider {
             ));
         }
         let auth = self.drive_auth(path, cancel)?;
-        let http = HTTP
-            .get_or_init(|| {
-                Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .map_err(|_| "Cannot initialize Google Drive HTTP client".to_owned())
-            })
-            .as_ref()
-            .map_err(|s| error(CloudCommandErrorCode::TaskFailed, s))?;
-        #[cfg(test)]
-        let base_owned = API_BASE
-            .with(|v| v.borrow().clone())
-            .unwrap_or_else(|| "https://www.googleapis.com/drive/v3/files".into());
-        #[cfg(test)]
-        let base = base_owned.as_str();
-        #[cfg(not(test))]
-        let base = "https://www.googleapis.com/drive/v3/files";
-        let mut url = url::Url::parse(base).map_err(|_| {
-            error(
-                CloudCommandErrorCode::TaskFailed,
-                "Cannot construct Google Drive API URL",
-            )
-        })?;
+        let mut url = api_url(None)?;
         url.query_pairs_mut().extend_pairs([
             ("q", format!("'{id}' in parents and trashed = false")),
             ("pageSize", "1".to_owned()),
@@ -340,37 +431,18 @@ impl RcloneCloudProvider {
             ("supportsAllDrives", "true".to_owned()),
             ("fields", "files(id)".to_owned()),
         ]);
-        let response = http
-            .request(Method::GET, url)
-            .bearer_auth(auth.token.as_str())
-            .send()
-            .map_err(|e| {
-                error(
-                    if e.is_timeout() {
-                        CloudCommandErrorCode::Timeout
-                    } else {
-                        CloudCommandErrorCode::NetworkError
-                    },
-                    "Google Drive metadata request failed",
+        let response = self
+            .drive_send(
+                |http| http.get(url.clone()).bearer_auth(auth.token.as_str()),
+                "Google Drive metadata request failed",
+                cancel,
+            )?
+            .map_err(|code| {
+                refused(
+                    code,
+                    "Google Drive refused folder emptiness verification; refresh before retrying",
                 )
             })?;
-        let status = response.status();
-        if !status.is_success() {
-            let code = match status.as_u16() {
-                401 => {
-                    reset_auth();
-                    CloudCommandErrorCode::AuthRequired
-                }
-                403 => CloudCommandErrorCode::PermissionDenied,
-                404 => CloudCommandErrorCode::NotFound,
-                429 => CloudCommandErrorCode::RateLimited,
-                _ => CloudCommandErrorCode::TaskFailed,
-            };
-            return Err(error(
-                code,
-                "Google Drive refused folder emptiness verification; refresh before retrying",
-            ));
-        }
         let body: Value = response.json().map_err(|_| {
             error(
                 CloudCommandErrorCode::TaskFailed,
@@ -451,7 +523,7 @@ impl RcloneCloudProvider {
             metadata["mimeType"] = target_metadata["mimeType"].clone();
             metadata["size"] = target_metadata["size"].clone();
         }
-        let dir = metadata["mimeType"] == "application/vnd.google-apps.folder";
+        let dir = metadata["mimeType"] == FOLDER_MIME;
         Ok(Some(CloudEntry {
             name: path
                 .leaf_name()
@@ -482,8 +554,7 @@ impl RcloneCloudProvider {
     pub(super) fn drive_delete(
         &self,
         path: &CloudPath,
-        trash: bool,
-        empty_only: bool,
+        removal: DriveRemoval,
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()> {
         if self.drive_metadata(path, cancel)?.is_none() {
@@ -498,20 +569,21 @@ impl RcloneCloudProvider {
                 "Missing Google Drive object identity",
             )
         })?;
-        if empty_only && self.drive_has_non_trashed_children(path, id, cancel)? {
+        if removal == DriveRemoval::TrashEmptyFolder
+            && self.drive_has_non_trashed_children(path, id, cancel)?
+        {
             return Err(error(
                 CloudCommandErrorCode::DestinationExists,
                 "Google Drive folder is not empty",
             ));
         }
-        self.drive_request(
-            path,
-            id,
-            if trash { Method::PATCH } else { Method::DELETE },
-            trash.then(|| json!({"trashed": true})),
-            &[],
-            cancel,
-        )?;
+        let (method, body) = match removal {
+            DriveRemoval::Trash | DriveRemoval::TrashEmptyFolder => {
+                (Method::PATCH, Some(json!({"trashed": true})))
+            }
+            DriveRemoval::Permanent => (Method::DELETE, None),
+        };
+        self.drive_request(path, id, method, body, &[], cancel)?;
         Ok(())
     }
 
@@ -571,6 +643,10 @@ impl RcloneCloudProvider {
         refuse_replace: bool,
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()> {
+        if refuse_replace {
+            // copyid never looks at the destination and would replace it.
+            super::write::ensure_new_local_destination(dest)?;
+        }
         let id = path.drive_target_id().ok_or_else(|| {
             error(
                 CloudCommandErrorCode::InvalidPath,
@@ -609,7 +685,20 @@ impl RcloneCloudProvider {
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()> {
         cancelled(cancel)?;
-        let src = if self.is_drive_remote(src)? {
+        let from_drive = self.is_drive_remote(src)?;
+        let to_drive = self.is_drive_remote(dst)?;
+        let kinds = [
+            self.resolve_provider_kind_for_write_policy(src.remote())?,
+            self.resolve_provider_kind_for_write_policy(dst.remote())?,
+        ];
+        let trash = |spec: RcloneCommandSpec| {
+            if moving {
+                super::write::keep_removed_in_trash(spec, &kinds)
+            } else {
+                spec
+            }
+        };
+        let src = if from_drive {
             self.resolve_drive_path(src, false, cancel)?
                 .ok_or_else(|| {
                     error(
@@ -620,7 +709,7 @@ impl RcloneCloudProvider {
         } else {
             src.clone()
         };
-        let dst = if self.is_drive_remote(dst)? {
+        let dst = if to_drive {
             self.resolve_drive_path(dst, true, cancel)?.ok_or_else(|| {
                 error(
                     CloudCommandErrorCode::NotFound,
@@ -652,6 +741,10 @@ impl RcloneCloudProvider {
                 "Cloud source no longer exists",
             )
         })?;
+        let leaves_drive = moving && src.is_drive_address() && !to_drive;
+        if leaves_drive && source.kind == CloudEntryKind::File {
+            self.ensure_movable_out_of_drive(&src, cancel)?;
+        }
         let target = self.stat_path(&dst)?;
         if dst.drive_id().is_some() && target.is_none() {
             return Err(error(
@@ -688,23 +781,21 @@ impl RcloneCloudProvider {
                 // another object instead of replacing the selected destination.
                 // The standard engine is safe only with uniquely verified names.
                 self.ensure_drive_file_destination_unambiguous(&src, cancel)?;
+                let spec = RcloneCommandSpec::new(if moving {
+                    RcloneSubcommand::MoveTo
+                } else {
+                    RcloneSubcommand::CopyTo
+                })
+                .arg(src.drive_destination_spec())
+                .arg(if dst.is_drive_address() {
+                    dst.drive_destination_spec()
+                } else {
+                    dst.to_rclone_remote_spec()
+                })
+                .arg("--drive-server-side-across-configs")
+                .arg("--ignore-times");
                 self.cli
-                    .run_capture_text_with_cancel(
-                        RcloneCommandSpec::new(if moving {
-                            RcloneSubcommand::MoveTo
-                        } else {
-                            RcloneSubcommand::CopyTo
-                        })
-                        .arg(src.drive_destination_spec())
-                        .arg(if dst.is_drive_address() {
-                            dst.drive_destination_spec()
-                        } else {
-                            dst.to_rclone_remote_spec()
-                        })
-                        .arg("--drive-server-side-across-configs")
-                        .arg("--ignore-times"),
-                        cancel,
-                    )
+                    .run_capture_text_with_cancel(trash(spec), cancel)
                     .map_err(|e| super::error::map_rclone_error_for_paths(&[&src, &dst], e))?;
                 return Ok(());
             }
@@ -746,7 +837,7 @@ impl RcloneCloudProvider {
                 // server-side rename. Override this flag, including its env default.
                 spec = spec.arg("--error-on-no-transfer=false");
             }
-            spec = spec
+            spec = trash(spec)
                 .arg("--")
                 .arg(if moving { "moveid" } else { "copyid" })
                 .arg(format!("{}:", src.remote()))
@@ -761,7 +852,22 @@ impl RcloneCloudProvider {
         // recursive metadata pass detects duplicate descendants before writes;
         // rclone's name-based bulk engine cannot safely represent those trees.
         let src_spec = if src.is_drive_address() {
-            self.ensure_drive_tree_unambiguous(&src, cancel)?;
+            self.verify_drive_tree(
+                &src,
+                match (moving, leaves_drive) {
+                    (false, _) => DriveTreeUse::Copy,
+                    (true, false) => DriveTreeUse::MoveWithinDrive,
+                    (true, true) => DriveTreeUse::MoveOutOfDrive,
+                },
+                cancel,
+            )?;
+            if !overwrite && self.stat_path(&dst)?.is_some() {
+                // Reading a large tree takes a while; the name may be taken by now.
+                return Err(error(
+                    CloudCommandErrorCode::DestinationExists,
+                    "A file or folder with the same name already exists",
+                ));
+            }
             let (fs, rel) = src.drive_directory_spec();
             format!("{fs}{rel}")
         } else {
@@ -790,29 +896,39 @@ impl RcloneCloudProvider {
         .arg(src_spec)
         .arg(&dst_spec)
         .arg("--drive-server-side-across-configs");
-        if source.kind == CloudEntryKind::Dir {
+        let directory = source.kind == CloudEntryKind::Dir;
+        if directory {
             spec = spec.arg("--create-empty-src-dirs");
-        }
-        if moving {
-            spec = spec.arg("--delete-empty-src-dirs");
+            if moving {
+                spec = spec.arg("--delete-empty-src-dirs");
+            }
         }
         if overwrite {
             spec = spec.arg("--ignore-times");
         } else {
             spec = spec.arg("--immutable").arg("--checksum");
+            if !directory {
+                spec = spec.arg("--ignore-existing").arg("--error-on-no-transfer");
+            } else if moving {
+                // Never remove a source file whose place was taken in the meantime.
+                spec = spec.arg("--ignore-existing");
+            }
         }
-        self.cli
-            .run_capture_text_with_cancel(spec, cancel)
+        let output = self
+            .cli
+            .run_capture_text_with_cancel(trash(spec), cancel)
             .map_err(|e| super::error::map_rclone_error_for_paths(&[&src, &dst], e))?;
-        if source.kind == CloudEntryKind::Dir {
+        if directory {
+            super::write::ensure_nothing_left_out(&output, moving)?;
             self.cli
                 .run_capture_text_with_cancel(
                     RcloneCommandSpec::new(RcloneSubcommand::Mkdir).arg(dst_spec),
                     cancel,
                 )
                 .map_err(|e| super::error::map_rclone_error_for_paths(&[&src, &dst], e))?;
-            if moving && src.is_drive_address() {
-                self.drive_delete(&src, false, true, cancel)?;
+            if moving {
+                self.remove_moved_source(&src, true, cancel)
+                    .map_err(|e| super::write::moved_source_left(&src, &dst, e))?;
             }
         }
         Ok(())
@@ -867,24 +983,116 @@ impl RcloneCloudProvider {
         path: &CloudPath,
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()> {
-        self.is_drive_remote(path)?;
+        self.verify_drive_tree(path, DriveTreeUse::Copy, cancel)
+    }
+
+    pub(super) fn ensure_movable_out_of_drive_impl(
+        &self,
+        path: &CloudPath,
+        cancel: Option<&AtomicBool>,
+    ) -> CloudCommandResult<()> {
+        if !self.is_drive_remote(path)? {
+            return Ok(());
+        }
+        let missing = || {
+            error(
+                CloudCommandErrorCode::NotFound,
+                "Google Drive source no longer exists",
+            )
+        };
+        let path = self
+            .resolve_drive_path(path, false, cancel)?
+            .ok_or_else(missing)?;
+        if path.drive_id().is_some_and(|id| id.contains(':')) {
+            // Moving a shortcut removes the shortcut, never what it points to.
+            return Ok(());
+        }
+        let mime = match self.drive_metadata(&path, cancel) {
+            // Without an OAuth token only rclone can tell.
+            Err(e) if e.code() == CloudCommandErrorCode::Unsupported => {
+                self.listed_drive_mime(&path, cancel)?
+            }
+            metadata => metadata?.map(|m| m["mimeType"].as_str().unwrap_or_default().to_owned()),
+        }
+        .ok_or_else(missing)?;
+        if mime == FOLDER_MIME {
+            return self.verify_drive_tree(&path, DriveTreeUse::MoveOutOfDrive, cancel);
+        }
+        if mime.starts_with(NATIVE_MIME_PREFIX) && mime != SHORTCUT_MIME {
+            let name = path
+                .leaf_name()
+                .map_err(crate::commands::cloud::map_cloud_path_error)?;
+            return Err(error(
+                CloudCommandErrorCode::Unsupported,
+                &format!("\"{name}\" is a Google document. Outside Google Drive it can only be an exported copy, without its history, comments and sharing. Copy it instead; the original then stays in Google Drive."),
+            ));
+        }
+        Ok(())
+    }
+
+    fn listed_drive_mime(
+        &self,
+        path: &CloudPath,
+        cancel: Option<&AtomicBool>,
+    ) -> CloudCommandResult<Option<String>> {
+        let parent = path.parent_dir_path().ok_or_else(|| {
+            error(
+                CloudCommandErrorCode::InvalidPath,
+                "Missing Google Drive parent folder",
+            )
+        })?;
+        let entries = self.drive_lsjson(&parent, NATIVE_DOCUMENT_ARGS, cancel)?;
+        let entry = entries.iter().find(|entry| {
+            entry["ID"]
+                .as_str()
+                .is_some_and(|id| Some(id.replace('\t', ":").as_str()) == path.drive_id())
+        });
+        Ok(entry.map(|entry| {
+            if entry["IsDir"] == true {
+                FOLDER_MIME.to_owned()
+            } else {
+                entry["MimeType"].as_str().unwrap_or_default().to_owned()
+            }
+        }))
+    }
+
+    fn drive_lsjson(
+        &self,
+        path: &CloudPath,
+        args: &[&str],
+        cancel: Option<&AtomicBool>,
+    ) -> CloudCommandResult<Vec<Value>> {
         let (fs, rel) = path.drive_directory_spec();
+        let spec = args.iter().fold(
+            RcloneCommandSpec::new(RcloneSubcommand::LsJson).arg(format!("{fs}{rel}")),
+            |spec, arg| spec.arg(*arg),
+        );
         let output = self
             .cli
-            .run_capture_text_with_cancel(
-                RcloneCommandSpec::new(RcloneSubcommand::LsJson)
-                    .arg(format!("{fs}{rel}"))
-                    .arg("--recursive")
-                    .arg("--fast-list"),
-                cancel,
-            )
+            .run_capture_text_with_cancel(spec, cancel)
             .map_err(|e| super::error::map_rclone_error_for_remote(path.remote(), e))?;
-        let entries: Vec<Value> = serde_json::from_str(&output.stdout).map_err(|_| {
+        serde_json::from_str(&output.stdout).map_err(|_| {
             error(
                 CloudCommandErrorCode::TaskFailed,
                 "Cannot verify Google Drive directory tree",
             )
-        })?;
+        })
+    }
+
+    /// Refuses a folder that rclone cannot transfer file by file without losing or
+    /// moving something the user did not choose.
+    fn verify_drive_tree(
+        &self,
+        path: &CloudPath,
+        usage: DriveTreeUse,
+        cancel: Option<&AtomicBool>,
+    ) -> CloudCommandResult<()> {
+        self.is_drive_remote(path)?;
+        let mut args = vec!["--recursive", "--fast-list"];
+        if usage == DriveTreeUse::MoveOutOfDrive {
+            args.extend(NATIVE_DOCUMENT_ARGS);
+        }
+        let entries = self.drive_lsjson(path, &args, cancel)?;
         let mut paths = std::collections::HashSet::with_capacity(entries.len());
         for entry in &entries {
             let Some(name) = entry.get("Path").and_then(Value::as_str) else {
@@ -893,7 +1101,27 @@ impl RcloneCloudProvider {
                     "Invalid Google Drive tree metadata",
                 ));
             };
-            if !paths.insert(name) {
+            // rclone reports a shortcut as "target<TAB>shortcut".
+            let shortcut = entry["ID"].as_str().is_some_and(|id| id.contains('\t'));
+            if usage != DriveTreeUse::Copy && shortcut && entry["IsDir"] == true {
+                return Err(error(
+                    CloudCommandErrorCode::Unsupported,
+                    &format!("\"{name}\" is a shortcut to another folder. Moving would take the files out of that folder as well. Copy the folder instead, or remove the shortcut first."),
+                ));
+            }
+            if usage == DriveTreeUse::MoveOutOfDrive
+                && !shortcut
+                && entry["MimeType"]
+                    .as_str()
+                    .is_some_and(|mime| mime.starts_with(NATIVE_MIME_PREFIX))
+            {
+                return Err(error(
+                    CloudCommandErrorCode::Unsupported,
+                    &format!("The folder contains the Google document \"{name}\". Outside Google Drive it can only be an exported copy, without its history, comments and sharing. Copy the folder instead; the originals then stay in Google Drive."),
+                ));
+            }
+            // rclone also takes names for the same that only store their accents differently.
+            if !paths.insert(crate::commands::search::composed(name)) {
                 return Err(error(CloudCommandErrorCode::Unsupported,
                 "This Google Drive tree contains identical names; select the individual objects and copy them with unique destination names"));
             }
