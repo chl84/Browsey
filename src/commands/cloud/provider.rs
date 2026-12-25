@@ -30,6 +30,8 @@ pub(crate) trait CloudProvider: Send + Sync {
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()>;
 
+    /// `prechecked` is what the caller believes about the destination, from a listing
+    /// that may be old. An implementation looks again before it writes.
     fn move_entry(
         &self,
         src: &CloudPath,
@@ -39,6 +41,7 @@ pub(crate) trait CloudProvider: Send + Sync {
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()>;
 
+    /// See `move_entry` for `prechecked`.
     fn copy_entry(
         &self,
         src: &CloudPath,

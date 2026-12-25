@@ -25,42 +25,28 @@ const SIZE_BUCKETS: Array<[number, string]> = [
 
 const sizeLabelRank = new Map<string, number>(SIZE_BUCKETS.map(([limit, label]) => [label, limit]))
 
-const parseLocalDateTime = (value: string): Date | null => {
-  const match = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/)
+// Days are counted in UTC, where all of them are equally long.
+const calendarDay = (year: number, month: number, day: number) => Date.UTC(year, month, day) / MS_PER_DAY
+
+const parseCalendarDay = (value: string): number | null => {
+  const match = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T]([01]\d|2[0-3]):[0-5]\d$/)
   if (!match) return null
 
-  const year = Number(match[1])
-  const month = Number(match[2]) - 1
-  const day = Number(match[3])
-  const hour = Number(match[4])
-  const minute = Number(match[5])
-
-  const date = new Date(year, month, day, hour, minute, 0, 0)
-  if (Number.isNaN(date.getTime())) return null
-
+  const day = calendarDay(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
   // Reject overflows that Date normalizes (e.g. month 13 -> next year).
-  if (
-    date.getFullYear() !== year ||
-    date.getMonth() !== month ||
-    date.getDate() !== day ||
-    date.getHours() !== hour ||
-    date.getMinutes() !== minute
-  ) {
-    return null
-  }
-  return date
+  const normalized = new Date(day * MS_PER_DAY).toISOString().slice(0, 10)
+  return normalized === `${match[1]}-${match[2]}-${match[3]}` ? day : null
 }
 
-const naiveEpochMs = (date: Date): number =>
-  Date.UTC(
-    date.getFullYear(),
-    date.getMonth(),
-    date.getDate(),
-    date.getHours(),
-    date.getMinutes(),
-    date.getSeconds(),
-    date.getMilliseconds(),
-  )
+const daysSince = (day: number) => {
+  const now = new Date()
+  return calendarDay(now.getFullYear(), now.getMonth(), now.getDate()) - day
+}
+
+const agoBucket = (count: number, unit: string, daysPerUnit: number): RankedBucket => ({
+  label: count === 1 ? `1 ${unit} ago` : `${count} ${unit}s ago`,
+  rank: count * daysPerUnit,
+})
 
 const modifiedRankFromLabel = (label: string): number => {
   if (label === 'Today') return 0
@@ -89,24 +75,17 @@ export const typeLabel = (entry: Entry): string => {
 }
 
 export const modifiedBucket = (modified?: string | null): RankedBucket | null => {
-  if (!modified) return null
-  const date = parseLocalDateTime(modified)
-  if (!date) return null
-  const now = new Date()
-  const diffDays = Math.floor((naiveEpochMs(now) - naiveEpochMs(date)) / MS_PER_DAY)
-  if (diffDays <= 0) return { label: 'Today', rank: 0 }
-  if (diffDays === 1) return { label: 'Yesterday', rank: 1 }
-  if (diffDays < 7) return { label: `${diffDays} days ago`, rank: diffDays }
-  if (diffDays < 30) {
-    const weeks = Math.floor((diffDays + 6) / 7)
-    return { label: weeks === 1 ? '1 week ago' : `${weeks} weeks ago`, rank: weeks * 7 }
-  }
-  if (diffDays < 365) {
-    const months = Math.floor((diffDays + 29) / 30)
-    return { label: months === 1 ? '1 month ago' : `${months} months ago`, rank: months * 30 }
-  }
-  const years = Math.floor((diffDays + 364) / 365)
-  return { label: years === 1 ? '1 year ago' : `${years} years ago`, rank: years * 365 }
+  const day = modified ? parseCalendarDay(modified) : null
+  if (day === null) return null
+  const days = daysSince(day)
+  if (days <= 0) return { label: 'Today', rank: 0 }
+  if (days === 1) return { label: 'Yesterday', rank: 1 }
+  // Rounded down, so that a group never makes its files look older than they are.
+  if (days < 7) return agoBucket(days, 'day', 1)
+  if (days < 30) return agoBucket(Math.floor(days / 7), 'week', 7)
+  // The last days before a year would otherwise count as a twelfth month.
+  if (days < 365) return agoBucket(Math.min(11, Math.floor(days / 30)), 'month', 30)
+  return agoBucket(Math.floor(days / 365), 'year', 365)
 }
 
 export const modifiedFilterRank = (id: string): number => {

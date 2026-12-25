@@ -37,24 +37,6 @@ fn embedded_undo_error(error: &std::io::Error) -> Option<UndoError> {
     None
 }
 
-#[cfg(test)]
-fn map_delete_nofollow_error(path: &Path, error: std::io::Error) -> UndoError {
-    if let Some(undo_error) = embedded_undo_error(&error) {
-        return undo_error;
-    }
-    match error.kind() {
-        ErrorKind::InvalidInput => UndoError::invalid_input(error.to_string()),
-        ErrorKind::NotFound => {
-            UndoError::not_found(format!("Failed to delete {}: {error}", path.display()))
-        }
-        ErrorKind::PermissionDenied => {
-            UndoError::permission_denied(format!("Failed to delete {}: {error}", path.display()))
-        }
-        ErrorKind::Unsupported => UndoError::unsupported_operation(error.to_string()),
-        _ => UndoError::from_io_error(format!("Failed to delete {}", path.display()), error),
-    }
-}
-
 fn map_rename_nofollow_error(src: &Path, dst: &Path, error: std::io::Error) -> UndoError {
     if let Some(undo_error) = embedded_undo_error(&error) {
         return undo_error;
@@ -111,7 +93,7 @@ fn parent_fd_and_name(path: &Path) -> Result<(OwnedFd, CString), std::io::Error>
 }
 
 #[cfg(all(unix, target_os = "linux"))]
-fn fstatat_nofollow(parent_fd: libc::c_int, name: &CString) -> Result<libc::stat, std::io::Error> {
+fn fstatat_nofollow(parent_fd: libc::c_int, name: &CStr) -> Result<libc::stat, std::io::Error> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     let rc = unsafe {
         libc::fstatat(
@@ -128,15 +110,63 @@ fn fstatat_nofollow(parent_fd: libc::c_int, name: &CString) -> Result<libc::stat
     }
 }
 
+/// One name in an open folder. Checks and changes through it act on the same
+/// place, even when a folder above it is renamed or replaced meanwhile.
 #[cfg(all(unix, target_os = "linux"))]
-fn rename_noreplace_unsupported_error(code: Option<i32>) -> std::io::Error {
-    let detail = code
-        .map(|raw| format!(" (os error {raw})"))
-        .unwrap_or_default();
-    std::io::Error::new(
-        ErrorKind::Unsupported,
-        format!("RENAME_NOREPLACE is unavailable{detail}"),
-    )
+struct EntryAt {
+    parent: OwnedFd,
+    name: CString,
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+impl EntryAt {
+    fn open(path: &Path) -> Result<Self, std::io::Error> {
+        let (parent, name) = parent_fd_and_name(path)?;
+        Ok(Self { parent, name })
+    }
+
+    fn stat(&self) -> Result<libc::stat, std::io::Error> {
+        fstatat_nofollow(self.parent.as_raw_fd(), &self.name)
+    }
+
+    fn exists(&self) -> Result<bool, std::io::Error> {
+        match self.stat() {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn unlink(&self) -> Result<(), std::io::Error> {
+        unlinkat_nofollow(self.parent.as_raw_fd(), &self.name, 0)
+    }
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn fstat(fd: &OwnedFd) -> Result<libc::stat, std::io::Error> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn syscall_result(rc: libc::c_int) -> Result<(), std::io::Error> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn is_noreplace_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::Unsupported
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        )
 }
 
 #[cfg(all(unix, target_os = "linux"))]
@@ -145,39 +175,127 @@ fn rename_nofollow_raw(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
         return Ok(());
     }
 
-    let (src_parent_fd, src_name) = parent_fd_and_name(src)?;
-    let (dst_parent_fd, dst_name) = parent_fd_and_name(dst)?;
-
-    let src_stat = fstatat_nofollow(src_parent_fd.as_raw_fd(), &src_name)?;
-    if (src_stat.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+    let from = EntryAt::open(src)?;
+    let to = EntryAt::open(dst)?;
+    let source = from.stat()?;
+    if (source.st_mode & libc::S_IFMT) == libc::S_IFLNK {
         return Err(std::io::Error::other(UndoError::symlink_unsupported(src)));
     }
 
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2 as libc::c_long,
-            src_parent_fd.as_raw_fd(),
-            src_name.as_ptr(),
-            dst_parent_fd.as_raw_fd(),
-            dst_name.as_ptr(),
-            libc::RENAME_NOREPLACE as libc::c_uint,
-        )
-    } as libc::c_int;
-    if rc == 0 {
-        Ok(())
-    } else {
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(code)
-                if code == libc::ENOSYS
-                    || code == libc::EINVAL
-                    || code == libc::ENOTSUP
-                    || code == libc::EOPNOTSUPP =>
-            {
-                Err(rename_noreplace_unsupported_error(Some(code)))
-            }
-            _ => Err(err),
+    let noreplace = || {
+        #[cfg(test)]
+        crate::fs_utils::copy_test_hooks::hit(
+            src,
+            dst,
+            crate::fs_utils::copy_test_hooks::Phase::Rename,
+            0,
+        )?;
+        syscall_result(unsafe {
+            libc::syscall(
+                libc::SYS_renameat2 as libc::c_long,
+                from.parent.as_raw_fd(),
+                from.name.as_ptr(),
+                to.parent.as_raw_fd(),
+                to.name.as_ptr(),
+                libc::RENAME_NOREPLACE as libc::c_uint,
+            )
+        } as libc::c_int)
+    };
+    match noreplace() {
+        Err(error) if is_noreplace_unsupported(&error) => {
+            let link = || {
+                #[cfg(test)]
+                crate::fs_utils::copy_test_hooks::hit(
+                    src,
+                    dst,
+                    crate::fs_utils::copy_test_hooks::Phase::HardLink,
+                    0,
+                )?;
+                syscall_result(unsafe {
+                    libc::linkat(
+                        from.parent.as_raw_fd(),
+                        from.name.as_ptr(),
+                        to.parent.as_raw_fd(),
+                        to.name.as_ptr(),
+                        0,
+                    )
+                })
+            };
+            rename_without_noreplace(&from, &to, &source, link)
         }
+        result => result,
+    }
+}
+
+/// Renames where the filesystem cannot refuse an occupied name itself, such as
+/// NFS, rclone mounts, NTFS-3G and older SSHFS. Copying instead would rewrite
+/// everything in a folder, lose its dates and fail on links.
+#[cfg(all(unix, target_os = "linux"))]
+fn rename_without_noreplace(
+    from: &EntryAt,
+    to: &EntryAt,
+    source: &libc::stat,
+    link: impl FnOnce() -> Result<(), std::io::Error>,
+) -> Result<(), std::io::Error> {
+    if fstat(&from.parent)?.st_dev != fstat(&to.parent)?.st_dev {
+        return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    if (source.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        match link() {
+            // A second name for the file never replaces another file.
+            Ok(()) => return drop_old_name(from, to, source),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(error),
+            // No hard links on this filesystem, or not for this file.
+            Err(_) => {}
+        }
+    }
+    if to.exists()? {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    // A name taken in this last moment can only be lost if it is a file and the
+    // source is one too: the kernel refuses to replace a folder with contents.
+    let renamed = syscall_result(unsafe {
+        libc::renameat(
+            from.parent.as_raw_fd(),
+            from.name.as_ptr(),
+            to.parent.as_raw_fd(),
+            to.name.as_ptr(),
+        )
+    });
+    match renamed {
+        Err(error) if error.kind() == ErrorKind::Unsupported => Err(std::io::Error::other(
+            format!("This filesystem cannot rename items: {error}"),
+        )),
+        Err(_) if to.exists().unwrap_or(false) => Err(ErrorKind::AlreadyExists.into()),
+        result => result,
+    }
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn drop_old_name(from: &EntryAt, to: &EntryAt, source: &libc::stat) -> Result<(), std::io::Error> {
+    let error = match from.stat() {
+        // Another program has already put its own file under the old name.
+        Ok(now) if (now.st_dev, now.st_ino) != (source.st_dev, source.st_ino) => return Ok(()),
+        Ok(_) => match from.unlink() {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    // Only a clear refusal proves that the old name is still there. When a
+    // connection is lost, the server may have removed it, and then the new name
+    // is the only one left.
+    let refused = matches!(
+        error.raw_os_error(),
+        Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::EBUSY)
+    );
+    match error.kind() {
+        ErrorKind::NotFound => Ok(()),
+        _ if refused && to.unlink().is_ok() => Err(error),
+        kind => Err(std::io::Error::new(
+            kind,
+            format!("The file may now be available under both names: {error}"),
+        )),
     }
 }
 
@@ -241,7 +359,16 @@ fn rename_nofollow_raw(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
 
 pub(crate) fn rename_nofollow_io(src: &Path, dst: &Path) -> UndoResult<()> {
     let _backup_use = super::write_backups(&[src, dst])?;
-    #[cfg(test)]
+    // The GVFS daemon would copy and delete inside the rename call, without
+    // progress, cancellation or verification.
+    if crate::fs_utils::on_different_gvfs_mounts(src, dst) {
+        return Err(UndoError::cross_device_move(format!(
+            "Failed to rename {} -> {}: different GVFS mounts",
+            src.display(),
+            dst.display()
+        )));
+    }
+    #[cfg(all(test, not(target_os = "linux")))]
     crate::fs_utils::copy_test_hooks::hit(
         src,
         dst,
@@ -305,195 +432,196 @@ fn read_dir_entry_names(dir_fd: &OwnedFd) -> Result<Vec<CString>, std::io::Error
 #[cfg(all(unix, target_os = "linux"))]
 fn unlinkat_nofollow(
     parent_fd: libc::c_int,
-    name: &CString,
+    name: &CStr,
     flags: libc::c_int,
 ) -> Result<(), std::io::Error> {
-    let rc = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), flags) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    syscall_result(unsafe { libc::unlinkat(parent_fd, name.as_ptr(), flags) })
 }
 
-#[cfg(all(test, unix, target_os = "linux"))]
-fn delete_dir_recursive_at(parent_fd: libc::c_int, name: &CString) -> Result<(), std::io::Error> {
-    let child_raw = unsafe {
-        libc::openat(
-            parent_fd,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if child_raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw) };
+/// Where a removal stopped. Everything it reached before that is gone.
+#[derive(Debug)]
+pub(crate) struct RemovalStopped {
+    pub(crate) path: PathBuf,
+    pub(crate) error: std::io::Error,
+    pub(crate) removed: u64,
+}
 
-    for child_name in read_dir_entry_names(&child_fd)? {
-        let child_stat = match fstatat_nofollow(child_fd.as_raw_fd(), &child_name) {
-            Ok(stat) => stat,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        let mode = child_stat.st_mode & libc::S_IFMT;
-        if mode == libc::S_IFLNK {
-            return Err(std::io::Error::other(UndoError::new(
-                crate::undo::error::UndoErrorCode::SymlinkUnsupported,
-                "Symlinks are not allowed",
+/// Removes an item and everything in it for good. Links are removed, never
+/// followed, and nothing on a filesystem mounted inside is touched. `check` runs
+/// before every entry and can stop the removal.
+pub(crate) fn delete_tree_nofollow(
+    path: &Path,
+    check: &mut dyn FnMut() -> std::io::Result<()>,
+) -> Result<(), RemovalStopped> {
+    let mut removal = Removal {
+        check,
+        path: path.to_path_buf(),
+        removed: 0,
+    };
+    removal.run().map_err(|error| RemovalStopped {
+        path: removal.path,
+        error,
+        removed: removal.removed,
+    })
+}
+
+/// Removes one item from storage that belongs to Browsey.
+pub(crate) fn delete_backup_tree_nofollow(path: &Path) -> Result<(), std::io::Error> {
+    // Refuse as a whole, before anything next to the mount is gone.
+    super::path_checks::ensure_no_mounts(path).map_err(std::io::Error::other)?;
+    delete_tree_nofollow(path, &mut || Ok(())).map_err(|stopped| stopped.error)
+}
+
+struct Removal<'a> {
+    check: &'a mut dyn FnMut() -> std::io::Result<()>,
+    /// The entry being removed, or the one that could not be.
+    path: PathBuf,
+    removed: u64,
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+impl Removal<'_> {
+    fn run(&mut self) -> std::io::Result<()> {
+        let root = EntryAt::open(&self.path)?;
+        if (root.stat()?.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(std::io::Error::other(UndoError::symlink_unsupported(
+                &self.path,
             )));
         }
+        let device = fstat(&root.parent)?.st_dev;
+        self.remove(&root.parent, &root.name, device)
+    }
+
+    fn remove(
+        &mut self,
+        parent: &OwnedFd,
+        name: &CStr,
+        device: libc::dev_t,
+    ) -> std::io::Result<()> {
+        (self.check)()?;
+        let mode = match fstatat_nofollow(parent.as_raw_fd(), name) {
+            Ok(stat) => stat.st_mode & libc::S_IFMT,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut flags = 0;
         if mode == libc::S_IFDIR {
-            delete_dir_recursive_at(child_fd.as_raw_fd(), &child_name)?;
-        } else {
-            match unlinkat_nofollow(child_fd.as_raw_fd(), &child_name, 0) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
+            let directory = open_for_removal(parent, name, device)?;
+            for child in read_dir_entry_names(&directory)? {
+                self.path
+                    .push(std::ffi::OsStr::from_bytes(child.to_bytes()));
+                self.remove(&directory, &child, device)?;
+                self.path.pop();
+            }
+            flags = libc::AT_REMOVEDIR;
+        }
+        match unlinkat_nofollow(parent.as_raw_fd(), name, flags) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => {
+                self.removed += 1;
+                Ok(())
             }
         }
     }
-
-    unlinkat_nofollow(parent_fd, name, libc::AT_REMOVEDIR)
 }
 
-#[cfg(all(test, unix, target_os = "linux"))]
-fn delete_nofollow_io(path: &Path) -> Result<(), std::io::Error> {
-    let (parent_fd, name) = parent_fd_and_name(path)?;
-    let stat = fstatat_nofollow(parent_fd.as_raw_fd(), &name)?;
-    let mode = stat.st_mode & libc::S_IFMT;
-    if mode == libc::S_IFLNK {
-        return Err(std::io::Error::other(UndoError::symlink_unsupported(path)));
-    }
-    if mode == libc::S_IFDIR {
-        delete_dir_recursive_at(parent_fd.as_raw_fd(), &name)
-    } else {
-        unlinkat_nofollow(parent_fd.as_raw_fd(), &name, 0)
-    }
-}
-
-#[cfg(all(test, not(all(unix, target_os = "linux"))))]
-fn metadata_nofollow_path(path: &Path) -> Result<fs::Metadata, std::io::Error> {
-    check_no_symlink_components(path).map_err(std::io::Error::other)?;
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(std::io::Error::other(UndoError::symlink_unsupported(path)));
-    }
-    Ok(meta)
-}
-
-#[cfg(all(test, not(all(unix, target_os = "linux"))))]
-fn delete_dir_recursive_nofollow_path(path: &Path) -> Result<(), std::io::Error> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let child = entry.path();
-        let child_meta = metadata_nofollow_path(&child)?;
-        if child_meta.is_dir() {
-            delete_dir_recursive_nofollow_path(&child)?;
-        } else {
-            fs::remove_file(&child)?;
-        }
-    }
-    fs::remove_dir(path)
-}
-
-#[cfg(all(test, not(all(unix, target_os = "linux"))))]
-fn delete_nofollow_io(path: &Path) -> Result<(), std::io::Error> {
-    let meta = metadata_nofollow_path(path)?;
-    if meta.is_dir() {
-        delete_dir_recursive_nofollow_path(path)
-    } else {
-        fs::remove_file(path)
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn delete_entry_nofollow_io(path: &Path) -> UndoResult<()> {
-    let _backup_use = super::write_backups(&[path])?;
-    delete_nofollow_io(path).map_err(|error| map_delete_nofollow_error(path, error))
-}
-
-/// Remove a released backup tree. Unlike user-path deletion, nested symlinks
-/// are backup data: unlink them without following. Never cross into another
-/// filesystem mounted below the backup; such a tree is retained.
+/// Opens a folder whose contents are to be removed. The user's own folder is
+/// made accessible first when it is read-only or locked.
 #[cfg(all(unix, target_os = "linux"))]
-pub(super) fn delete_backup_tree_nofollow(path: &Path) -> Result<(), std::io::Error> {
-    fn remove_children(dir_fd: &OwnedFd, dev: libc::dev_t) -> Result<(), std::io::Error> {
-        for child_name in read_dir_entry_names(dir_fd)? {
-            let child_stat = match fstatat_nofollow(dir_fd.as_raw_fd(), &child_name) {
-                Ok(stat) => stat,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            if child_stat.st_dev != dev {
-                return Err(std::io::Error::other(
-                    "Backup contains another filesystem; retained",
-                ));
+fn open_for_removal(
+    parent: &OwnedFd,
+    name: &CStr,
+    device: libc::dev_t,
+) -> std::io::Result<OwnedFd> {
+    let directory = match openat_same_mount(parent, name, libc::O_RDONLY, device) {
+        Err(error) if error.raw_os_error() == Some(libc::EACCES) => {
+            let locked = openat_same_mount(parent, name, libc::O_PATH, device)?;
+            let mode = fstat(&locked)?.st_mode & 0o777;
+            // A descriptor without read access only allows chmod through /proc.
+            let path = CString::new(format!("/proc/self/fd/{}", locked.as_raw_fd()))?;
+            if unsafe { libc::chmod(path.as_ptr(), mode | 0o700) } != 0 {
+                return Err(error);
             }
-            if child_stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-                remove_dir_at(dir_fd.as_raw_fd(), &child_name, dev)?;
-            } else {
-                match unlinkat_nofollow(dir_fd.as_raw_fd(), &child_name, 0) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
-            }
+            openat_same_mount(parent, name, libc::O_RDONLY, device)?
         }
+        result => result?,
+    };
+    let mode = fstat(&directory)?.st_mode & 0o777;
+    if mode & 0o700 != 0o700 {
+        unsafe {
+            libc::fchmod(directory.as_raw_fd(), mode | 0o700);
+        }
+    }
+    Ok(directory)
+}
+
+/// The kernel itself refuses to enter another mount here, bind mounts of the
+/// same filesystem included, however late it was mounted.
+#[cfg(all(unix, target_os = "linux"))]
+fn openat_same_mount(
+    parent: &OwnedFd,
+    name: &CStr,
+    access: libc::c_int,
+    device: libc::dev_t,
+) -> std::io::Result<OwnedFd> {
+    fn other_mount() -> std::io::Error {
+        std::io::Error::other("Another filesystem is mounted here, so it was left alone")
+    }
+    let flags = access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: an all-zero `open_how` is valid; `name` is NUL-terminated.
+    let opened = unsafe {
+        let mut how: libc::open_how = std::mem::zeroed();
+        how.flags = flags as u64;
+        how.resolve = libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS;
+        libc::syscall(
+            libc::SYS_openat2,
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    } as libc::c_int;
+    if opened >= 0 {
+        return Ok(unsafe { OwnedFd::from_raw_fd(opened) });
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EXDEV) => return Err(other_mount()),
+        // Linux before 5.6, or a sandbox that hides the call.
+        Some(libc::ENOSYS | libc::EPERM) => {}
+        _ => return Err(error),
+    }
+    let opened = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if opened < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let opened = unsafe { OwnedFd::from_raw_fd(opened) };
+    if fstat(&opened)?.st_dev != device {
+        return Err(other_mount());
+    }
+    Ok(opened)
+}
+
+/// Other platforms look every path up again and refuse a tree with links.
+#[cfg(not(all(unix, target_os = "linux")))]
+impl Removal<'_> {
+    fn run(&mut self) -> std::io::Result<()> {
+        (self.check)()?;
+        check_no_symlink_components(&self.path).map_err(std::io::Error::other)?;
+        let meta = fs::symlink_metadata(&self.path)?;
+        if meta.is_dir() {
+            for entry in fs::read_dir(&self.path)? {
+                self.path.push(entry?.file_name());
+                self.run()?;
+                self.path.pop();
+            }
+            fs::remove_dir(&self.path)?;
+        } else {
+            fs::remove_file(&self.path)?;
+        }
+        self.removed += 1;
         Ok(())
     }
-
-    fn remove_dir_at(
-        parent_fd: libc::c_int,
-        name: &CString,
-        dev: libc::dev_t,
-    ) -> Result<(), std::io::Error> {
-        let raw = unsafe {
-            libc::openat(
-                parent_fd,
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::fstat(dir_fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let stat = unsafe { stat.assume_init() };
-        // The opened directory, not the earlier lookup, decides the boundary.
-        if stat.st_dev != dev {
-            return Err(std::io::Error::other(
-                "Backup contains another filesystem; retained",
-            ));
-        }
-        let mode = stat.st_mode & 0o777;
-        if mode & 0o700 != 0o700 {
-            unsafe {
-                libc::fchmod(dir_fd.as_raw_fd(), mode | 0o700);
-            }
-        }
-        remove_children(&dir_fd, dev)?;
-        unlinkat_nofollow(parent_fd, name, libc::AT_REMOVEDIR)
-    }
-
-    let (parent_fd, name) = parent_fd_and_name(path)?;
-    let stat = fstatat_nofollow(parent_fd.as_raw_fd(), &name)?;
-    match stat.st_mode & libc::S_IFMT {
-        libc::S_IFLNK => Err(std::io::Error::other(UndoError::symlink_unsupported(path))),
-        libc::S_IFDIR => remove_dir_at(parent_fd.as_raw_fd(), &name, stat.st_dev),
-        _ => unlinkat_nofollow(parent_fd.as_raw_fd(), &name, 0),
-    }
-}
-
-/// Other platforms keep the conservative user-path deletion: a backup that
-/// contains a symlink is retained rather than unlinked through a path lookup.
-#[cfg(not(all(unix, target_os = "linux")))]
-pub(super) fn delete_backup_tree_nofollow(path: &Path) -> Result<(), std::io::Error> {
-    delete_nofollow_io(path)
 }
 
 #[cfg(all(unix, target_os = "linux"))]

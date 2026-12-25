@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 
 type Control = { partitions?: Array<{ label: string; path: string; fs: string; removable: boolean }>; failCommands?: string[]; calls: Array<{ cmd: string; args?: Record<string, unknown> }> }
 const control = () => (window as unknown as { __BROWSEY_E2E__: Control }).__BROWSEY_E2E__
-const usb = { label: 'USB', path: '/mock/USB', fs: 'exfat', removable: true }
+const usb = { label: 'USB', path: '/mock/USB', fs: 'exfat', removable: true, formattable: true }
 const runtimeErrors = new WeakMap<Page, string[]>()
 
 test.beforeEach(async ({ page }) => {
@@ -179,4 +179,15 @@ test('hotplug exposes an unmounted USB and its keyboard menu mounts it', async (
   await expect(page.getByRole('complementary').getByRole('button', { name: 'USB', exact: true })).toBeVisible()
   const state = await page.evaluate(control)
   expect(state.calls.some((call) => call.cmd === 'list_dir' && call.args?.path === '/mock/USB')).toBe(true)
+})
+
+test('grid labels show the extension and are not clipped', async ({ page }) => {
+  await page.addInitScript(() => {
+    ;(window as unknown as { __BROWSEY_E2E__: unknown }).__BROWSEY_E2E__ = { calls: [], defaultView: 'grid',
+      listingEntries: [{ name: 'Annual report 2025 final.pdf', path: '/mock/a.pdf', kind: 'file', ext: 'pdf', size: 1, modified: '2026-02-20 09:15', iconId: 16 }] }
+  })
+  await page.goto('/')
+  const label = page.locator('.card .name').first()
+  await expect(label).toContainText('.pdf')
+  expect(await label.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThanOrEqual(1)
 })

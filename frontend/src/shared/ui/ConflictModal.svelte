@@ -1,12 +1,17 @@
 <script lang="ts">
   import ModalShell from './ModalShell.svelte'
+  import { visibleText } from './visibleText'
 
   export let open = false
-  export let conflicts: { src: string; target: string; is_dir: boolean }[] = []
+  export let conflicts: { src: string; target: string; is_dir: boolean; repeated?: boolean }[] = []
   export let onSkip: () => void = () => {}
   export let onOverwrite: () => void = () => {}
   export let onRenameAll: () => void = () => {}
   export let onCancel: () => void = () => {}
+
+  $: repeated = conflicts.filter((conflict) => conflict.repeated).length
+  $: existing = conflicts.length - repeated
+  $: hasFolder = conflicts.some((conflict) => conflict.is_dir && !conflict.repeated)
 </script>
 
 {#if open}
@@ -18,14 +23,26 @@
     initialFocusSelector="button[data-default-action='1']"
   >
     <svelte:fragment slot="header">Items already exist</svelte:fragment>
-    <p>{conflicts.length} item{conflicts.length === 1 ? '' : 's'} are already present in the destination.</p>
+    {#if existing > 0}
+      <p>{existing} {existing === 1 ? 'item is' : 'items are'} already present in the destination.</p>
+    {/if}
+    {#if repeated > 0}
+      <p>{repeated} {repeated === 1 ? 'item has' : 'items have'} the same name as another item you are pasting. Auto-rename and Overwrite keep them all.</p>
+    {/if}
+    {#if existing > 0}
+      <p class="muted">
+        {hasFolder
+          ? 'Overwrite merges folders and replaces files with the same name inside them. Other existing files are replaced.'
+          : 'Overwrite replaces the existing files.'}
+      </p>
+    {/if}
     <div class="conflicts">
       {#each conflicts as conflict, idx (`${conflict.src}\0${conflict.target}\0${idx}`)}
         <div class="row">
           <div class="name">
-            {conflict.src}
+            {visibleText(conflict.src)}
           </div>
-          <div class="target"><strong>→</strong> {conflict.target}</div>
+          <div class="target"><strong>→</strong> {visibleText(conflict.target)}{conflict.is_dir ? ' (folder)' : ''}</div>
         </div>
       {/each}
     </div>

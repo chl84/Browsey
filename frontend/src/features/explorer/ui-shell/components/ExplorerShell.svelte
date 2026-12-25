@@ -18,6 +18,8 @@ import BookmarkModal from '../../components/BookmarkModal.svelte'
 import Toast from '../../../../shared/ui/Toast.svelte'
 import CompressModal from '../../components/CompressModal.svelte'
 import CheckDuplicatesModal from '../../components/CheckDuplicatesModal.svelte'
+import { emptyListMessage } from '../../components/entryLabels'
+import type { ShortcutBinding } from '@/features/shortcuts'
 import type { Column, Entry, ListingFacets, Partition, SortField } from '../../model/types'
 import type { ContextAction } from '../../context/createContextMenus'
 import type { OpenWithApp, OpenWithChoice } from '../../services/openWith.service'
@@ -52,10 +54,12 @@ import type { ActivityState } from '../../hooks/createActivity'
   let onSearch: () => void = () => {}
   let onExitSearch: () => void = () => {}
   let onNavigateSegment: (path: string) => void = () => {}
+  let askBeforeClosing: () => boolean = () => false
   let onTopbarAction: (
     id: 'open-settings' | 'open-shortcuts' | 'search' | 'toggle-hidden' | 'refresh' | 'about'
   ) => void = () => {}
   let onTopbarViewModeChange: (mode: 'list' | 'grid') => void = () => {}
+  let shortcuts: ShortcutBinding[] = []
 
   let noticeMessage = ''
   let searchRunning = false
@@ -69,6 +73,7 @@ import type { ActivityState } from '../../hooks/createActivity'
   export let headerEl: HTMLDivElement | null = null
   let filterSourceEntries: Entry[] = []
   let filteredEntries: Entry[] = []
+  let hiddenCount = 0
   let visibleEntries: Entry[] = []
   let showHidden = false
   let columnFilters: {
@@ -88,7 +93,6 @@ import type { ActivityState } from '../../hooks/createActivity'
   let sortField: SortField = 'name'
   let sortDirection: 'asc' | 'desc' = 'asc'
   let isHidden: (entry: Entry) => boolean = () => false
-  let displayName: (entry: Entry) => string = (e) => e.name
   let formatSize: (n: number | null | undefined) => string = (n) => String(n ?? '')
   let formatItems: (n?: number | null) => string = (n) => String(n ?? '')
   let clipboardMode: 'copy' | 'cut' = 'copy'
@@ -102,7 +106,7 @@ import type { ActivityState } from '../../hooks/createActivity'
   let onChangeSort: (field: SortField) => void = () => {}
   let onToggleFilter: (field: SortField, id: string, checked: boolean) => void = () => {}
   let onResetFilter: (field: SortField) => void = () => {}
-  let onStartResize: (col: number, event: PointerEvent) => void = () => {}
+  let onStartResize: (col: number, event: PointerEvent | KeyboardEvent) => void = () => {}
   let ariaSort: (field: SortField) => 'ascending' | 'descending' | 'none' = () => 'none'
   let onRowClick: (entry: Entry, absoluteIndex: number, event: MouseEvent) => void = () => {}
   let onOpen: (entry: Entry) => void = () => {}
@@ -159,6 +163,7 @@ import type { ActivityState } from '../../hooks/createActivity'
   let deleteConfirmOpen = false
   let deleteTargets: Entry[] = []
   let deleteMode: DeleteConfirmMode = 'default'
+  let deleteReason: string | undefined
   let onConfirmDelete: () => void = () => {}
   let onCancelDelete: () => void = () => {}
 
@@ -272,7 +277,7 @@ import type { ActivityState } from '../../hooks/createActivity'
   let onTogglePermissionsAccess: (scope: 'owner' | 'group' | 'other', key: 'read' | 'write' | 'exec', next: boolean) => void =
     () => {}
   let onSetOwnership: (owner: string, group: string) => void | Promise<void> = () => {}
-  let onToggleHidden: (next: boolean) => void = () => {}
+  let onToggleHidden: (next: boolean) => void | Promise<void> = () => {}
   let onCopyParentFolder: () => void | Promise<void> = () => {}
   let onLoadPropertiesExtraMetadata: () => void = () => {}
   let onCloseProperties: () => void = () => {}
@@ -320,8 +325,10 @@ import type { ActivityState } from '../../hooks/createActivity'
     onSearch: typeof onSearch
     onExitSearch: typeof onExitSearch
     onNavigateSegment: typeof onNavigateSegment
+    askBeforeClosing: typeof askBeforeClosing
     onTopbarAction: typeof onTopbarAction
     onTopbarViewModeChange: typeof onTopbarViewModeChange
+    shortcuts: ShortcutBinding[]
   }
 
   type ExplorerShellListingProps = {
@@ -334,6 +341,7 @@ import type { ActivityState } from '../../hooks/createActivity'
     gridTemplate: string
     filterSourceEntries: Entry[]
     filteredEntries: Entry[]
+    hiddenCount: number
     visibleEntries: Entry[]
     columnFilters: typeof columnFilters
     columnFacets: ListingFacets
@@ -347,7 +355,6 @@ import type { ActivityState } from '../../hooks/createActivity'
     sortField: SortField
     sortDirection: 'asc' | 'desc'
     isHidden: typeof isHidden
-    displayName: typeof displayName
     formatSize: typeof formatSize
     formatItems: typeof formatItems
     clipboardMode: 'copy' | 'cut'
@@ -403,6 +410,7 @@ import type { ActivityState } from '../../hooks/createActivity'
     deleteConfirmOpen: boolean
     deleteTargets: Entry[]
     deleteMode: DeleteConfirmMode
+    deleteReason: string | undefined
     onConfirmDelete: typeof onConfirmDelete
     onCancelDelete: typeof onCancelDelete
     renameModalOpen: boolean
@@ -542,8 +550,10 @@ import type { ActivityState } from '../../hooks/createActivity'
     onSearch,
     onExitSearch,
     onNavigateSegment,
+    askBeforeClosing,
     onTopbarAction,
     onTopbarViewModeChange,
+    shortcuts,
   } = topbarProps)
 
   $: ({
@@ -556,6 +566,7 @@ import type { ActivityState } from '../../hooks/createActivity'
     gridTemplate,
     filterSourceEntries,
     filteredEntries,
+    hiddenCount,
     visibleEntries,
     columnFilters,
     columnFacets,
@@ -569,7 +580,6 @@ import type { ActivityState } from '../../hooks/createActivity'
     sortField,
     sortDirection,
     isHidden,
-    displayName,
     formatSize,
     formatItems,
     clipboardMode,
@@ -625,6 +635,7 @@ import type { ActivityState } from '../../hooks/createActivity'
     deleteConfirmOpen,
     deleteTargets,
     deleteMode,
+    deleteReason,
     onConfirmDelete,
     onCancelDelete,
     renameModalOpen,
@@ -721,6 +732,10 @@ import type { ActivityState } from '../../hooks/createActivity'
 
   $: ({ selectionText } = statusProps)
 
+  $: listLoading = loading || searchRunning
+  $: emptyMessage = emptyListMessage({
+    searchMode, draft: pathInput, query: filterValue, hiddenCount, sourceCount: filterSourceEntries.length,
+  })
 </script>
 
 <main class="shell" data-current-path={currentPath} aria-busy={loading || transferPending} data-operation-active={Boolean(activity) || transferPending}>
@@ -754,6 +769,7 @@ import type { ActivityState } from '../../hooks/createActivity'
         {searchMode}
         {loading}
         {activity}
+        {shortcuts}
         onFocus={onFocus}
         onBlur={onBlur}
         onGoBack={onGoBack}
@@ -762,6 +778,7 @@ import type { ActivityState } from '../../hooks/createActivity'
         onSearch={onSearch}
         onExitSearch={onExitSearch}
         onNavigateSegment={onNavigateSegment}
+        {askBeforeClosing}
         onMainMenuAction={onTopbarAction}
         onToggleViewMode={onTopbarViewModeChange}
         dragTargetPath={dragTargetPath}
@@ -782,7 +799,9 @@ import type { ActivityState } from '../../hooks/createActivity'
         {gridTemplate}
         bind:rowsEl
         bind:headerEl
-        {loading}
+        loading={listLoading}
+        {currentPath}
+        {emptyMessage}
         {searchMode}
         {columnFilters}
         {columnFacets}
@@ -800,7 +819,6 @@ import type { ActivityState } from '../../hooks/createActivity'
           {sortField}
           {sortDirection}
           {isHidden}
-          {displayName}
           {formatSize}
           {formatItems}
           {clipboardMode}
@@ -841,11 +859,14 @@ import type { ActivityState } from '../../hooks/createActivity'
         {offsetY}
         {totalHeight}
         {currentPath}
+        loading={listLoading}
+        {emptyMessage}
+        {searchMode}
+        {filterValue}
         bind:rowsEl
         {thumbnailsEnabled}
         {selected}
         {isHidden}
-        {displayName}
         videoThumbs={videoThumbs}
         cloudThumbs={cloudThumbs}
         {thumbnailRefreshToken}
@@ -899,7 +920,9 @@ import type { ActivityState } from '../../hooks/createActivity'
 <DeleteConfirmModal
   open={deleteConfirmOpen}
   mode={deleteMode}
+  reason={deleteReason}
   targetLabel={deleteTargets.length === 1 ? deleteTargets[0].path : `${deleteTargets.length} items`}
+  undoable={!deleteTargets.some((entry) => entry.path.startsWith('rclone://'))}
   onConfirm={onConfirmDelete}
   onCancel={onCancelDelete}
 />

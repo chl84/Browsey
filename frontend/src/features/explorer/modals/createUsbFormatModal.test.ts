@@ -11,7 +11,7 @@ vi.mock('../services/drives.service', async importOriginal => ({
   formatRemovablePartition: service.format,
 }))
 
-const drive: Partition = { label: 'Test USB', path: 'usb-volume://test-device', removable: true }
+const drive: Partition = { label: 'Test USB', path: 'usb-volume://test-device', removable: true, formattable: true }
 const info: UsbFormatInfo = {
   device: '/dev/test-device', model: 'Disposable test USB', sizeBytes: 32000000000,
   filesystems: [

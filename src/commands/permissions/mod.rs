@@ -401,9 +401,28 @@ pub(super) fn refresh_permissions_after_apply(
     }
 }
 
+/// Files can be on a slow drive, and names of users can come from a directory server.
+async fn run_blocking<T: Send + 'static>(
+    failure: PermissionsErrorCode,
+    work: impl FnOnce() -> PermissionsResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    let result = tauri::async_runtime::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| {
+            Err(PermissionsError::new(
+                failure,
+                format!("Permissions task failed: {error}"),
+            ))
+        });
+    map_api_result(result)
+}
+
 #[tauri::command]
-pub fn get_permissions(path: String) -> ApiResult<PermissionInfo> {
-    map_api_result(get_permissions_impl(path))
+pub async fn get_permissions(path: String) -> ApiResult<PermissionInfo> {
+    run_blocking(PermissionsErrorCode::MetadataReadFailed, move || {
+        get_permissions_impl(path)
+    })
+    .await
 }
 
 pub(super) fn get_permissions_impl(path: String) -> PermissionsResult<PermissionInfo> {
@@ -483,13 +502,16 @@ pub(super) fn get_permissions_batch_impl(
 }
 
 #[tauri::command]
-pub fn get_permissions_batch(paths: Vec<String>) -> ApiResult<PermissionsBatchResult> {
-    map_api_result(get_permissions_batch_impl(paths))
+pub async fn get_permissions_batch(paths: Vec<String>) -> ApiResult<PermissionsBatchResult> {
+    run_blocking(PermissionsErrorCode::MetadataReadFailed, move || {
+        get_permissions_batch_impl(paths)
+    })
+    .await
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn set_permissions(
+pub async fn set_permissions(
     path: Option<String>,
     paths: Option<Vec<String>>,
     #[allow(non_snake_case)] readOnly: Option<bool>,
@@ -504,14 +526,18 @@ pub fn set_permissions(
         (_, Some(single)) => vec![single],
         _ => return map_api_result(Err(PermissionsError::invalid_input("No paths provided"))),
     };
-    map_api_result(set_permissions_batch(
-        targets,
-        readOnly.or(read_only),
-        executable,
-        owner,
-        group,
-        other,
-    ))
+    run_blocking(PermissionsErrorCode::PermissionsUpdateFailed, move || {
+        let _mutation = crate::tasks::mutations::begin("Changing permissions");
+        set_permissions_batch(
+            targets,
+            readOnly.or(read_only),
+            executable,
+            owner,
+            group,
+            other,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -526,24 +552,21 @@ pub async fn set_ownership(
         (_, Some(single)) => vec![single],
         _ => return map_api_result(Err(PermissionsError::invalid_input("No paths provided"))),
     };
-    let result =
-        tauri::async_runtime::spawn_blocking(move || set_ownership_batch(targets, owner, group))
-            .await
-            .map_err(|error| {
-                PermissionsError::new(
-                    PermissionsErrorCode::OwnershipUpdateFailed,
-                    format!("Ownership task failed: {error}"),
-                )
-            })
-            .and_then(|inner| inner);
-    map_api_result(result)
+    run_blocking(PermissionsErrorCode::OwnershipUpdateFailed, move || {
+        let _mutation = crate::tasks::mutations::begin("Changing owner");
+        set_ownership_batch(targets, owner, group)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn list_ownership_principals(
+pub async fn list_ownership_principals(
     kind: OwnershipPrincipalKind,
     query: Option<String>,
     limit: Option<usize>,
 ) -> ApiResult<Vec<String>> {
-    map_api_result(list_ownership_principals_impl(kind, query, limit))
+    run_blocking(PermissionsErrorCode::UnknownError, move || {
+        list_ownership_principals_impl(kind, query, limit)
+    })
+    .await
 }

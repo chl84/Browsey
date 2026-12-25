@@ -20,6 +20,8 @@ const imageExtensions = new Set([
 ])
 const videoExtensions = new Set(['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi'])
 const cloudExtensions = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'tif', 'tiff', 'svg', 'pdf', 'psd'])
+// Longer than the time between refreshes of a folder that keeps changing.
+const SETTLE_MS = 3_000
 
 export function createThumbnailLoader(opts: Options = {}) {
   const maxConcurrent = Math.max(1, opts.maxConcurrent ?? 4)
@@ -39,7 +41,8 @@ export function createThumbnailLoader(opts: Options = {}) {
   const thumbs = writable<ThumbMap>(new Map())
   const loaded = new Map<string, string>()
   const loadedSizes = new Map<string, number>()
-  const revisions = new Map<string, string>()
+  const revisions = new Map<string, { value: string; changedAt: number }>()
+  const settleTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const failedUntil = new Map<string, number>()
   const observed = new Map<Element, Observation>()
   const active = new Map<string, Job>()
@@ -64,6 +67,10 @@ export function createThumbnailLoader(opts: Options = {}) {
   const clearRetry = (path: string) => {
     clearTimeout(retryTimers.get(path))
     retryTimers.delete(path)
+  }
+  const clearSettle = (path: string) => {
+    clearTimeout(settleTimers.get(path))
+    settleTimers.delete(path)
   }
   const schedule = () => {
     if (scheduled || destroyed) return
@@ -146,6 +153,7 @@ export function createThumbnailLoader(opts: Options = {}) {
   function invalidate(path: string) {
     cancel(path)
     clearRetry(path)
+    clearSettle(path)
     retries.delete(path)
     failedUntil.delete(path)
     loaded.delete(path)
@@ -157,8 +165,18 @@ export function createThumbnailLoader(opts: Options = {}) {
   function checkRevision(path: string, revision?: string) {
     if (revision === undefined) return
     const previous = revisions.get(path)
-    revisions.set(path, revision)
-    if (previous !== undefined && previous !== revision) invalidate(path)
+    if (previous?.value === revision) return
+    const now = Date.now()
+    revisions.set(path, { value: revision, changedAt: previous ? now : -Infinity })
+    if (!previous) return
+    if (now - previous.changedAt >= SETTLE_MS) {
+      invalidate(path)
+      return
+    }
+    // A recording or download changes with every listing. Keep the preview it has
+    // and make a new one when it is finished, not one for each step on the way.
+    clearSettle(path)
+    settleTimers.set(path, setTimeout(() => invalidate(path), SETTLE_MS))
   }
 
   function observe(node: Element, path: string, revision?: string) {
@@ -192,6 +210,7 @@ export function createThumbnailLoader(opts: Options = {}) {
     generation = `${loaderId}:${epoch}:${token ?? ''}`
     for (const path of active.keys()) cancel(path)
     for (const path of retryTimers.keys()) clearRetry(path)
+    for (const path of settleTimers.keys()) clearSettle(path)
     retries.clear()
     failedUntil.clear()
     loaded.clear()

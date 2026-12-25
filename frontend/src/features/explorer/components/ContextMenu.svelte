@@ -132,21 +132,20 @@
     })
   }
 
+  const place = () => {
+    if (!open || !menuEl) return
+    const rect = menuEl.getBoundingClientRect()
+    const margin = 8
+    const maxX = Math.max(margin, window.innerWidth - rect.width - margin)
+    const maxY = Math.max(margin, window.innerHeight - rect.height - margin)
+    posX = Math.max(margin, Math.min(x, maxX))
+    posY = Math.max(margin, Math.min(y, maxY))
+  }
+
   $: {
-    if (open) {
-      void tick().then(() => {
-        if (!menuEl || typeof window === 'undefined') return
-        const rect = menuEl.getBoundingClientRect()
-        const margin = 8
-        const maxX = Math.max(margin, window.innerWidth - rect.width - margin)
-        const maxY = Math.max(margin, window.innerHeight - rect.height - margin)
-        posX = Math.max(margin, Math.min(x, maxX))
-        posY = Math.max(margin, Math.min(y, maxY))
-      })
-    } else {
-      posX = x
-      posY = y
-    }
+    posX = x
+    posY = y
+    if (open) void tick().then(place)
   }
 
   $: if (!open) {
@@ -157,6 +156,8 @@
     restoreFocus()
   })
 </script>
+
+<svelte:window on:resize={() => { closeSubmenu(); place() }} />
 
 {#if open}
   <div
@@ -178,6 +179,7 @@
       bind:this={menuEl}
       style={`top:${posY}px;left:${posX}px;`}
       tabindex="-1"
+      on:scroll={closeSubmenu}
       on:keydown={(e) => handleMenuKey(e)}
       on:click|stopPropagation
       on:contextmenu|preventDefault
@@ -290,6 +292,10 @@
 
   .menu {
     position: absolute;
+    max-height: calc(100vh - 16px);
+    max-width: calc(100vw - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     min-width: var(--ctx-width);
     background: var(--bg);
     border: 1px solid var(--border);
@@ -299,6 +305,10 @@
     flex-direction: column;
     padding: var(--ctx-padding);
     gap: var(--ctx-gap);
+  }
+
+  .menu > * {
+    flex-shrink: 0;
   }
 
   button {
@@ -321,7 +331,6 @@
   button:focus-visible {
     background: var(--bg-raised);
     border-color: var(--border);
-    outline: none;
   }
 
   button.dangerous {

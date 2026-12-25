@@ -109,6 +109,11 @@ fn available_bytes_at(path: &Path) -> DecompressResult<u64> {
     }
     // The successful syscall initialized every field before it is read.
     let stat = unsafe { stat.assume_init() };
+    if stat.f_blocks == 0 {
+        // An FTP server or a phone may not tell its size. The archive's own limits still
+        // count, and a full destination stops the extraction itself.
+        return Ok(u64::MAX);
+    }
     if stat.f_frsize == 0 {
         return Err(DecompressError::new(
             DecompressErrorCode::ExtractFailed,
@@ -228,11 +233,12 @@ impl ExtractBudget {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn capacity_query_does_not_substitute_a_parent_disk_for_an_omitted_mount() {
-        // procfs is deliberately omitted from sysinfo's disk inventory. Its
-        // own available capacity is zero, regardless of free space on `/`.
-        assert_eq!(available_disk_bytes(Path::new("/proc")).unwrap(), 0);
+    fn a_filesystem_that_tells_no_size_is_neither_full_nor_taken_for_its_parent_disk() {
+        // procfs reports zero blocks in total, like an FTP server through GVFS. It is also
+        // omitted from sysinfo's disk inventory, where `/` would be found instead.
+        assert_eq!(available_disk_bytes(Path::new("/proc")).unwrap(), u64::MAX);
     }
 
     #[test]

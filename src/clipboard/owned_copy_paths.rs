@@ -1,5 +1,6 @@
 //! Failure cleanup for paths created by this copy, never whole directory trees.
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,9 @@ use crate::fs_utils::{FileIdentity, FileState, TreeSnapshot};
 pub(super) struct OwnedCopyPaths {
     dirs: BTreeMap<PathBuf, Option<FileIdentity>>,
     files: Vec<(PathBuf, FileState)>,
+    /// Links made by this copy, with what they lead to.
+    #[cfg(unix)]
+    links: Vec<(PathBuf, PathBuf)>,
 }
 
 impl OwnedCopyPaths {
@@ -29,6 +33,15 @@ impl OwnedCopyPaths {
             };
             snapshot.record_file(relative.into(), state.clone());
         }
+        #[cfg(unix)]
+        for (path, target) in &self.links {
+            let recorded = path
+                .strip_prefix(root)
+                .is_ok_and(|relative| snapshot.record_link(relative.into(), path, target).is_ok());
+            if !recorded {
+                return crate::undo::CopyReceipt::default();
+            }
+        }
         crate::undo::CopyReceipt::from_snapshot(snapshot)
     }
 
@@ -38,6 +51,22 @@ impl OwnedCopyPaths {
 
     pub(super) fn record_file(&mut self, path: &Path, state: FileState) {
         self.files.push((path.into(), state));
+    }
+
+    #[cfg(unix)]
+    pub(super) fn record_link(&mut self, path: &Path, target: PathBuf) {
+        self.links.push((path.into(), target));
+    }
+
+    /// Name of the output that `path` leads to, when the filesystem treats two
+    /// names as one.
+    pub(super) fn same_item_name(&self, path: &Path) -> Option<&OsStr> {
+        let identity = FileIdentity::capture(path)?;
+        self.dirs
+            .keys()
+            .chain(self.files.iter().map(|(file, _)| file))
+            .find(|output| output.parent() == path.parent() && identity.matches(output))?
+            .file_name()
     }
 
     fn parents_match(&self, path: &Path) -> bool {
@@ -87,6 +116,13 @@ impl OwnedCopyPaths {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     retained.push(format!("{}: {error}", path.display()));
                 }
+            }
+        }
+        #[cfg(unix)]
+        for (path, target) in self.links.iter().rev() {
+            // Its folder is then not empty, and is reported below.
+            if self.parents_match(path) && fs::read_link(path).is_ok_and(|now| now == *target) {
+                let _ = fs::remove_file(path);
             }
         }
         for path in self.dirs.keys().rev() {

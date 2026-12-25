@@ -117,6 +117,15 @@ describe('cloud write and archive routing', () => {
     expect(results[1]).toMatchObject({ ok: false, error_code: 'cancelled' })
     expect(invokeMock).toHaveBeenCalledTimes(2)
   })
+
+  it('extracts no further cloud archive after a Cancel between two archives', async () => {
+    const { extractArchives } = await import('./files.service')
+    let cancelled = false
+    invokeMock.mockReset().mockImplementationOnce(async () => { cancelled = true; return { destination: 'rclone://work/a' } })
+    const results = await extractArchives(['rclone://work/a.zip', 'rclone://work/b.zip'], 'event', () => cancelled)
+    expect(results.map(({ path, ok }) => [path, ok])).toEqual([['rclone://work/a.zip', true]])
+    expect(invokeMock).toHaveBeenCalledOnce()
+  })
 })
 
 it('rejects unsafe single and batch rename leaf names before any IPC', async () => {

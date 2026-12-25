@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 #[cfg(debug_assertions)]
 use tracing::info;
-use tracing::{debug, warn};
+use tracing::warn;
 
 #[cfg(not(target_os = "windows"))]
 const OPEN_TIMEOUT_GVFS: Duration = Duration::from_secs(8);
@@ -16,16 +16,6 @@ const OPEN_TIMEOUT_GVFS: Duration = Duration::from_secs(8);
 #[cfg(not(target_os = "windows"))]
 fn is_gvfs_path(path: &std::path::Path) -> bool {
     crate::fs_utils::is_gvfs_mount_path(path)
-}
-
-fn map_db_open_error(error: crate::db::DbError) -> FsError {
-    let code = match error.code() {
-        crate::db::DbErrorCode::NotFound => FsErrorCode::NotFound,
-        crate::db::DbErrorCode::PermissionDenied => FsErrorCode::PermissionDenied,
-        crate::db::DbErrorCode::ReadOnlyFilesystem => FsErrorCode::ReadOnlyFilesystem,
-        _ => FsErrorCode::OpenFailed,
-    };
-    FsError::new(code, error.to_string())
 }
 
 #[tauri::command]
@@ -40,11 +30,10 @@ pub async fn open_entry(path: String) -> ApiResult<()> {
 
 fn open_entry_impl(path: String) -> FsResult<()> {
     let pb = sanitize_path_follow(&path, false).map_err(FsError::from)?;
-    let conn = db::open().map_err(map_db_open_error)?;
-    if let Err(e) = db::touch_recent(&conn, &pb.to_string_lossy()) {
-        debug!(path = %pb.display(), error = %e, "failed to record recent entry");
-    }
-    open_path_impl(&pb)
+    let result = open_path_impl(&pb);
+    // Afterwards, so that a busy database does not hold up the file.
+    db::record_recent(&pb);
+    result
 }
 
 pub(crate) fn open_path_without_recent(path: &Path) -> FsResult<()> {
@@ -96,7 +85,10 @@ fn launch_default(path: &Path) -> FsResult<()> {
         // GIO also returns handler lookup/spawn errors, unlike a detached xdg-open.
         let file = gio::File::for_path(path);
         file.query_default_handler(gio::Cancellable::NONE)
-            .and_then(|app| app.launch(&[file], gio::AppLaunchContext::NONE))
+            .and_then(|app| {
+                let context = crate::commands::open_with::launch_context();
+                app.launch(&[file], Some(&context))
+            })
     };
     #[cfg(not(target_os = "linux"))]
     let result = open::that_detached(path);

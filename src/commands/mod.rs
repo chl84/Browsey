@@ -35,11 +35,12 @@ pub use cloud::{
     clear_cloud_open_cache, cloud_rc_health, cloud_setup_status, cloud_working_copy_overview,
     cloud_working_copy_storage_path, cloud_writeback_statuses, compress_cloud_entries,
     copy_cloud_entry, create_cloud_file, create_cloud_folder, delete_cloud_dir_empty,
-    delete_cloud_dir_recursive, delete_cloud_file, extract_cloud_archive, list_cloud_entries,
-    list_cloud_remotes, list_cloud_working_copies, move_cloud_entry, normalize_cloud_path,
-    open_cloud_entry, prepare_cloud_drag, prepare_cloud_external_copy, prepare_cloud_working_copy,
-    preview_cloud_conflicts, probe_cloud_remote, release_cloud_drag, remove_cloud_working_copies,
-    rename_cloud_entries, rename_cloud_entry, resolve_cloud_drag, save_cloud_working_copy,
+    delete_cloud_dir_recursive, delete_cloud_file, discard_cloud_working_copy,
+    extract_cloud_archive, list_cloud_entries, list_cloud_remotes, list_cloud_working_copies,
+    move_cloud_entry, normalize_cloud_path, open_cloud_entry, prepare_cloud_drag,
+    prepare_cloud_external_copy, prepare_cloud_working_copy, preview_cloud_conflicts,
+    probe_cloud_remote, release_cloud_drag, remove_cloud_working_copies, rename_cloud_entries,
+    rename_cloud_entry, resolve_cloud_drag, save_cloud_working_copy,
     set_cloud_working_copy_auto_save, stat_cloud_entry, trash_cloud_entries,
     upload_cloud_working_copy, validate_cloud_root,
 };
@@ -101,4 +102,89 @@ pub use transfer::{
     copy_mixed_entries, copy_mixed_entry_to, move_mixed_entries, move_mixed_entry_to,
     preview_mixed_transfer_conflicts,
 };
-pub use window_controls::get_window_control_policy;
+pub use window_controls::{confirm_close, get_window_control_policy};
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// Commands that may run on the window's main thread, and why they never wait.
+    const SYNCHRONOUS: [(&str, &str); 11] = [
+        ("about_info", "text that is compiled in"),
+        ("cancel_task", "sets a flag in memory"),
+        ("check_duplicates_stream", "hands the scan to a worker"),
+        ("classify_network_uri", "parses an address"),
+        ("cloud_writeback_statuses", "copies a list in memory"),
+        ("detect_new_file_type", "looks up a name in a table"),
+        ("get_startup_path", "reads the program arguments"),
+        ("get_window_control_policy", "reads environment variables"),
+        ("normalize_cloud_path", "parses an address"),
+        ("preview_rename_entries", "computes names in memory"),
+        ("search_stream", "hands the search to a worker"),
+    ];
+
+    const ATTRIBUTE: &str = "\n#[tauri::command";
+
+    fn synchronous_commands(source: &str) -> Vec<&str> {
+        source
+            .split(ATTRIBUTE)
+            .skip(1)
+            .filter_map(|rest| {
+                let (options, rest) = rest.split_once(']')?;
+                let (qualifiers, rest) = rest.split_once("fn ")?;
+                let name = rest
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()?;
+                let runs_elsewhere = options.contains("async")
+                    || qualifiers.split_whitespace().any(|word| word == "async");
+                (!runs_elsewhere).then_some(name)
+            })
+            .collect()
+    }
+
+    /// Tauri runs a command that is not `async` on the main thread, where waiting for
+    /// a disk, a mount, the database, D-Bus or a process freezes the whole window.
+    #[test]
+    fn commands_that_touch_files_stay_off_the_ui_thread() {
+        let mut blocking = Vec::new();
+        let mut commands = 0;
+        for entry in walkdir::WalkDir::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
+            let path = entry.unwrap().into_path();
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            commands += source.matches(ATTRIBUTE).count();
+            blocking.extend(
+                synchronous_commands(&source)
+                    .into_iter()
+                    .filter(|name| SYNCHRONOUS.iter().all(|(allowed, _)| allowed != name))
+                    .map(|name| format!("{name} in {}", path.display())),
+            );
+        }
+        assert!(commands > 150, "only {commands} commands found");
+        blocking.sort();
+        assert!(
+            blocking.is_empty(),
+            "make these async with spawn_blocking:\n{}",
+            blocking.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_check_recognises_every_form_of_a_command() {
+        let source = [
+            "]\npub fn plain(path: String) -> u8 { 0 }",
+            "]\n#[allow(dead_code)]\npub(crate) fn with_attribute() {}",
+            "]\npub async fn background() {}",
+            "(async)]\nfn on_a_thread_pool() {}",
+            "(rename_all = \"snake_case\")]\nfn renamed() {}",
+        ]
+        .map(|command| format!("{ATTRIBUTE}{command}"))
+        .concat();
+        assert_eq!(
+            synchronous_commands(&source),
+            ["plain", "with_attribute", "renamed"]
+        );
+    }
+}

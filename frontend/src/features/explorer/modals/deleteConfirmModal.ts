@@ -1,8 +1,8 @@
 import { writable, get } from 'svelte/store'
-import { getErrorMessage } from '@/shared/lib/error'
+import { getErrorCode, getErrorMessage } from '@/shared/lib/error'
 import type { ActivityApi as SharedActivityApi } from '../hooks/createActivity'
 import type { Entry } from '../model/types'
-import { deleteEntries, moveToTrashMany, purgeTrashItems } from '../services/trash.service'
+import { deleteEntries, moveToTrashMany, needsUndoConfirmation, purgeTrashItems } from '../services/trash.service'
 
 type ActivityApi = Pick<SharedActivityApi, 'start' | 'cleanup' | 'clearNow' | 'hasHideTimer'> &
   Partial<Pick<SharedActivityApi, 'requestCancel' | 'reportProgress'>>
@@ -15,12 +15,14 @@ type Deps = {
   showToast: (msg: string) => void
 }
 
-export type DeleteConfirmMode = 'default' | 'trash' | 'network' | 'network-trash'
+export type DeleteConfirmMode = 'default' | 'trash' | 'network' | 'network-trash' | 'without-undo'
 
 export type DeleteConfirmState = {
   open: boolean
   targets: Entry[]
   mode: DeleteConfirmMode
+  /** Why the items cannot be kept for undo, from the backend. */
+  reason?: string
 }
 
 export const createDeleteConfirmModal = (deps: Deps) => {
@@ -29,10 +31,10 @@ export const createDeleteConfirmModal = (deps: Deps) => {
   let deleting = false
   const isCloudPath = (path: string) => path.startsWith('rclone://')
 
-  const open = (entries: Entry[], mode: DeleteConfirmState['mode'] = 'default') => {
+  const open = (entries: Entry[], mode: DeleteConfirmState['mode'] = 'default', reason?: string) => {
     if (deleting || deps.isDeletionBusy?.()) { showToast('Wait for the current deletion to finish or cancel it first.'); return }
     if (mode === 'default' && entries.some(entry => entry.network || entry.path.includes('/gvfs/'))) mode = 'network'
-    state.set({ open: true, targets: entries, mode })
+    state.set({ open: true, targets: entries, mode, reason })
   }
 
   const close = () => state.set({ open: false, targets: [], mode: 'default' })
@@ -49,24 +51,32 @@ export const createDeleteConfirmModal = (deps: Deps) => {
     const progressEvent = `delete-progress-${Date.now()}-${Math.random().toString(16).slice(2)}`
     const cloudDelete =
       current.mode !== 'trash' && current.targets.length > 0 && current.targets.every((t) => isCloudPath(t.path))
+    let cancelled = false
+    let undoUnavailable: string | null = null
     try {
       await activityApi.start(
         current.mode === 'network-trash' ? 'Moving to trash / deleting…' : 'Deleting…',
         progressEvent,
         current.mode === 'trash' || !activityApi.requestCancel
           ? undefined
-          : () => void activityApi.requestCancel?.(progressEvent),
+          : () => {
+              cancelled = true
+              void activityApi.requestCancel?.(progressEvent)
+            },
         { completeOnReply: current.targets.some((t) => isCloudPath(t.path)) },
       )
+      const options = { networkConfirmed: true, isCancelled: () => cancelled }
       if (current.mode === 'trash') {
         const ids = current.targets.map((t) => t.trash_id ?? t.path)
         await purgeTrashItems(ids)
       } else if (current.mode === 'network-trash') {
-        await moveToTrashMany(current.targets.map(t => t.path), progressEvent, true)
+        await moveToTrashMany(current.targets.map(t => t.path), progressEvent, options)
       } else {
-        const paths = current.targets.map((t) => t.path)
-        if (paths.every(isCloudPath)) await deleteEntries(paths, progressEvent, true, payload => activityApi.reportProgress?.(progressEvent, payload))
-        else await deleteEntries(paths, progressEvent, true)
+        await deleteEntries(current.targets.map((t) => t.path), progressEvent, {
+          ...options,
+          withoutUndo: current.mode === 'without-undo',
+          onProgress: payload => activityApi.reportProgress?.(progressEvent, payload),
+        })
       }
       const refresh = async () => {
         if (!isSameLocation()) return
@@ -85,9 +95,17 @@ export const createDeleteConfirmModal = (deps: Deps) => {
       else await refresh()
     } catch (err) {
       const msg = getErrorMessage(err)
-      console.error('Failed to delete', err)
-      showToast(`Delete failed: ${msg}`)
-      if (current.targets.length > 1 || current.mode === 'trash' || current.mode === 'network-trash') {
+      if (current.mode !== 'without-undo' && needsUndoConfirmation(err)) {
+        undoUnavailable = msg
+        return
+      }
+      if (getErrorCode(err) === 'cancelled') {
+        showToast(msg)
+      } else {
+        console.error('Failed to delete', err)
+        showToast(`Delete failed: ${msg}`)
+      }
+      if (current.targets.length > 1 || ['trash', 'network-trash', 'without-undo'].includes(current.mode)) {
         const refreshPartial = async () => {
           if (!isSameLocation()) return
           try { await reloadCurrent() } catch { /* preserve primary delete failure */ }
@@ -96,13 +114,17 @@ export const createDeleteConfirmModal = (deps: Deps) => {
         else await refreshPartial()
       }
     } finally {
-      deleting = false
-      const hadTimer = activityApi.hasHideTimer(progressEvent)
-      await activityApi.cleanup(true, progressEvent)
-      if (!hadTimer) {
-        activityApi.clearNow(progressEvent)
+      try {
+        const hadTimer = activityApi.hasHideTimer(progressEvent)
+        await activityApi.cleanup(true, progressEvent)
+        if (!hadTimer) {
+          activityApi.clearNow(progressEvent)
+        }
+      } finally {
+        deleting = false
       }
-      close()
+      // Nothing was deleted yet. Ask once more, now that undo is out of the question.
+      if (undoUnavailable !== null) open(current.targets, 'without-undo', undoUnavailable)
     }
   }
 

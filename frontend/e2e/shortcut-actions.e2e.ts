@@ -38,7 +38,7 @@ test('rename shortcut uses the selected entry and Escape preserves it', async ({
   await expect(dialog).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
-  await expect(page.locator('.row.selected .name')).toHaveText('notes')
+  await expect(page.locator('.row.selected .name')).toHaveText('notes.txt')
 })
 
 test('properties shortcut resolves a new selection after closing the previous modal', async ({ page }) => {

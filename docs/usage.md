@@ -36,13 +36,21 @@ Defaults are remappable in Settings:
 - `Ctrl+R` rename; `Ctrl+P` properties.
 - `Delete` trash; `Shift+Delete` permanently delete.
 - `Ctrl+H` hidden files; `Ctrl+B` bookmarks; `Ctrl+T` terminal.
-- `Esc` exits search/filter contexts.
+- `Esc` leaves the search or filter field; pressed again, it ends the search or
+  filter.
+
+The arrow keys, `Home` and `End` select files; with `Shift` they extend the
+selection. `Shift` with the left or right arrow key changes the width of a list
+column while its heading has the focus.
 
 Search starts in the current folder and includes its subfolders on local,
 mounted network/mobile and cloud storage. Enter submits the query. Changing
 the query clears previous results until it is submitted again. Cloud search
 reads names and metadata through rclone without downloading file contents;
 typing a folder filter only narrows the current folder's visible entries.
+Refresh repeats a search and keeps the results on screen until the new ones are
+ready. Search, Recent and Starred show the folder each item is in. Items whose
+names are not valid UTF-8 cannot be shown; a notice says how many were left out.
 
 In Settings and Properties dropdowns, arrow keys keep the highlighted option
 visible. Escape closes an open dropdown and returns focus to its button;
@@ -55,7 +63,8 @@ are 8 px in Cozy and 6 px in Compact.
 
 Column filters remain active when switching to grid view. Use **Reset** beside
 **Column filters active** to clear all column filters without changing text
-search, sorting, or hidden-file visibility.
+search, sorting, or hidden-file visibility. They end when you open another
+folder.
 
 Launch with `browsey /path/to/folder` or `browsey 'file:///path/to/folder'` to
 open a particular directory. Relative paths resolve from the launch working
@@ -75,7 +84,8 @@ normal buttons. Browsey does not change compositor settings.
 - Hold Ctrl/Meta before starting a local drag to lock copy, or Shift to lock
   move. Ctrl/Meta wins if both are held. Otherwise internal drops use live
   modifiers and filesystem-aware defaults: move on the same filesystem,
-  copy across filesystems. Cloud transfers default to copy.
+  copy across filesystems, between servers, and between a phone and a server.
+  Cloud transfers default to copy.
 - Incoming drops from another app copy to the folder under the pointer.
 - On Linux, drag cloud files or folders directly to another Browsey window.
   Both windows must use matching rclone configuration for the source remote,
@@ -91,6 +101,8 @@ normal buttons. Browsey does not change compositor settings.
   normal drag to trash instead. Wastebasket never opens automatically on hover.
 - Hover over a destination for 850 ms to open it; drag near list/grid/sidebar
   edges to scroll. Escape cancels internal dragging.
+- Copied and cut files can be pasted in other file managers, which also see
+  whether they were cut. They stay on the clipboard when Browsey closes.
 - Drag local files to another app without Alt. Without a start modifier,
   the receiving app chooses copy/move. Browsey does not delete sources merely
   because a drag completes. For cloud items, use **Prepare external copy…**,
@@ -116,6 +128,9 @@ history, or logs.
 Extraction is not globally transactional. Completed outputs may remain after
 a batch error or cancellation. Upper limits are 100 GB of extracted contents
 and 2,000,000 entries; disk-space checks may stop extraction earlier.
+Extracted items keep their stored modification dates. A damaged archive is
+reported as an error and leaves no output behind. Symlinks and special files are
+left out and counted in the message.
 Private output permissions, unsupported
 special files, and password-memory boundaries are described in
 [archive tests and limitations](testing-archives.md).
@@ -146,9 +161,18 @@ refresh; explicit/manual refresh is needed in some workflows.
   and recovery. Copies survive restart and preview-cache clearing.
 - **Compress** and **Extract** use protected local staging and the existing
   archive engine/password flow. ZIP creation uploads a new archive; extraction
-  uploads a uniquely named folder. Originals/staging remain on failure or
-  cancellation. Symlink/special-file uploads are refused. Archive/export
-  selections must come from one cloud folder.
+  uploads a uniquely named folder. Originals always remain. Staging is removed
+  after a failure or cancellation, except a finished result that could not be
+  uploaded: it is kept, and the message says where. Symlinks and special files
+  cannot be uploaded, also not inside a folder; compress the folder to keep its
+  links. Archive/export selections must come from one cloud folder.
+- **Uploading a folder** is refused before anything is sent when it holds
+  links, pipes or devices, or two names the service cannot tell apart. Compress
+  a folder with links and upload the archive instead.
+- **Moving out of the cloud** first checks the complete copy, then puts the
+  original in the trash of OneDrive or Google Drive. An original that changed in
+  the meantime stays. Google documents, and folders that hold one or a shortcut to
+  another folder, cannot be moved out of Google Drive; copy them instead.
 - **Move to cloud trash** is available for OneDrive and Google Drive. Restore
   through the provider website; local Wastebasket does not show cloud trash.
   Nextcloud trash is not exposed. OneDrive Personal hard-delete is unsupported,
@@ -159,9 +183,9 @@ refresh; explicit/manual refresh is needed in some workflows.
   with provider and file-size guardrails.
 
 There is no cloud undo/redo, duplicate scan, automatic sync, or atomic
-conditional overwrite. Stop other writers during operations. Protected copies
-and staging have no automatic retention or disk quota; remove them only after
-closing editors and finishing operations. The old `cloud-open` cache is left
+conditional overwrite. Stop other writers during operations. Working copies have
+no automatic retention or disk quota; remove them only after closing editors and
+finishing operations. The old `cloud-open` cache is left
 untouched because it may contain earlier edits.
 
 Real-provider expansion acceptance is partial for OneDrive and pending for
@@ -175,10 +199,13 @@ repeat an ambiguous write; refresh and inspect its destination first.
 
 ## USB drives and phones
 
-Right-click a removable USB drive for mounting, Properties, or Format.
+Right-click a removable USB drive for mounting, Properties, or Format. Format is
+not offered for partitions on internal drives.
 Formatting supports exFAT, FAT32, ext4, btrfs, and NTFS when matching system tools
-are installed. Formatting erases the selected device: verify its identity
-and keep backups. New ext4/btrfs roots are made writable by the formatting
+are installed. Formatting erases the selected device: the dialog names its label,
+model, size, device and mount point, so verify them and keep backups. Ejecting
+unmounts a volume, and switches a USB drive off once nothing on it is in use.
+New ext4/btrfs roots are made writable by the formatting
 user; existing volumes are not automatically re-owned.
 
 Unavailable filesystems remain visible but disabled, with the missing utility
@@ -207,12 +234,21 @@ dates and sizes. Background refresh does not interrupt navigation or search.
 
 ## File safety and recovery
 
+Copies and moves keep modification dates. Moves to another filesystem also keep
+your extended attributes and access lists where the destination can store them.
+Under **Overwrite**, an item never replaces something the same paste created; the
+later one gets a number.
+
+Closing the window while files are being changed asks first. **Cancel tasks and
+close** stops the work and lets it clean up.
+
 Keep backups, verify paths before destructive actions, and stop other writers
 during copy/move/undo. Concurrent-edit detection is not a transaction guarantee;
 see the [supported boundary](audits/daily-driver/concurrent-writer-boundary.md).
 
 Undo holds up to 50 actions for this session only, not a storage quota or
-persistent history. Original overwrite destinations are protected with recovery
+persistent history. Redo of a deletion leaves an item alone that was changed or
+replaced after it was put back. Original overwrite destinations are protected with recovery
 markers before being moved to backups. Failed/cancelled copies can leave
 uncertain output for inspection instead of deleting another program's edits.
 Blocked restoration retains backups and reports their paths. This is manual
@@ -242,14 +278,18 @@ recovery leaves the backup list and stays hidden across Refresh and app restarts
 Failed or cancelled recoveries remain listed. Completed backups from the current Browsey instance
 can be recovered without restarting. Backups being changed by a file operation
 or owned by another running instance are unavailable; recover those in their
-owning instance. Recovery copies the stored data; it does not undo an interrupted
+owning instance. Recovery copies the stored data, with links in a folder as
+links; it does not undo an interrupted
 operation or guarantee that the stored backup was originally complete.
 
 Expand **Advanced details** for allocation, paths and retention information.
 Backups are released once Undo/Redo can no longer reach them: when an action
 falls outside the 50-action history, when a new action discards Redo, and when
 Browsey exits normally. Permanent deletion therefore frees its space by the end
-of the session at the latest. Backups of interrupted operations (recovery
+of the session at the latest. An item that cannot be kept for undo, for example
+because it is on another drive and does not fit in your home folder, is not
+touched until you confirm deletion without undo. A folder with another drive or
+server mounted inside is refused; unmount it first. Backups of interrupted operations (recovery
 markers), of a failed Undo/Redo and of a recovery still reading them are kept.
 Backups left by a crash or forced quit, and those from earlier builds,
 also remain: startup cleanup only removes completely empty abandoned sessions,
@@ -274,7 +314,9 @@ is required before direct permanent deletion, even when the normal deletion
 confirmation is disabled. Cancel leaves the selection unchanged; errors during
 execution can leave a partially completed batch and are not automatically
 retried. Stop other writers and refresh before deciding whether to retry.
-Local files retain their existing undo behavior, including in mixed selections.
+Local files retain their existing undo behavior, including in mixed selections:
+they are deleted first, and if one cannot be kept for undo, Browsey asks before
+anything is gone.
 
 Search/duplicate scans skip symlinks, and symlink permissions are not editable.
 Extra metadata is loaded when its Properties tab opens. HDR/OpenEXR thumbnail

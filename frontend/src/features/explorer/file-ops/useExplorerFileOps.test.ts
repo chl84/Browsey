@@ -42,7 +42,7 @@ const extractArchiveMock = vi.fn<
   >
 >(async (_path: string, _progressEvent?: string) => undefined)
 const extractArchivesMock = vi.fn<
-  (_paths: string[], _progressEvent?: string) => Promise<
+  (_paths: string[], _progressEvent?: string, _isCancelled?: () => boolean) => Promise<
     Array<{
       path?: string
       ok?: boolean
@@ -80,8 +80,8 @@ vi.mock('../services/files.service', () => ({
   canExtractPaths: (paths: string[]) => canExtractPathsMock(paths),
   extractArchive: (path: string, progressEvent?: string, password?: string) =>
     extractArchiveMock(path, progressEvent, password),
-  extractArchives: (paths: string[], progressEvent?: string) =>
-    extractArchivesMock(paths, progressEvent),
+  extractArchives: (paths: string[], progressEvent?: string, isCancelled?: () => boolean) =>
+    extractArchivesMock(paths, progressEvent, isCancelled),
 }))
 
 vi.mock('../services/duplicates.service', () => ({
@@ -94,7 +94,7 @@ vi.mock('../services/activity.service', () => ({
 
 import { clipboardState, clearClipboardState, setClipboardPathsState } from './clipboard.store'
 import { useExplorerFileOps } from './useExplorerFileOps'
-import { resetSystemClipboardSyncForTests, settleSystemClipboardWritesForTests, writeSystemClipboard } from './systemClipboardSync'
+import { markSystemClipboardOlder, resetSystemClipboardSyncForTests, settleSystemClipboardWritesForTests, writeSystemClipboard } from './systemClipboardSync'
 
 beforeEach(() => resetSystemClipboardSyncForTests())
 
@@ -324,7 +324,10 @@ describe('useExplorerFileOps extract recovery', () => {
     const ops = useExplorerFileOps(deps)
     const pending = ops.extractEntries(['good.zip', 'pending.zip'].map(name => ({ name, path: `/tmp/${name}`, kind: 'file', iconId: 0 })))
     await vi.waitFor(() => expect(extractArchivesMock).toHaveBeenCalledOnce())
+    const isCancelled = extractArchivesMock.mock.calls[0][2]
+    expect(isCancelled?.()).toBe(false)
     ops.cancelExtraction()
+    expect(isCancelled?.()).toBe(true)
     finish([
       { path: '/tmp/good.zip', ok: true, result: { destination: '/tmp/good', skipped_symlinks: 0, skipped_entries: 0 } },
       { path: '/tmp/pending.zip', ok: false, error: 'Extraction cancelled' },
@@ -868,7 +871,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
     expect(copyCloudEntryMock).toHaveBeenCalledWith(
       'rclone://work/src/report.txt',
       'rclone://work/src/report-1.txt',
-      expect.objectContaining({ overwrite: false, prechecked: true }),
+      expect.objectContaining({ overwrite: false, prechecked: false }),
     )
     expect(previewCloudConflictsMock).toHaveBeenCalled()
     expect(pasteClipboardPreviewMock).not.toHaveBeenCalled()
@@ -916,11 +919,11 @@ describe('useExplorerFileOps cloud conflict preview', () => {
     expect(copyCloudEntryMock).toHaveBeenCalledWith(
       'rclone://work/src/report.txt',
       'rclone://work/src/report-1.txt',
-      expect.objectContaining({ overwrite: false, prechecked: true }),
+      expect.objectContaining({ overwrite: false, prechecked: false }),
     )
   })
 
-  it('skips system clipboard sync on cloud destinations when pasting into current', async () => {
+  it('pastes its own cloud selection into a cloud folder without the local clipboard backend', async () => {
     setClipboardPathsState('copy', ['rclone://work/src/report.txt'])
     previewCloudConflictsMock.mockResolvedValue([])
     listCloudEntriesMock.mockResolvedValue([])
@@ -931,14 +934,13 @@ describe('useExplorerFileOps cloud conflict preview', () => {
     const ok = await fileOps.pasteIntoCurrent()
 
     expect(ok).toBe(true)
-    expect(getSystemClipboardPathsMock).not.toHaveBeenCalled()
     expect(setClipboardCmdMock).not.toHaveBeenCalled()
     expect(pasteClipboardPreviewMock).not.toHaveBeenCalled()
     expect(pasteClipboardCmdMock).not.toHaveBeenCalled()
     expect(copyCloudEntryMock).toHaveBeenCalledWith(
       'rclone://work/src/report.txt',
       'rclone://work/dest/report.txt',
-      expect.objectContaining({ overwrite: false, prechecked: true }),
+      expect.objectContaining({ overwrite: false, prechecked: false }),
     )
   })
 
@@ -961,7 +963,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
       expect(copyCloudEntryMock).toHaveBeenCalledWith(
         'rclone://work/src/report.txt',
         'rclone://work/dest/report.txt',
-        expect.objectContaining({ overwrite: false, prechecked: true }),
+        expect.objectContaining({ overwrite: false, prechecked: false }),
       )
 
       await vi.advanceTimersByTimeAsync(250)
@@ -1021,7 +1023,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
     expect(moveCloudEntryMock).toHaveBeenCalledWith(
       'rclone://work/src/report.txt',
       'rclone://work/dest/report.txt',
-      expect.objectContaining({ overwrite: false, prechecked: true }),
+      expect.objectContaining({ overwrite: false, prechecked: false }),
     )
     expect(activityApi.start).toHaveBeenCalledWith(
       'Moving…',
@@ -1044,7 +1046,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
     expect(copyMixedEntryToMock).toHaveBeenCalledWith(
       '/tmp/src/report.txt',
       'rclone://work/dest/report.txt',
-      expect.objectContaining({ overwrite: false, prechecked: true }),
+      expect.objectContaining({ overwrite: false, prechecked: false }),
     )
     expect(activityApi.start).toHaveBeenCalledWith(
       'Copying…',
@@ -1126,7 +1128,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
       await vi.advanceTimersByTimeAsync(250)
       await Promise.resolve()
       expect(deps.reloadCurrent).toHaveBeenCalledTimes(1)
-      expect(deps.showToast).toHaveBeenCalledWith('Paste failed: second source failed 1 completed, 0 skipped, 1 failed, 0 not attempted.', 5000)
+      expect(deps.showToast).toHaveBeenCalledWith('Paste failed: second source failed. 1 completed, 0 skipped, 1 failed, 0 not attempted.', 5000)
     } finally {
       vi.useRealTimers()
     }
@@ -1148,7 +1150,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
 
     expect(ok).toBe(false)
     expect(deps.reloadCurrent).toHaveBeenCalledTimes(1)
-    expect(deps.showToast).toHaveBeenCalledWith('Paste failed: second source failed 1 completed, 0 skipped, 1 failed, 0 not attempted.', 5000)
+    expect(deps.showToast).toHaveBeenCalledWith('Paste failed: second source failed. 1 completed, 0 skipped, 1 failed, 0 not attempted.', 5000)
   })
 
   it('resolves mixed local-to-cloud rename-on-conflict by retrying explicit target candidates', async () => {
@@ -1181,7 +1183,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
       'rclone://work/dest/report.txt',
       expect.objectContaining({
         overwrite: false,
-        prechecked: true,
+        prechecked: false,
       }),
     )
     expect(copyMixedEntryToMock).toHaveBeenNthCalledWith(
@@ -1285,7 +1287,10 @@ describe('useExplorerFileOps cloud conflict preview', () => {
   })
 
   it('clears cut clipboard state after successful move via handlePasteOrMove', async () => {
+    getSystemClipboardPathsMock.mockResolvedValue({ mode: 'cut', paths: ['/tmp/src/report.txt'] })
     setClipboardPathsState('cut', ['/tmp/src/report.txt'])
+    await writeSystemClipboard(['/tmp/src/report.txt'], 'cut')
+    await settleSystemClipboardWritesForTests()
     pasteClipboardPreviewMock.mockResolvedValue([])
 
     const deps = createDeps()
@@ -1300,7 +1305,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
     expect(clearSystemClipboardMock).toHaveBeenCalled()
   })
 
-  it('prefers internal cut clipboard over system clipboard sync in pasteIntoCurrent', async () => {
+  it('prefers its own cut when nothing shows that the desktop clipboard is newer', async () => {
     setClipboardPathsState('cut', ['/tmp/src/report.txt'])
     getSystemClipboardPathsMock.mockResolvedValue({
       mode: 'copy',
@@ -1315,7 +1320,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
     const ok = await fileOps.pasteIntoCurrent()
 
     expect(ok).toBe(true)
-    expect(getSystemClipboardPathsMock).not.toHaveBeenCalled()
+    expect(setClipboardCmdMock).not.toHaveBeenCalled()
     expect(pasteClipboardCmdMock).toHaveBeenCalledWith(
       '/tmp/dest',
       'rename',
@@ -1330,7 +1335,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
     )
   })
 
-  it('prefers internal copy clipboard over stale system clipboard sync in pasteIntoCurrent', async () => {
+  it('prefers its own copy when nothing shows that the desktop clipboard is newer', async () => {
     setClipboardPathsState('copy', ['/tmp/src/report.txt'])
     getSystemClipboardPathsMock.mockResolvedValue({
       mode: 'cut',
@@ -1345,7 +1350,7 @@ describe('useExplorerFileOps cloud conflict preview', () => {
     const ok = await fileOps.pasteIntoCurrent()
 
     expect(ok).toBe(true)
-    expect(getSystemClipboardPathsMock).not.toHaveBeenCalled()
+    expect(setClipboardCmdMock).not.toHaveBeenCalled()
     expect(pasteClipboardCmdMock).toHaveBeenCalledWith(
       '/tmp/dest',
       'rename',
@@ -1396,9 +1401,15 @@ describe('conflict skip preserves immutable inputs and remaining cut sources', (
     for (const newer of [false, true]) {
       vi.clearAllMocks()
       const deps = createDeps(); deps.getCurrentPath = () => '/dest'
-      setClipboardPathsState('cut', ['/src/blocked', '/src/fresh'])
+      const select = async (mode: 'copy' | 'cut', paths: string[]) => {
+        setClipboardPathsState(mode, paths)
+        getSystemClipboardPathsMock.mockResolvedValue({ mode, paths })
+        await writeSystemClipboard(paths, mode)
+        await settleSystemClipboardWritesForTests()
+      }
+      await select('cut', ['/src/blocked', '/src/fresh'])
       pasteClipboardPreviewMock.mockResolvedValue([{ src: '/src/blocked', target: '/dest/blocked', is_dir: true }])
-      pasteClipboardCmdMock.mockImplementationOnce(async () => { if (newer) setClipboardPathsState('copy', ['/new/selection']); return [] })
+      pasteClipboardCmdMock.mockImplementationOnce(async () => { if (newer) await select('copy', ['/new/selection']); return [] })
       const ops = useExplorerFileOps(deps)
       await ops.handlePasteOrMove('/dest'); await ops.resolveConflicts('skip')
       expect([...get(clipboardState).paths]).toEqual(newer ? ['/new/selection'] : ['/src/blocked'])
@@ -1415,6 +1426,210 @@ describe('conflict skip preserves immutable inputs and remaining cut sources', (
     expect(pasteClipboardCmdMock).not.toHaveBeenCalled(); expect(deps.activityApi.start).not.toHaveBeenCalled()
     expect([...get(clipboardState).paths]).toEqual(['/src/blocked'])
     expect(deps.showToast).toHaveBeenCalledWith('Skipped 1 conflicting item')
+  })
+
+  it.each(['cloud', 'mixed'] as const)('never replaces one moved item with a same-named item of the same paste (%s)', async route => {
+    const root = route === 'cloud' ? 'rclone://work' : '/home/u'
+    const sources = [`${root}/2024/IMG_1.jpg`, `${root}/2025/IMG_1.jpg`]
+    const target = 'rclone://work/dest/IMG_1.jpg'
+    const preview = sources.map(src => ({ src, target, exists: true, isDir: false }))
+    previewCloudConflictsMock.mockResolvedValue(preview); previewMixedTransferConflictsMock.mockResolvedValue(preview)
+    setClipboardPathsState('cut', sources)
+    const ops = useExplorerFileOps(createDeps())
+    await ops.handlePasteOrMove('rclone://work/dest'); await ops.resolveConflicts('overwrite')
+    const writes = [...moveCloudEntryMock.mock.calls, ...moveMixedEntryToMock.mock.calls]
+    expect(writes.filter(([, dst, opts]) => dst === target && opts.overwrite).length).toBeLessThanOrEqual(1)
+  })
+})
+
+describe('same name twice in one paste', () => {
+  const dest = 'rclone://work/dest'
+  const provider = (kind: string) => listCloudRemotesMock.mockResolvedValue([{ id: 'work', provider: kind }])
+  /** Pastes with Overwrite after a dialog that lists every source, and returns the writes. */
+  const overwrite = async (sources: string[], target: string, writer: typeof moveCloudEntryMock, mode: 'copy' | 'cut' = 'cut') => {
+    const preview = sources.map(src => ({ src, target: `${target}/${src.split('/').at(-1)}`, isDir: false, is_dir: false }))
+    previewCloudConflictsMock.mockResolvedValue(preview); previewMixedTransferConflictsMock.mockResolvedValue(preview)
+    setClipboardPathsState(mode, sources)
+    const deps = createDeps(); deps.getCurrentPath = () => target
+    const ops = useExplorerFileOps(deps)
+    await ops.handlePasteOrMove(target); await ops.resolveConflicts('overwrite')
+    return writer.mock.calls.map(([src, dst, options]) => [src, dst.slice(target.length + 1), options.overwrite])
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks(); clearClipboardState()
+    for (const mock of [pasteClipboardPreviewMock, previewCloudConflictsMock, previewMixedTransferConflictsMock,
+      pasteClipboardCmdMock, moveCloudEntryMock, moveMixedEntryToMock, copyCloudEntryMock, copyMixedEntryToMock,
+      listCloudEntriesMock, listCloudRemotesMock]) mock.mockReset().mockResolvedValue(undefined)
+    listCloudEntriesMock.mockResolvedValue([]); listCloudRemotesMock.mockResolvedValue([])
+  })
+
+  it('replaces what was there and numbers the later item, past names that are taken', async () => {
+    const sources = ['a/IMG.jpg', 'b/IMG.jpg', 'c/IMG.jpg', 'c/IMG-2.jpg'].map(path => `rclone://work/${path}`)
+    listCloudEntriesMock.mockResolvedValue([{ name: 'IMG.jpg' }, { name: 'IMG-1.jpg' }])
+    provider('gdrive')
+    expect(await overwrite(sources, dest, moveCloudEntryMock)).toEqual([
+      [sources[0], 'IMG.jpg', true],
+      [sources[1], 'IMG-2.jpg', false], // IMG-1.jpg is not part of the paste, so it stays.
+      [sources[2], 'IMG-3.jpg', false],
+      [sources[3], 'IMG-2-1.jpg', false],
+    ])
+  })
+
+  it.each([
+    ['its path', `${dest}/a.txt`],
+    ['a Google Drive address', 'rclone://work//gdrive/F1~dest/X1~a.txt'],
+  ])('does not replace an item of the destination, given by %s, that the same paste copies', async (_form, own) => {
+    const sources = ['rclone://work/other/a.txt', own, 'rclone://work/other/b.txt']
+    listCloudEntriesMock.mockResolvedValue([{ name: 'b.txt' }]) // A listing can be older than the item.
+    provider('gdrive')
+    expect(await overwrite(sources, dest, copyCloudEntryMock, 'copy')).toEqual([
+      [sources[0], 'a-1.txt', false], [own, 'a-2.txt', false], [sources[2], 'b.txt', true],
+    ])
+  })
+
+  it('counts names that differ only in case as the same on OneDrive, but not on Google Drive', async () => {
+    const sources = ['/home/u/a/Report.txt', '/home/u/b/report.txt']
+    provider('onedrive')
+    expect(await overwrite(sources, dest, moveMixedEntryToMock)).toEqual([
+      [sources[0], 'Report.txt', true], [sources[1], 'report-1.txt', false],
+    ])
+    moveMixedEntryToMock.mockClear()
+    provider('gdrive')
+    expect(await overwrite(sources, dest, moveMixedEntryToMock)).toEqual([
+      [sources[0], 'Report.txt', true], [sources[1], 'report.txt', true],
+    ])
+  })
+
+  it('never overwrites a case variant where it may be the same file', async () => {
+    const sources = ['rclone://work/a/Report.txt', 'rclone://work/b/report.txt']
+    // A case-sensitive disk has room for both names.
+    expect(await overwrite(sources, '/mnt/disk', moveMixedEntryToMock)).toEqual([
+      [sources[0], 'Report.txt', true], [sources[1], 'report.txt', false],
+    ])
+    // A FAT drive answers that the name is taken by what this paste wrote.
+    moveMixedEntryToMock.mockReset().mockResolvedValueOnce('').mockRejectedValueOnce({ code: 'destination_exists', message: 'exists' })
+    expect(await overwrite(sources, '/mnt/usb', moveMixedEntryToMock)).toEqual([
+      [sources[0], 'Report.txt', true], [sources[1], 'report.txt', false], [sources[1], 'report-1.txt', false],
+    ])
+  })
+
+  it('does not take the case rule of a provider from a failed lookup, and asks again', async () => {
+    const sources = ['rclone://work/a/Report.txt', 'rclone://work/b/report.txt']
+    listCloudRemotesMock.mockRejectedValue(new Error('rclone is starting'))
+    expect((await overwrite(sources, dest, moveCloudEntryMock))[1]).toEqual([sources[1], 'report.txt', false])
+    const lookups = listCloudRemotesMock.mock.calls.length
+    previewCloudConflictsMock.mockResolvedValue([])
+    const ops = useExplorerFileOps(createDeps())
+    for (const src of ['x', 'y']) await ops.handlePasteOrMove(dest, { mode: 'copy', paths: [`rclone://work/${src}`] })
+    expect(listCloudRemotesMock.mock.calls.length).toBe(lookups + 2)
+  })
+
+  it.each([
+    ['local', '/src', '/dest', 'nextcloud', ['photo.jpg', 'photo.jpg']],
+    ['OneDrive', 'rclone://work/src', dest, 'onedrive', ['Photo.jpg', 'photo.JPG']],
+  ])('lists the later of two equal names in the dialog, and Skip keeps the first (%s)', async (_route, root, target, kind, names) => {
+    provider(kind)
+    const sources = [`${root}/a/${names[0]}`, `${root}/b/${names[1]}`, `${root}/b/notes.txt`]
+    const known = { src: sources[2], target: `${target}/notes.txt`, is_dir: false }
+    pasteClipboardPreviewMock.mockResolvedValue([known])
+    previewCloudConflictsMock.mockResolvedValue([{ ...known, isDir: false }])
+    const deps = createDeps(); deps.getCurrentPath = () => target
+    const ops = useExplorerFileOps(deps)
+    await ops.handlePasteOrMove(target, { mode: 'copy', paths: sources })
+    expect(get(ops.conflictList)).toEqual([
+      known, { src: sources[1], target: `${target}/${names[1]}`, is_dir: false, repeated: true },
+    ])
+    await ops.resolveConflicts('skip')
+    expect(deps.showToast).toHaveBeenCalledWith('Skipped 2 conflicting items')
+    if (root === '/src') expect(pasteClipboardCmdMock.mock.lastCall?.[3]).toEqual({ mode: 'copy', paths: [sources[0]] })
+    else expect(copyCloudEntryMock.mock.calls.map(([src]) => src)).toEqual([sources[0]])
+  })
+
+  it('keeps both without a dialog when the destination has neither name', async () => {
+    const sources = ['rclone://work/a/IMG.jpg', 'rclone://work/b/IMG.jpg']
+    previewCloudConflictsMock.mockResolvedValue([])
+    const ops = useExplorerFileOps(createDeps())
+    expect(await ops.handlePasteOrMove(dest, { mode: 'copy', paths: sources })).toBe(true)
+    expect(copyCloudEntryMock.mock.calls.map(([, dst]) => dst)).toEqual([`${dest}/IMG.jpg`, `${dest}/IMG-1.jpg`])
+  })
+})
+
+describe('Skip and linked folders', () => {
+  it('skips a file that was copied through a linked folder', async () => {
+    vi.clearAllMocks(); clearClipboardState()
+    // The preview resolves the link: /home/u/link -> /data/real.
+    pasteClipboardPreviewMock.mockResolvedValue([{ src: '/data/real/a.txt', target: '/dest/a.txt', is_dir: false }])
+    pasteClipboardCmdMock.mockResolvedValue([])
+    const deps = createDeps(); deps.getCurrentPath = () => '/dest'
+    const ops = useExplorerFileOps(deps)
+    await ops.handlePasteOrMove('/dest', { mode: 'copy', paths: ['/home/u/link/a.txt', '/home/u/link/b.txt'] })
+    expect(get(ops.conflictList)).toEqual([{ src: '/home/u/link/a.txt', target: '/dest/a.txt', is_dir: false }])
+    await ops.resolveConflicts('skip')
+    expect(pasteClipboardCmdMock.mock.lastCall?.[3]).toEqual({ mode: 'copy', paths: ['/home/u/link/b.txt'] })
+  })
+})
+
+describe('Cancel during a paste', () => {
+  beforeEach(() => {
+    vi.clearAllMocks(); clearClipboardState()
+    pasteClipboardPreviewMock.mockResolvedValue([])
+    previewCloudConflictsMock.mockResolvedValue([]); previewMixedTransferConflictsMock.mockResolvedValue([])
+    listCloudEntriesMock.mockResolvedValue([]); listCloudRemotesMock.mockResolvedValue([])
+  })
+
+  it.each([
+    ['cloud', 'copy', 'rclone://work/src', 'rclone://work/dest', copyCloudEntryMock],
+    ['cloud', 'cut', 'rclone://work/src', 'rclone://work/dest', moveCloudEntryMock],
+    ['upload', 'copy', '/src', 'rclone://work/dest', copyMixedEntryToMock],
+    ['upload', 'cut', '/src', 'rclone://work/dest', moveMixedEntryToMock],
+    ['download', 'cut', 'rclone://work/src', '/dest', moveMixedEntryToMock],
+  ] as const)('changes no further item on %s (%s) and says how many were done', async (_route, mode, root, target, writer) => {
+    const sources = ['a', 'b', 'c'].map(name => `${root}/${name}`)
+    writer.mockReset().mockImplementationOnce(async () => {
+      // Lands too late to stop the item it was meant for.
+      vi.mocked(activityApi.start).mock.calls[0][2]?.()
+    })
+    const deps = createDeps(); deps.getCurrentPath = () => target
+    expect(await useExplorerFileOps(deps).handlePasteOrMove(target, { mode, paths: sources })).toBe(false)
+    expect(writer.mock.calls.map(([src]) => src)).toEqual([sources[0]])
+    expect(deps.showToast.mock.lastCall?.[0]).toBe('Paste failed: Transfer cancelled. 1 completed, 0 skipped, 0 failed, 2 not attempted.')
+  })
+
+  it('starts no local paste when Cancel comes before the command', async () => {
+    vi.mocked(activityApi.start).mockImplementationOnce(async (_label, _event, onCancel) => { onCancel?.() })
+    const deps = createDeps(); deps.getCurrentPath = () => '/dest'
+    expect(await useExplorerFileOps(deps).handlePasteOrMove('/dest', { mode: 'cut', paths: ['/src/a'] })).toBe(false)
+    expect(pasteClipboardCmdMock).not.toHaveBeenCalled()
+    expect(deps.showToast).toHaveBeenCalledWith('Paste failed: Transfer cancelled')
+  })
+})
+
+describe('numbered names', () => {
+  const pasteBeside = async (name: string, dest: string) => {
+    vi.clearAllMocks(); clearClipboardState()
+    copyCloudEntryMock.mockResolvedValue(undefined); listCloudRemotesMock.mockResolvedValue([])
+    previewCloudConflictsMock.mockResolvedValue([]); listCloudEntriesMock.mockResolvedValue([{ name }])
+    await useExplorerFileOps(createDeps()).handlePasteOrMove(dest, { mode: 'copy', paths: [`rclone://work/src/${name}`] })
+    return copyCloudEntryMock.mock.calls[0][1].slice(dest.length + 1) as string
+  }
+  const bytes = (name: string) => new TextEncoder().encode(name).length
+
+  it('shortens a long name so that the number fits, and keeps the extension', async () => {
+    const dest = 'rclone://work/dest'
+    expect(await pasteBeside('archive.tar.gz', dest)).toBe('archive-1.tar.gz')
+    expect(await pasteBeside('.hidden', dest)).toBe('.hidden-1')
+    const ascii = await pasteBeside(`${'a'.repeat(248)}.tar.gz`, dest)
+    expect(ascii).toBe(`${'a'.repeat(246)}-1.tar.gz`)
+    expect(bytes(ascii)).toBe(255)
+    const emoji = await pasteBeside(`${'😀'.repeat(62)}.xhtml`, dest) // 254 bytes
+    expect(emoji).toBe(`${'😀'.repeat(61)}-1.xhtml`)
+    expect(bytes(emoji)).toBeLessThanOrEqual(255)
+  })
+
+  it('does not shorten a longer name that the provider accepts more than needed', async () => {
+    const name = `${'報'.repeat(200)}.txt` // 604 bytes, 204 characters
+    expect(await pasteBeside(name, 'rclone://work/dest')).toBe(`${'報'.repeat(199)}-1.txt`)
   })
 })
 
@@ -1439,10 +1654,10 @@ describe('unsafe paste and bounded unique names', () => {
   it('bounds exhausted cloud name reservation without dispatching a write', async () => {
     const deps = createDeps(); deps.getCurrentPath = () => 'rclone://work/dest'
     setClipboardPathsState('copy', ['rclone://work/src/a.txt'])
-    listCloudEntriesMock.mockResolvedValue(Array.from({ length: 50 }, (_, i) => ({ name: i ? `a-${i}.txt` : 'a.txt' })))
+    listCloudEntriesMock.mockResolvedValue(Array.from({ length: 1000 }, (_, i) => ({ name: i ? `a-${i}.txt` : 'a.txt' })))
     const ops = useExplorerFileOps(deps); await ops.handlePasteOrMove('rclone://work/dest')
     expect(copyCloudEntryMock).not.toHaveBeenCalled()
-    expect(deps.showToast.mock.lastCall?.[0]).toContain('No available unique name after 50 candidates')
+    expect(deps.showToast.mock.lastCall?.[0]).toContain('No available unique name after 1000 candidates')
   })
   it('bounds cloud-to-local destination collisions and never retries an unknown write error', async () => {
     for (const collision of [true, false]) {
@@ -1451,7 +1666,7 @@ describe('unsafe paste and bounded unique names', () => {
       const deps = createDeps(); deps.getCurrentPath = () => '/dest'
       setClipboardPathsState('copy', ['rclone://work/src/a.txt'])
       const ops = useExplorerFileOps(deps); await ops.handlePasteOrMove('/dest')
-      expect(copyMixedEntryToMock).toHaveBeenCalledTimes(collision ? 50 : 1)
+      expect(copyMixedEntryToMock).toHaveBeenCalledTimes(collision ? 1000 : 1)
       expect([...get(clipboardState).paths]).toEqual(['rclone://work/src/a.txt'])
     }
   })
@@ -1485,8 +1700,8 @@ describe('partial batch outcomes and reconciliation', () => {
       expect([...get(clipboardState).paths]).toEqual(mode==='cut'?paths.slice(1):paths)
       expect(deps.showToast).toHaveBeenLastCalledWith(expect.stringContaining('original read failure'),5000)
       const message=deps.showToast.mock.lastCall?.[0] as string
-      expect(message).toContain('1 completed, 1 skipped, 1 failed, 1 not attempted')
-      expect(message).toContain('Refresh also failed');expect(message).not.toContain('listener cleanup failure');expect(message).not.toContain('activity clearing failure')
+      expect(message).toContain('failure. 1 completed, 1 skipped, 1 failed, 1 not attempted. Refresh also failed. Press F5')
+      expect(message).not.toContain('listener cleanup failure');expect(message).not.toContain('activity clearing failure')
       expect(deps.reloadCurrent).toHaveBeenCalledOnce()
     }
   })
@@ -1658,5 +1873,124 @@ describe('desktop clipboard shared between Browsey instances', () => {
 
     expect(await fileOps.pasteIntoCurrent()).toBe(true)
     expect(pastedInput()).toEqual({ mode: 'copy', paths: ['/home/u/A.txt'] })
+  })
+
+  it('pastes the newer desktop copy into a cloud folder instead of moving an older cut', async () => {
+    const fileOps = useExplorerFileOps(createDeps()) // current folder: rclone://work/dest
+    previewMixedTransferConflictsMock.mockResolvedValue([])
+    listCloudEntriesMock.mockResolvedValue([]); listCloudRemotesMock.mockResolvedValue([])
+    getSystemClipboardPathsMock.mockResolvedValue({ mode: 'cut', paths: ['/home/u/old.txt'] })
+    setClipboardPathsState('cut', ['/home/u/old.txt'])
+    await writeSystemClipboard(['/home/u/old.txt'], 'cut')
+    await settleSystemClipboardWritesForTests()
+    getSystemClipboardPathsMock.mockResolvedValue({ mode: 'copy', paths: ['/home/u/newer.txt'] })
+    await fileOps.pasteIntoCurrent()
+    expect(moveMixedEntryToMock).not.toHaveBeenCalled()
+    expect(copyMixedEntryToMock).toHaveBeenCalledWith('/home/u/newer.txt', 'rclone://work/dest/newer.txt', expect.anything())
+  })
+
+  it('stops instead of pasting the older selection when the newer one cannot be read', async () => {
+    const fileOps = useExplorerFileOps(localDeps())
+    getSystemClipboardPathsMock.mockResolvedValue({ mode: 'copy', paths: ['/home/u/A.txt'] })
+    await fileOps.pasteIntoCurrent()
+    pasteClipboardCmdMock.mockClear()
+    getSystemClipboardPathsMock.mockRejectedValue({ code: 'clipboard_read_failed', message: 'Clipboard selection is too large' })
+    expect(await fileOps.pasteIntoCurrent()).toBe(false)
+    expect(pasteClipboardCmdMock).not.toHaveBeenCalled()
+  })
+
+  it('leaves a newer desktop clipboard alone when a running cut paste finishes', async () => {
+    const fileOps = useExplorerFileOps(localDeps())
+    getSystemClipboardPathsMock.mockResolvedValue({ mode: 'cut', paths: ['/home/u/A.txt'] })
+    clearSystemClipboardMock.mockResolvedValue(undefined)
+    setClipboardPathsState('cut', ['/home/u/A.txt'])
+    await writeSystemClipboard(['/home/u/A.txt'], 'cut')
+    await settleSystemClipboardWritesForTests()
+    let finishMove: () => void = () => {}
+    pasteClipboardCmdMock.mockImplementationOnce(() => new Promise<void>((resolve) => { finishMove = resolve }))
+    const paste = fileOps.pasteIntoCurrent()
+    await vi.waitFor(() => expect(pasteClipboardCmdMock).toHaveBeenCalledTimes(1))
+    getSystemClipboardPathsMock.mockRejectedValue(new Error('No file paths found in system clipboard'))
+    finishMove()
+    expect(await paste).toBe(true)
+    expect(clearSystemClipboardMock).not.toHaveBeenCalled()
+  })
+
+  /** Selects in this window as the copy and cut actions do. */
+  const select = async (mode: 'copy' | 'cut', paths: string[], desktop = paths) => {
+    setClipboardPathsState(mode, paths)
+    getSystemClipboardPathsMock.mockResolvedValue({ mode, paths: desktop })
+    await writeSystemClipboard(paths, mode)
+    await settleSystemClipboardWritesForTests()
+  }
+
+  it.each(['its own', 'an imported'])('clears the desktop clipboard once when %s cut has been moved', async origin => {
+    clearSystemClipboardMock.mockResolvedValue(undefined)
+    const fileOps = useExplorerFileOps(localDeps())
+    if (origin === 'its own') await select('cut', ['/link/A.txt'], ['/real/A.txt'])
+    else getSystemClipboardPathsMock.mockResolvedValue({ mode: 'cut', paths: ['/home/u/A.txt'] })
+    expect(await fileOps.pasteIntoCurrent()).toBe(true)
+    expect(clearSystemClipboardMock).toHaveBeenCalledOnce()
+    expect(get(clipboardState).paths.size).toBe(0)
+  })
+
+  it('leaves the desktop clipboard alone after moving a cloud selection', async () => {
+    const fileOps = useExplorerFileOps(createDeps())
+    previewCloudConflictsMock.mockResolvedValue([]); listCloudEntriesMock.mockResolvedValue([])
+    listCloudRemotesMock.mockResolvedValue([]); moveCloudEntryMock.mockResolvedValue(undefined)
+    await select('cut', ['/home/u/earlier.txt'])
+    setClipboardPathsState('cut', ['rclone://work/src/a.txt'])
+    markSystemClipboardOlder()
+    expect(await fileOps.pasteIntoCurrent()).toBe(true)
+    expect(moveCloudEntryMock).toHaveBeenCalledWith('rclone://work/src/a.txt', 'rclone://work/dest/a.txt', expect.anything())
+    expect(clearSystemClipboardMock).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['a local copy', 0], ['the same files again', 0], ['a cloud copy', 1],
+  ])('clears only the moved cut when %s is made here during the move', async (what, clears) => {
+    clearSystemClipboardMock.mockResolvedValue(undefined)
+    const fileOps = useExplorerFileOps(localDeps())
+    await select('cut', ['/home/u/A.txt'])
+    pasteClipboardCmdMock.mockImplementationOnce(async () => {
+      if (what === 'a local copy') await select('copy', ['/home/u/B.txt'])
+      else if (what === 'the same files again') await select('cut', ['/home/u/A.txt'])
+      else { setClipboardPathsState('copy', ['rclone://work/B.txt']); markSystemClipboardOlder() }
+    })
+    expect(await fileOps.pasteIntoCurrent()).toBe(true)
+    expect(clearSystemClipboardMock).toHaveBeenCalledTimes(clears)
+    expect(get(clipboardState).paths.size).toBe(1)
+  })
+
+  it('pastes a cloud copy made after an earlier selection in another application', async () => {
+    const fileOps = useExplorerFileOps(localDeps())
+    previewMixedTransferConflictsMock.mockResolvedValue([]); copyMixedEntryToMock.mockResolvedValue('')
+    await select('copy', ['/home/u/A.txt'])
+    getSystemClipboardPathsMock.mockResolvedValue({ mode: 'cut', paths: ['/home/u/other-app.txt'] })
+    setClipboardPathsState('copy', ['rclone://work/report.pdf'])
+    markSystemClipboardOlder()
+    expect(await fileOps.pasteIntoCurrent()).toBe(true)
+    expect(pasteClipboardCmdMock).not.toHaveBeenCalled()
+    expect(copyMixedEntryToMock).toHaveBeenCalledWith('rclone://work/report.pdf', '/tmp/dest/report.pdf', expect.anything())
+  })
+
+  it('takes files from another application into a cloud folder when this window has no selection', async () => {
+    const fileOps = useExplorerFileOps(createDeps())
+    previewMixedTransferConflictsMock.mockResolvedValue([]); copyMixedEntryToMock.mockResolvedValue('')
+    listCloudEntriesMock.mockResolvedValue([]); listCloudRemotesMock.mockResolvedValue([])
+    getSystemClipboardPathsMock.mockResolvedValue({ mode: 'copy', paths: ['/home/u/new.txt'] })
+    expect(await fileOps.pasteIntoCurrent()).toBe(true)
+    expect(copyMixedEntryToMock).toHaveBeenCalledWith('/home/u/new.txt', 'rclone://work/dest/new.txt', expect.anything())
+  })
+
+  it.each([true, false])('names the problem instead of an empty clipboard when nothing can be read (own selection: %s)', async own => {
+    const deps = localDeps()
+    const fileOps = useExplorerFileOps(deps)
+    if (own) setClipboardPathsState('cut', ['/home/u/old.txt'])
+    getSystemClipboardPathsMock.mockRejectedValue({ code: 'clipboard_read_failed', message: 'The clipboard did not answer in time' })
+    expect(await fileOps.pasteIntoCurrent()).toBe(false)
+    expect(pasteClipboardCmdMock).not.toHaveBeenCalled()
+    expect(deps.showToast).toHaveBeenCalledExactlyOnceWith('Paste failed: The clipboard did not answer in time')
+    expect(get(fileOps.pasteBusy)).toBe(false)
   })
 })

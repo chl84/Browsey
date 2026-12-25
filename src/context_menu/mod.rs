@@ -70,11 +70,9 @@ fn build_network_actions(count: usize) -> Vec<ContextAction> {
 }
 
 fn build_multi_actions(
-    count: usize,
-    kind: Option<&str>,
     in_starred: bool,
     allow_new_folder: bool,
-    selection_paths: Option<&[String]>,
+    extractable: bool,
 ) -> Vec<ContextAction> {
     let mut items = Vec::new();
     if allow_new_folder {
@@ -88,7 +86,7 @@ fn build_multi_actions(
     items.push(ContextAction::new("rename-advanced", "Rename…"));
     if !in_starred {
         items.push(ContextAction::new("compress", "Compress…"));
-        if include_extract_action(count, kind, selection_paths) {
+        if extractable {
             items.push(ContextAction::new("extract", "Extract"));
         }
     }
@@ -103,12 +101,10 @@ fn build_multi_actions(
 }
 
 fn build_single_actions(
-    count: usize,
-    kind: Option<&str>,
     in_starred: bool,
     allow_new_folder: bool,
     single_file: bool,
-    selection_paths: Option<&[String]>,
+    extractable: bool,
 ) -> Vec<ContextAction> {
     let mut items = Vec::new();
     items.push(ContextAction::new("open-with", "Open with…"));
@@ -130,7 +126,7 @@ fn build_single_actions(
     if !in_starred {
         items.push(ContextAction::new("rename", "Rename…"));
         items.push(ContextAction::new("compress", "Compress…"));
-        if include_extract_action(count, kind, selection_paths) {
+        if extractable {
             items.push(ContextAction::new("extract", "Extract"));
         }
     }
@@ -145,7 +141,7 @@ fn build_single_actions(
 }
 
 #[tauri::command]
-pub fn context_menu_actions(
+pub async fn context_menu_actions(
     count: usize,
     kind: Option<String>,
     starred: Option<bool>,
@@ -160,7 +156,6 @@ pub fn context_menu_actions(
     let allow_new_folder = !in_trash && !in_recent && !in_starred && !in_network;
     let single_file = count == 1 && matches!(kind.as_deref(), Some("file"));
     let _ = starred;
-    let selection_paths = selection_paths.as_deref();
 
     // Disable context menu entirely if no entries are selected and clipboard is empty (no paste).
     if count == 0 && !clipboard_has_items {
@@ -179,22 +174,17 @@ pub fn context_menu_actions(
         return build_network_actions(count);
     }
 
+    // The type of an archive is read from its content, which can be on a slow drive.
+    let extractable = !in_starred
+        && tauri::async_runtime::spawn_blocking(move || {
+            include_extract_action(count, kind.as_deref(), selection_paths.as_deref())
+        })
+        .await
+        .unwrap_or(false);
+
     if count > 1 {
-        return build_multi_actions(
-            count,
-            kind.as_deref(),
-            in_starred,
-            allow_new_folder,
-            selection_paths,
-        );
+        return build_multi_actions(in_starred, allow_new_folder, extractable);
     }
 
-    build_single_actions(
-        count,
-        kind.as_deref(),
-        in_starred,
-        allow_new_folder,
-        single_file,
-        selection_paths,
-    )
+    build_single_actions(in_starred, allow_new_folder, single_file, extractable)
 }

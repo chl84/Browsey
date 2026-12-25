@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { visibleText } from './visibleText'
+
   export let message: string | null = null
 </script>
 
 {#if message}
   <div class="toast" role="status" aria-live="polite">
-    <span class="text">{message}</span>
+    <span class="text">{visibleText(message, { keepLineBreaks: true })}</span>
   </div>
 {/if}
 

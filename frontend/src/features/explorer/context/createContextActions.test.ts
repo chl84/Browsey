@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { writable } from 'svelte/store'
 import { createContextActions as createContextActionHandler, type CurrentView } from './createContextActions'
 import { createSelectionActions } from '../file-ops/createSelectionActions'
+import { foreignSystemClipboard, resetSystemClipboardSyncForTests } from '../file-ops/systemClipboardSync'
 import type { Entry } from '../model/types'
 import type { ClipboardApi } from '../file-ops/createClipboard'
 
@@ -11,9 +12,10 @@ const purgeTrashItemsMock = vi.fn(async (_ids: string[]) => {})
 const restoreTrashItemsMock = vi.fn(async (_ids: string[]) => {})
 const removeRecentMock = vi.fn(async (_paths: string[]) => {})
 const copyPathsToSystemClipboardMock = vi.fn(async (_paths: string[], _mode?: string) => {})
+const getSystemClipboardPathsMock = vi.fn()
 
-vi.mock('../services/trash.service', () => ({
-  needsNetworkDeleteConfirmation: (error: { code?: string }) => error?.code === 'network_confirmation_required',
+vi.mock('../services/trash.service', async () => ({
+  ...await vi.importActual<typeof import('../services/trash.service')>('../services/trash.service'),
   moveToTrashMany: (paths: string[], progressEvent?: string) =>
     moveToTrashManyMock(paths, progressEvent),
   deleteEntries: (paths: string[], progressEvent?: string) =>
@@ -26,6 +28,7 @@ vi.mock('../services/trash.service', () => ({
 vi.mock('../services/clipboard.service', () => ({
   copyPathsToSystemClipboard: (paths: string[], mode?: string) =>
     copyPathsToSystemClipboardMock(paths, mode),
+  getSystemClipboardPaths: () => getSystemClipboardPathsMock(),
 }))
 
 const fileEntry = (path: string, name: string): Entry => ({
@@ -85,6 +88,34 @@ describe('createContextActions', () => {
     const deps = createDeps([a, b], [a.path, b.path])
     await createContextActions(deps)('copy', b)
     expect(deps.clipboard.copyPaths).toHaveBeenCalledWith([a.path, b.path])
+  })
+
+  it('leaves out selected items that a filter hides or that are gone', async () => {
+    const a = fileEntry('/tmp/a', 'a')
+    const b = fileEntry('/tmp/b', 'b')
+    const deps = createDeps([a, b], [a.path, '/tmp/hidden-by-filter', b.path, '/tmp/gone'])
+    for (const action of ['cut', 'copy-path', 'properties'] as const) await createContextActions(deps)(action, a)
+    expect(deps.clipboard.cutPaths).toHaveBeenCalledExactlyOnceWith([a.path, b.path])
+    expect(deps.clipboard.copyPaths).toHaveBeenCalledExactlyOnceWith([a.path, b.path], { writeText: true })
+    expect(deps.openProperties).toHaveBeenCalledExactlyOnceWith([a, b])
+  })
+
+  it('keeps to the clicked item when it left the listing while the menu was open', async () => {
+    const a = fileEntry('/tmp/a', 'a')
+    const b = fileEntry('/tmp/b', 'b')
+    const deps = createDeps([b], [a.path, b.path])
+    await createContextActions(deps)('move-trash', a)
+    expect(moveToTrashManyMock).toHaveBeenCalledWith([a.path], expect.any(String))
+  })
+
+  it('ranks a copied path above what another application copied earlier', async () => {
+    resetSystemClipboardSyncForTests()
+    const entry = fileEntry('/tmp/a.txt', 'a.txt')
+    getSystemClipboardPathsMock.mockResolvedValue({ mode: 'cut', paths: ['/home/u/older.txt'] })
+    await createContextActions(createDeps([entry], [entry.path]))('copy-path', entry)
+    expect(await foreignSystemClipboard()).toBeNull()
+    getSystemClipboardPathsMock.mockResolvedValue({ mode: 'copy', paths: ['/home/u/newer.txt'] })
+    expect(await foreignSystemClipboard()).toEqual({ mode: 'copy', paths: ['/home/u/newer.txt'] })
   })
 
   it('acts only on the right-clicked item when it is outside the current selection', async () => {
@@ -205,7 +236,7 @@ describe('createContextActions', () => {
     )
   })
 
-  it('shows a recovery toast and skips reload when restore fails in trash view', async () => {
+  it('reports a failed restore and still shows what was restored', async () => {
     restoreTrashItemsMock.mockRejectedValueOnce(new Error('restore blocked'))
     const entry = { ...fileEntry('/tmp/a.txt', 'a.txt'), trash_id: 'trash-a' }
     const deps = createDeps([entry], [entry.path], 'trash')
@@ -214,8 +245,16 @@ describe('createContextActions', () => {
     await handle('restore', entry)
 
     expect(restoreTrashItemsMock).toHaveBeenCalledWith(['trash-a'])
-    expect(deps.reloadCurrent).not.toHaveBeenCalled()
-    expect(deps.showToast).toHaveBeenCalledWith('Restore failed: restore blocked')
+    expect(deps.reloadCurrent).toHaveBeenCalledOnce()
+    expect(deps.showToast).toHaveBeenCalledExactlyOnceWith('Restore failed: restore blocked')
+  })
+
+  it('does not call a completed restore failed when the listing cannot be refreshed', async () => {
+    const entry = { ...fileEntry('/tmp/a.txt', 'a.txt'), trash_id: 'trash-a' }
+    const deps = createDeps([entry], [entry.path], 'trash')
+    deps.reloadCurrent.mockRejectedValueOnce(new Error('listing unavailable'))
+    await createContextActions(deps)('restore', entry)
+    expect(deps.showToast).toHaveBeenCalledExactlyOnceWith('Restore completed, but refresh failed. Press F5 to refresh.')
   })
 
   it('shows the purge error and refreshes potentially partial results in trash view', async () => {

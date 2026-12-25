@@ -144,7 +144,7 @@ export class NativeUi {
         return { current: document.querySelector('main.shell')?.dataset.currentPath,
           view: collection?.classList.contains('grid') ? 'grid' : 'list',
           paths: collection ? [...collection.querySelectorAll('[data-path]')].filter(visible).map(node => node.dataset.path) : [],
-          empty: collection?.textContent.includes('No items here.') ?? false }
+          empty: Boolean(collection?.querySelector(':scope > .muted')) }
       })
       // Resolve immediately on an outside observation, then throw outside the
       // WebDriver predicate so a scope failure cannot be swallowed/retried.

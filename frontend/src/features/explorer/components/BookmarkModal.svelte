@@ -1,5 +1,6 @@
 <script lang="ts">
   import ModalShell from '../../../shared/ui/ModalShell.svelte'
+  import { visibleText } from '../../../shared/ui/visibleText'
 
   export let open = false
   export let entryName = ''
@@ -13,7 +14,7 @@
   <ModalShell open={open} onClose={onCancel} initialFocusSelector="input">
     <svelte:fragment slot="header">Add bookmark</svelte:fragment>
 
-    <p class="muted">Name the bookmark for "{entryName}".</p>
+    <p class="muted">Name the bookmark for "{visibleText(entryName)}".</p>
     <input
       id="bookmark-name-input"
       autocomplete="off"

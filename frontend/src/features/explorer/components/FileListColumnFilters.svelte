@@ -274,6 +274,7 @@
 
 <ColumnFilterMenu
   open={filterMenuOpen}
+  label={`Filter by ${filterMenuField === 'modified' ? 'date modified' : filterMenuField ?? 'name'}`}
   loading={
     loading ||
     columnFacetsLoading ||

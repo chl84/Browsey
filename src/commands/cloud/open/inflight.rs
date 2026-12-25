@@ -63,13 +63,23 @@ where
     F: FnOnce() -> CloudCommandResult<PathBuf>,
 {
     let key = materialize_inflight_key(path, snapshot.size, snapshot.modified.as_deref());
-    if let Some(rx) = register_materialize_waiter(&key) {
-        return wait_for_materialize_result(path, &key, rx, cancel);
+    while let Some(rx) = register_materialize_waiter(&key) {
+        match wait_for_materialize_result(path, &key, rx, cancel) {
+            // Only the request that led the download was cancelled. Lead it from here, or
+            // wait for whoever does so first.
+            Err(error)
+                if error.code() == CloudCommandErrorCode::Cancelled && !is_cancelled(cancel) => {}
+            result => return result,
+        }
     }
     let guard = InflightLeaderGuard::new(&key);
     let result = do_materialize();
     guard.finish(result.clone());
     result
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|token| token.load(Ordering::Relaxed))
 }
 
 fn materialize_inflight_key(
@@ -123,7 +133,7 @@ pub(super) fn wait_for_materialize_result(
 ) -> CloudCommandResult<PathBuf> {
     let deadline = Instant::now() + MATERIALIZE_WAIT_TIMEOUT;
     loop {
-        if cancel.is_some_and(|token| token.load(Ordering::Relaxed)) {
+        if is_cancelled(cancel) {
             return Err(CloudCommandError::new(
                 CloudCommandErrorCode::Cancelled,
                 "Cloud file materialization cancelled",

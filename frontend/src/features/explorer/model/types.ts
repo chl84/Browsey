@@ -43,6 +43,8 @@ export type Listing = {
   current: string
   entries: Entry[]
   pendingMetadataPaths?: string[]
+  /** Items left out because their names are not valid UTF-8. */
+  unrepresentableNames?: number
 }
 
 export type SortField = 'name' | 'type' | 'modified' | 'size'
@@ -75,6 +77,8 @@ export type Partition = {
   path: string
   fs?: string
   removable?: boolean
+  /** On a USB drive that may be formatted. A removable volume can also be on an internal drive. */
+  formattable?: boolean
   /** Total block-volume capacity, not free space; omitted when unknown or redundant with root. */
   sizeBytes?: number | null
 }

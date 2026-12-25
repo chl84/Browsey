@@ -1,5 +1,6 @@
 import { writable } from 'svelte/store'
 import { getErrorMessage } from '@/shared/lib/error'
+import { cloudDisplayPath } from '../cloudPaths'
 import { createFile } from '../services/files.service'
 
 type Deps = {
@@ -16,6 +17,7 @@ export type NewFileState = {
 export const createNewFileModal = (deps: Deps) => {
   const { getCurrentPath, loadPath, showToast } = deps
   const state = writable<NewFileState>({ open: false, error: '' })
+  let folder: string | null = null
   let busy = false
   let dialogGeneration = 0
 
@@ -23,6 +25,8 @@ export const createNewFileModal = (deps: Deps) => {
 
   const open = () => {
     ++dialogGeneration
+    // A slow navigation can finish behind the dialog. Create where the user asked for it.
+    folder = getCurrentPath()
     state.set({ open: true, error: '' })
     return defaultName()
   }
@@ -38,7 +42,7 @@ export const createNewFileModal = (deps: Deps) => {
       state.update((s) => ({ ...s, error: 'File name cannot be empty' }))
       return null
     }
-    const base = getCurrentPath()
+    const base = folder
     if (!base) {
       showToast('No current path')
       return null
@@ -55,7 +59,7 @@ export const createNewFileModal = (deps: Deps) => {
         catch {
           if (getCurrentPath() === base) showToast('File created, but refresh failed. Press F5 to refresh.')
         }
-      }
+      } else showToast(`File created in ${cloudDisplayPath(base)}`)
       return created
     } catch (err) {
       const msg = getErrorMessage(err)

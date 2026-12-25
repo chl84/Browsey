@@ -160,3 +160,44 @@ describe('ComboBox action selection', () => {
     expect(button.getAttribute('aria-expanded')).toBe('false')
   })
 })
+
+describe('ComboBox for assistive technology', () => {
+  const label = () => {
+    const element = document.createElement('div')
+    element.id = 'density-label'
+    element.textContent = 'Density'
+    document.body.append(element)
+  }
+  const nameOf = (element: Element) => element.getAttribute('aria-labelledby')!.split(' ')
+    .map(id => document.getElementById(id)!.textContent!.trim()).join(' ')
+
+  it('is named by its label and value, and follows the highlighted option', async () => {
+    label()
+    components.push(mount(ComboBox, { target: document.body, props: { options, value: '3', ariaLabelledby: 'density-label' } }))
+    await tick()
+    const button = document.querySelector('.combo-btn')!
+    expect(button.getAttribute('role')).toBe('combobox')
+    expect(nameOf(button)).toBe('Density Option 3')
+    expect(button.hasAttribute('aria-activedescendant')).toBe(false)
+    await press(button, 'ArrowDown')
+    const active = document.getElementById(button.getAttribute('aria-activedescendant')!)!
+    expect(active.classList.contains('active')).toBe(true)
+    expect(active.textContent!.trim()).toBe('Option 4')
+  })
+
+  it('moves that role to the search field of a searchable list', async () => {
+    label()
+    components.push(mount(ComboBox, { target: document.body,
+      props: { options, value: '3', searchable: true, searchPlaceholder: 'Search users', ariaLabelledby: 'density-label' } }))
+    await tick()
+    const button = document.querySelector<HTMLButtonElement>('.combo-btn')!
+    expect(button.hasAttribute('role')).toBe(false)
+    expect(nameOf(button)).toBe('Density Option 3')
+    button.click()
+    await flushDropdown()
+    const search = document.querySelector('.combo-search')!
+    expect(search.getAttribute('role')).toBe('combobox')
+    expect(search.getAttribute('aria-label')).toBe('Search users')
+    expect(document.getElementById(search.getAttribute('aria-activedescendant')!)!.textContent!.trim()).toBe('Option 3')
+  })
+})

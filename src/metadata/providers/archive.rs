@@ -1,10 +1,10 @@
 use crate::metadata::types::{ExtraMetadataField, ExtraMetadataSection};
 use crate::metadata::{MetadataError, MetadataErrorCode, MetadataResult};
-use bzip2::read::BzDecoder;
-use flate2::read::GzDecoder;
-use std::io::{self, BufReader, Read};
+use bzip2::read::MultiBzDecoder;
+use flate2::read::MultiGzDecoder;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use tar::Archive;
+use tar::{Archive, Entries};
 use xz2::read::XzDecoder;
 use zip::ZipArchive;
 use zstd::stream::read::Decoder as ZstdDecoder;
@@ -41,6 +41,12 @@ impl<R: Read> Read for BoundedMetadataReader<R> {
             return Err(io::Error::other("Archive metadata scan size cap exceeded"));
         }
         Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for BoundedMetadataReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position)
     }
 }
 
@@ -194,10 +200,14 @@ fn tar_metrics(path: &Path, kind: ArchiveKind) -> MetadataResult<(u64, u64)> {
     })?;
     let reader = BufReader::new(file);
     match kind {
-        ArchiveKind::Tar => tar_metrics_with_reader(reader),
-        ArchiveKind::TarGz => tar_metrics_with_reader(GzDecoder::new(reader)),
-        ArchiveKind::TarBz2 => tar_metrics_with_reader(BzDecoder::new(reader)),
-        ArchiveKind::TarXz => tar_metrics_with_reader(XzDecoder::new(reader)),
+        ArchiveKind::Tar => {
+            // Skips the contents, so the size cap only counts headers.
+            let bounded = BoundedMetadataReader::new(reader, MAX_METADATA_TAR_STREAM_BYTES);
+            count_tar_entries(Archive::new(bounded).entries_with_seek())
+        }
+        ArchiveKind::TarGz => tar_metrics_with_reader(MultiGzDecoder::new(reader)),
+        ArchiveKind::TarBz2 => tar_metrics_with_reader(MultiBzDecoder::new(reader)),
+        ArchiveKind::TarXz => tar_metrics_with_reader(XzDecoder::new_multi_decoder(reader)),
         ArchiveKind::TarZstd => {
             let decoder = ZstdDecoder::new(reader).map_err(|error| {
                 MetadataError::from_external_message(format!("Failed to read zstd stream: {error}"))
@@ -212,15 +222,16 @@ fn tar_metrics(path: &Path, kind: ArchiveKind) -> MetadataResult<(u64, u64)> {
 }
 
 fn tar_metrics_with_reader<R: Read>(reader: R) -> MetadataResult<(u64, u64)> {
-    let mut archive = Archive::new(BoundedMetadataReader::new(
-        reader,
-        MAX_METADATA_TAR_STREAM_BYTES,
-    ));
+    let bounded = BoundedMetadataReader::new(reader, MAX_METADATA_TAR_STREAM_BYTES);
+    count_tar_entries(Archive::new(bounded).entries())
+}
+
+fn count_tar_entries<R: Read>(iter: io::Result<Entries<'_, R>>) -> MetadataResult<(u64, u64)> {
     let mut entries = 0u64;
     let mut seen_total = 0u64;
     let mut uncompressed = 0u64;
 
-    let iter = archive.entries().map_err(|error| {
+    let iter = iter.map_err(|error| {
         MetadataError::from_external_message(format!("Failed to iterate tar entries: {error}"))
     })?;
     for entry_result in iter {

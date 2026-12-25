@@ -1,11 +1,13 @@
-import { getErrorMessage } from '@/shared/lib/error'
+import { getErrorCode, getErrorMessage } from '@/shared/lib/error'
 import type { Entry } from '../model/types'
 import type { CurrentView } from '../context/createContextActions'
 import type { DeleteConfirmMode } from '../modals/deleteConfirmModal'
 import type { ActivityApi } from '../hooks/createActivity'
 import { mustUsePermanentDelete } from '../helpers/deletionPolicy'
-import { writeSystemClipboard } from './systemClipboardSync'
-import { deleteEntries, moveToTrashMany, purgeTrashItems, needsNetworkDeleteConfirmation } from '../services/trash.service'
+import { markSystemClipboardOlder, writeSystemClipboard } from './systemClipboardSync'
+import {
+  deleteEntries, moveToTrashMany, purgeTrashItems, needsNetworkDeleteConfirmation, needsUndoConfirmation,
+} from '../services/trash.service'
 import type { ClipboardApi } from './createClipboard'
 
 type Deps = {
@@ -14,7 +16,7 @@ type Deps = {
   currentView: () => CurrentView
   getCurrentPath: () => string
   confirmDeleteEnabled: () => boolean
-  confirmDelete: (entries: Entry[], mode?: DeleteConfirmMode) => void
+  confirmDelete: (entries: Entry[], mode?: DeleteConfirmMode, reason?: string) => void
   isDeletionBusy?: () => boolean
   reloadCurrent: () => Promise<void>
   showToast: (message: string, durationMs?: number) => void
@@ -38,7 +40,10 @@ export const createSelectionActions = (deps: Deps) => {
       return false
     }
     showToast(label, 1500)
-    if (!paths.some(isCloudPath)) {
+    if (paths.some(isCloudPath)) {
+      // Other applications cannot use cloud paths, so the selection stays in this window.
+      markSystemClipboardOlder()
+    } else {
       // Failure here must not discard Browsey's already populated clipboard.
       void writeSystemClipboard(paths, mode).catch(error => {
         showToast(`${label} (system clipboard unavailable: ${getErrorMessage(error)})`, 2500)
@@ -48,7 +53,11 @@ export const createSelectionActions = (deps: Deps) => {
   }
 
   const remove = async (entries: Entry[], permanent: boolean, alwaysConfirm = false, trashOnly = false) => {
-    if ((!trashOnly && currentView() === 'network') || entries.length === 0 || deleting || deps.isDeletionBusy?.()) return false
+    if ((!trashOnly && currentView() === 'network') || entries.length === 0) return false
+    if (deleting || deps.isDeletionBusy?.()) {
+      showToast('Wait for the current deletion to finish or cancel it first.')
+      return false
+    }
     // Drop sources carry real storage paths, independent of the view currently
     // open. A drop while browsing Wastebasket must never become a purge.
     const inTrash = !trashOnly && currentView() === 'trash'
@@ -70,16 +79,27 @@ export const createSelectionActions = (deps: Deps) => {
     const isSameLocation = () => getCurrentPath() === location && currentView() === view
     deleting = true
     let completed = false
-    let networkConfirmation: DeleteConfirmMode | null = null
+    let cancelled = false
+    let finishedItems = 0
+    let confirmation: Parameters<Deps['confirmDelete']> | null = null
+    const onCancel = () => {
+      cancelled = true
+      void activityApi.requestCancel(event)
+    }
     try {
-      await activityApi.start(label, event, inTrash ? undefined : () => void activityApi.requestCancel(event), { completeOnReply: cloud })
+      await activityApi.start(label, event, inTrash ? undefined : onCancel, {
+        completeOnReply: cloud,
+        onProgress: payload => { if (payload.unit === 'items') finishedItems = payload.items },
+      })
+      const isCancelled = () => cancelled
       if (inTrash) {
         await purgeTrashItems(entries.map(entry => entry.trash_id ?? entry.path))
       } else if (permanent) {
-        if (cloud) await deleteEntries(paths, event, false, payload => activityApi.reportProgress(event, payload))
-        else await deleteEntries(paths, event)
+        await deleteEntries(paths, event, {
+          isCancelled, onProgress: payload => activityApi.reportProgress(event, payload),
+        })
       } else {
-        await moveToTrashMany(paths, event)
+        await moveToTrashMany(paths, event, { isCancelled, finishedItems: () => finishedItems })
       }
       completed = true
       if (cloud && !effectivePermanent) showToast('Moved to cloud trash. Restore items from the provider website.')
@@ -99,7 +119,11 @@ export const createSelectionActions = (deps: Deps) => {
       return true
     } catch (error) {
       if (!trashOnly && !inTrash && needsNetworkDeleteConfirmation(error)) {
-        networkConfirmation = permanent ? 'network' : 'network-trash'
+        confirmation = [entries, permanent ? 'network' : 'network-trash']
+        return true
+      }
+      if (permanent && needsUndoConfirmation(error)) {
+        confirmation = [entries, 'without-undo', getErrorMessage(error)]
         return true
       }
       // Refresh partial results without replacing the original failure or retrying.
@@ -110,7 +134,9 @@ export const createSelectionActions = (deps: Deps) => {
         if (cloud) void refreshPartial()
         else await refreshPartial()
       }
-      showToast(`${permanent || inTrash ? 'Delete failed' : 'Move to trash failed'}: ${getErrorMessage(error)}`)
+      const message = getErrorMessage(error)
+      if (getErrorCode(error) === 'cancelled') showToast(message)
+      else showToast(`${permanent || inTrash ? 'Delete failed' : 'Move to trash failed'}: ${message}`)
       return false
     } finally {
       try {
@@ -121,7 +147,7 @@ export const createSelectionActions = (deps: Deps) => {
       }
       // A fast confirmation can start the next operation immediately. Do not
       // let the old listener cleanup or clearNow remove that new progress UI.
-      if (networkConfirmation) confirmDelete(entries, networkConfirmation)
+      if (confirmation) confirmDelete(...confirmation)
     }
   }
 

@@ -43,7 +43,10 @@ use pathing::{
 
 const CHUNK: usize = 4 * 1024 * 1024;
 const FILE_READ_BUF: usize = 256 * 1024;
-const ZIP64_LIMIT: u64 = 0xFFFF_FFFF;
+/// From this size on, an entry gets the ZIP64 fields that allow more than 4 GiB. They have to
+/// be there before the size after compression is known, and data that does not compress
+/// becomes up to 5 bytes larger for every 31 KiB.
+const ZIP64_LIMIT: u64 = 0xFFFF_FFFF - 0xFFFF_FFFF / 1000;
 const COMPRESS_CANCEL_CHECK_INTERVAL_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
 #[derive(Debug, Clone)]
@@ -75,7 +78,11 @@ fn metadata_mode(_meta: &fs::Metadata) -> Option<u32> {
 }
 
 fn system_time_to_zip_datetime(time: SystemTime) -> Option<ZipDateTime> {
-    let dt: ChronoDateTime<Local> = time.into();
+    // ZIP dates start in 1980 and end in 2107. Converting a date far outside that range panics.
+    let seconds = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let dt = ChronoDateTime::from_timestamp(i64::try_from(seconds).ok()?, 0)
+        .filter(|dt| dt.year() <= 2108)?
+        .with_timezone(&Local);
     ZipDateTime::from_date_and_time(
         dt.year() as u16,
         dt.month() as u8,
@@ -428,6 +435,7 @@ async fn compress_entries_impl(
     password: Option<Zeroizing<String>>,
 ) -> CompressResult<String> {
     let task = tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = crate::tasks::mutations::begin("Creating archive");
         do_compress(
             Some(app),
             cancel_state,
@@ -658,18 +666,18 @@ fn do_compress_with_cancel(
 
     match result {
         Ok(_) => {
-            let backup = temp_backup_path(&dest).map_err(|e| {
-                CompressError::new(
-                    CompressErrorCode::TaskFailed,
-                    format!("Cannot allocate undo backup: {e}"),
-                )
-            })?;
             cleanup.disarm();
-            let _ = undo.record_applied(Action::Create {
-                path: dest.clone(),
-                backup,
-            });
-            Ok(dest.to_string_lossy().into_owned())
+            let output = dest.to_string_lossy().into_owned();
+            let backup = match temp_backup_path(&dest) {
+                Ok(backup) => backup,
+                Err(error) => {
+                    // The archive is complete. A full home disk must not cost the user this work.
+                    tracing::warn!(%error, "archive created without undo");
+                    return Ok(output);
+                }
+            };
+            let _ = undo.record_applied(Action::created(dest.clone(), backup));
+            Ok(output)
         }
         Err(e) => Err(e),
     }

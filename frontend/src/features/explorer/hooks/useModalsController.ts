@@ -101,7 +101,8 @@ export const useModalsController = ({
     openCheckDuplicates: (entry: Entry) => checkDuplicatesModal.open(entry),
     startRename: (entry: Entry) => renameModal.open(entry),
     startAdvancedRename: (entries: Entry[]) => advancedRenameModal.open(entries),
-    confirmDelete: (entries: Entry[], mode: DeleteConfirmMode = 'default') => deleteModal.open(entries, mode),
+    confirmDelete: (entries: Entry[], mode: DeleteConfirmMode = 'default', reason?: string) =>
+      deleteModal.open(entries, mode, reason),
     openProperties: (entries: Entry[]) => propertiesModal.open(entries),
   }
 

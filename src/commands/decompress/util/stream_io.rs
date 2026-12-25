@@ -1,13 +1,10 @@
-use super::{ExtractBudget, CHUNK};
-use crate::commands::decompress::error::DecompressResult;
+use super::ExtractBudget;
 use crate::runtime_lifecycle;
 use serde::Serialize;
 #[cfg(test)]
 use std::cell::RefCell;
 use std::{
-    fs::File,
-    io::{self, BufReader, Read, Write},
-    path::Path,
+    io::{self, Read, Write},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -22,11 +19,13 @@ thread_local! {
     static COPY_CANCEL_AFTER_WRITES_FOR_TESTS: RefCell<Option<(usize, usize)>> = const { RefCell::new(None) };
 }
 
-#[derive(Serialize, Clone, Copy)]
+#[derive(Serialize, Clone)]
 struct ExtractProgressPayload {
     bytes: u64,
     total: u64,
     finished: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
 }
 
 #[derive(Clone)]
@@ -37,6 +36,8 @@ pub(crate) struct ProgressEmitter {
     done: Arc<AtomicU64>,
     last_emit: Arc<AtomicU64>,
     last_emit_time_ms: Arc<AtomicU64>,
+    /// The window shows that an archive is being read, not yet that it is extracted.
+    reading: Arc<AtomicBool>,
 }
 
 impl ProgressEmitter {
@@ -48,7 +49,31 @@ impl ProgressEmitter {
             done: Arc::new(AtomicU64::new(0)),
             last_emit: Arc::new(AtomicU64::new(0)),
             last_emit_time_ms: Arc::new(AtomicU64::new(0)),
+            reading: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Tells how much of a compressed archive has been read before anything is extracted.
+    pub(crate) fn reading(&self, read: u64, size: u64) {
+        let now_ms = current_millis();
+        let last_time = self.last_emit_time_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_time) < 1000 {
+            return;
+        }
+        self.last_emit_time_ms.store(now_ms, Ordering::Relaxed);
+        self.reading.store(true, Ordering::Relaxed);
+        let bytes = self.done.load(Ordering::Relaxed);
+        let _ = runtime_lifecycle::emit_if_running(
+            &self.app,
+            &self.event,
+            ExtractProgressPayload {
+                bytes,
+                // Without a total, the bar does not claim that nothing happens yet.
+                total: if bytes == 0 { 0 } else { self.total },
+                finished: false,
+                phase: Some(reading_phase(read, size)),
+            },
+        );
     }
 
     pub(crate) fn add(&self, delta: u64) {
@@ -79,6 +104,10 @@ impl ProgressEmitter {
                     bytes: done,
                     total: self.total,
                     finished: false,
+                    phase: self
+                        .reading
+                        .swap(false, Ordering::Relaxed)
+                        .then(|| "Extracting…".to_owned()),
                 },
             );
         }
@@ -96,9 +125,15 @@ impl ProgressEmitter {
                 bytes: done,
                 total: self.total,
                 finished: true,
+                phase: None,
             },
         );
     }
+}
+
+fn reading_phase(read: u64, size: u64) -> String {
+    let percent = u128::from(read) * 100 / u128::from(size.max(1));
+    format!("Reading archive… {}%", percent.min(100))
 }
 
 pub(crate) fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -159,14 +194,6 @@ pub(crate) fn copy_with_progress<R: Read, W: Write>(
     check_cancel(cancel)?;
     writer.flush()?;
     Ok(written)
-}
-
-pub(crate) fn open_buffered_file(
-    path: &Path,
-    action: &'static str,
-) -> DecompressResult<BufReader<File>> {
-    let file = crate::fs_utils::open_regular_file_nofollow(path).map_err(map_io(action))?;
-    Ok(BufReader::with_capacity(CHUNK, file))
 }
 
 pub(crate) fn current_millis() -> u64 {

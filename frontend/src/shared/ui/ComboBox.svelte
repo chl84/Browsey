@@ -15,6 +15,8 @@
   export let emptyLabel = 'No options available'
   export let noMatchesLabel = 'No matches'
   export let ariaLabel: string | undefined = undefined
+  /** Id of the visible label. The current value is read after it. */
+  export let ariaLabelledby: string | undefined = undefined
   export let resetOnSelect = false
   export let fixedDropdown = false
 
@@ -33,6 +35,7 @@
   let openDirection: 'down' | 'up' = 'down'
   let listMaxHeight = 240
   const listId = `combo-list-${++nextListId}`
+  const valueId = `${listId}-value`
   let popupLeft = 0
   let popupTop = 0
   let popupWidth = 240
@@ -62,6 +65,9 @@
     }
   }
 
+  // Focus stays on the button or the search field, so this tells which option the arrow keys are on.
+  $: activeOptionId = open && highlighted >= 0 ? `${listId}-${highlighted}` : undefined
+
   const revealHighlightedOption = () => {
     if (!open || !listEl) return
     const option = listEl.querySelector<HTMLElement>('.active')
@@ -81,9 +87,10 @@
     void tick().then(revealHighlightedOption)
   }
 
-  const focusSearchInput = () => {
+  const focusSearchInput = async () => {
     if (!searchable) return
-    void tick().then(() => searchInputEl?.focus())
+    await tick()
+    searchInputEl?.focus()
   }
 
   const updateDropdownPlacement = async () => {
@@ -100,9 +107,15 @@
     const gap = 2
     const searchHeight = searchable ? 42 : 0
     const minListHeight = 80
+    const spaceWithin = (top: number, bottom: number) => ({
+      spaceAbove: Math.max(0, triggerRect.top - Math.max(0, top) - gap),
+      spaceBelow: Math.max(0, Math.min(viewportHeight, bottom) - triggerRect.bottom - gap),
+    })
+    // A fixed list stays inside its dialog when it fits there, and may leave a small one.
     const modalRect = fixedDropdown ? rootEl.closest('.modal')?.getBoundingClientRect() : undefined
-    const spaceAbove = Math.max(0, triggerRect.top - Math.max(0, modalRect?.top ?? 0) - gap)
-    const spaceBelow = Math.max(0, Math.min(viewportHeight, modalRect?.bottom ?? viewportHeight) - triggerRect.bottom - gap)
+    const inModal = modalRect && spaceWithin(modalRect.top, modalRect.bottom)
+    const { spaceAbove, spaceBelow } = inModal && Math.max(inModal.spaceAbove, inModal.spaceBelow) >= wrapRect.height
+      ? inModal : spaceWithin(0, viewportHeight)
     const preferredDirection =
       spaceBelow >= wrapRect.height || spaceBelow >= spaceAbove ? 'down' : 'up'
 
@@ -124,8 +137,8 @@
     open = true
     popupReady = false
     highlighted = currentIndex()
-    focusSearchInput()
-    void tick().then(() => updateDropdownPlacement())
+    // A fixed list is hidden until it is placed, and a hidden field cannot take the focus.
+    void tick().then(updateDropdownPlacement).then(focusSearchInput)
   }
 
   const closeDropdown = () => {
@@ -258,18 +271,19 @@
   <button
     type="button"
     class="combo-btn"
-    role={resetOnSelect ? 'combobox' : undefined}
+    role={searchable ? undefined : 'combobox'}
     aria-label={ariaLabel}
+    aria-labelledby={ariaLabelledby ? `${ariaLabelledby} ${valueId}` : undefined}
     aria-haspopup="listbox"
     aria-expanded={open}
     aria-controls={open ? listId : undefined}
-    aria-activedescendant={resetOnSelect && open && highlighted >= 0 ? `${listId}-${highlighted}` : undefined}
+    aria-activedescendant={searchable ? undefined : activeOptionId}
     bind:this={triggerEl}
     disabled={disabled}
     on:click={onToggle}
     on:keydown={handleKeydown}
   >
-    <span class="combo-label">
+    <span class="combo-label" id={valueId}>
       {#if value && selectedOption}
         {selectedOption.label}
       {:else}
@@ -287,6 +301,12 @@
           <input
             class="combo-search"
             type="text"
+            role="combobox"
+            aria-label={searchPlaceholder}
+            aria-autocomplete="list"
+            aria-expanded="true"
+            aria-controls={listId}
+            aria-activedescendant={activeOptionId}
             bind:value={searchQuery}
             bind:this={searchInputEl}
             placeholder={searchPlaceholder}

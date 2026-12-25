@@ -1,5 +1,6 @@
 import { get, writable } from 'svelte/store'
 import { onDestroy } from 'svelte'
+import { normalizePath } from '../utils'
 import { fileDragPayload, fileDragStartMode, hasNativeFileDragBridge } from './fileDragPayload'
 
 export type DragState = {
@@ -7,16 +8,6 @@ export type DragState = {
   paths: string[]
   target: string | null
   position: { x: number; y: number }
-}
-
-const normalizePath = (p: string) => {
-  if (!p) return ''
-  const withSlashes = p.replace(/\\/g, '/')
-  const trimmed = withSlashes.replace(/\/+$/, '')
-  if (trimmed.length === 0) {
-    return withSlashes.startsWith('/') ? '/' : ''
-  }
-  return trimmed
 }
 
 const isSubPath = (parent: string, child: string) => {

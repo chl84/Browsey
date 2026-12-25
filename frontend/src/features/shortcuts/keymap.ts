@@ -108,6 +108,14 @@ const normalizeKeyToken = (token: string): string | null => {
   }
 }
 
+// These keys move focus, activate controls and scroll, so on their own they are never a shortcut.
+const NAVIGATION_KEYS = new Set([
+  'tab', 'enter', 'space', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'home', 'end', 'pageup', 'pagedown',
+])
+
+/** Whether a key only makes a shortcut together with Ctrl/Cmd or Alt. */
+const needsModifier = (key: string) => /^[a-z0-9]$/.test(key) || NAVIGATION_KEYS.has(key)
+
 const displayKeyToken = (token: string): string => {
   if (token.length === 1) return token.toUpperCase()
   if (/^f[1-9][0-9]?$/.test(token) || /^f2[0-4]$/.test(token)) return token.toUpperCase()
@@ -176,7 +184,7 @@ const parseAccelerator = (accelerator: string): ParsedAccelerator | null => {
   }
 
   if (!key) return null
-  if (key.length === 1 && /^[a-z0-9]$/.test(key) && !ctrl && !alt) return null
+  if (needsModifier(key) && !ctrl && !alt) return null
 
   return { ctrl, alt, shift, key }
 }
@@ -189,6 +197,9 @@ const eventToKeyToken = (event: KeyboardEvent): string | null => {
     return null
   }
   if (lowered === ' ') return 'space'
+  // A layout without Latin letters still has them on the physical keys.
+  const physical = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(event.code ?? '')
+  if (physical && !/[\p{Script=Latin}\p{ASCII}]/u.test(raw)) return (physical[1] ?? physical[2]).toLowerCase()
   return normalizeKeyToken(raw)
 }
 
@@ -199,9 +210,7 @@ export const keyboardEventToAccelerator = (event: KeyboardEvent): string | null 
   const alt = event.altKey
   const shift = event.shiftKey
 
-  if (key.length === 1 && /^[a-z0-9]$/.test(key) && !ctrl && !alt) {
-    return null
-  }
+  if (needsModifier(key) && !ctrl && !alt) return null
 
   const parts: string[] = []
   if (ctrl) parts.push('Ctrl')

@@ -15,7 +15,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 vi.mock('./services/activity.service', () => ({ cancelTask: mocks.cancel }))
 vi.mock('./services/trash.service', () => ({
   moveToTrashMany: mocks.move, deleteEntries: vi.fn(), purgeTrashItems: vi.fn(),
-  needsNetworkDeleteConfirmation: () => false,
+  needsNetworkDeleteConfirmation: () => false, needsUndoConfirmation: () => false,
 }))
 vi.mock('./services/clipboard.service', () => ({copyPathsToSystemClipboard: vi.fn(), getSystemClipboardPaths: vi.fn()}))
 beforeEach(() => { vi.useFakeTimers(); vi.clearAllMocks(); mocks.handlers.clear(); mocks.move.mockResolvedValue(undefined) })

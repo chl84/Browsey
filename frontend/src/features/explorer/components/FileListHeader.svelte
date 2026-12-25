@@ -17,7 +17,16 @@
     size: false,
   }
   export let onChangeSort: (field: SortField) => void = () => {}
-  export let onStartResize: (index: number, event: PointerEvent) => void = () => {}
+  export let onStartResize: (index: number, event: PointerEvent | KeyboardEvent) => void = () => {}
+
+  const hasResizer = (col: Column, index: number) => col.resizable !== false && index < cols.length - 1
+
+  // The resize handle is for the pointer. A tab stop of its own for every column would
+  // make the way to the files longer for everyone who uses the keyboard.
+  const resizeWithKeys = (col: Column, index: number, event: KeyboardEvent) => {
+    if (!event.shiftKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
+    if (hasResizer(col, index)) onStartResize(index, event)
+  }
 
   $: hasActiveFilter =
     (filterActive.name ?? false) ||
@@ -54,7 +63,9 @@
             class="header-btn"
             type="button"
             class:active-sort={sortField === col.sort}
+            aria-keyshortcuts={hasResizer(col, idx) ? 'Shift+ArrowLeft Shift+ArrowRight' : undefined}
             on:click={() => onChangeSort(col.sort)}
+            on:keydown={(event) => resizeWithKeys(col, idx, event)}
           >
             <span class="header-label" title={col.label}>{col.label}</span>
             <span
@@ -69,7 +80,7 @@
             class="filter-btn"
             class:active={filterActive[col.sort] ?? false}
             type="button"
-            tabindex="-1"
+            aria-haspopup="dialog"
             aria-label={`Filter ${col.label}`}
             on:mousedown|preventDefault
             on:click|stopPropagation={(event) => {
@@ -87,7 +98,7 @@
           </button>
         </div>
       {/if}
-      {#if col.resizable !== false && idx < cols.length - 1}
+      {#if hasResizer(col, idx)}
         <ColumnResizer onStart={(e) => onStartResize(idx, e)} />
       {/if}
     </div>
@@ -111,6 +122,7 @@
     letter-spacing: 0.02em;
     text-transform: uppercase;
     position: relative;
+    flex-shrink: 0;
     width: max-content;
     box-sizing: border-box;
     border-left: 1px solid transparent;
@@ -222,11 +234,6 @@
     align-items: center;
     justify-content: center;
     flex: 0 0 auto;
-  }
-
-  .filter-btn:focus,
-  .filter-btn:focus-visible {
-    outline: none;
   }
 
   .filter-icon {

@@ -2,6 +2,8 @@ import { getErrorMessage } from '@/shared/lib/error'
 import type { Entry } from '../model/types'
 import type { ClipboardApi } from '../file-ops/createClipboard'
 import type { SelectionActions } from '../file-ops/createSelectionActions'
+import { markSystemClipboardOlder } from '../file-ops/systemClipboardSync'
+import { entriesForAction } from '../selection/selection'
 import {
   restoreTrashItems,
   removeRecent,
@@ -52,26 +54,22 @@ export const createContextActions = (deps: Deps) => {
     if (id.startsWith('divider')) return
     if (!entry) return
 
-    const selectedSet = getSelectedSet()
-    const paths = selectedSet.has(entry.path) ? Array.from(selectedSet) : [entry.path]
-    const filtered = getFilteredEntries()
-    const pathSet = new Set(paths)
-    let selectionEntriesCache: Entry[] | null = null
-    const selectionEntries = () => {
-      if (selectionEntriesCache) return selectionEntriesCache
-      selectionEntriesCache = paths.length > 1 ? filtered.filter((e) => pathSet.has(e.path)) : [entry]
-      return selectionEntriesCache
-    }
+    const entries = entriesForAction(getFilteredEntries(), getSelectedSet(), entry)
+    const paths = entries.map((e) => e.path)
 
     if (id === 'restore') {
       if (currentView() === 'trash') {
-        const ids = selectionEntries().map((e) => e.trash_id ?? e.path)
         try {
-          await restoreTrashItems(ids)
-          await reloadCurrent()
+          await restoreTrashItems(entries.map((e) => e.trash_id ?? e.path))
         } catch (err) {
           showToast(`Restore failed: ${getErrorMessage(err)}`)
+          // Other items can be back in place already.
+          await reloadCurrent().catch(() => {})
+          return
         }
+        await reloadCurrent().catch(() => {
+          showToast('Restore completed, but refresh failed. Press F5 to refresh.')
+        })
       }
       return
     }
@@ -79,6 +77,7 @@ export const createContextActions = (deps: Deps) => {
     if (id === 'copy-path') {
       const result = await clipboard.copyPaths(paths, { writeText: true })
       if (result.ok) {
+        markSystemClipboardOlder()
         showToast('Path copied', 1500)
       } else {
         showToast(`Copy failed: ${result.error}`)
@@ -88,7 +87,6 @@ export const createContextActions = (deps: Deps) => {
 
     if (id === 'remove-recent') {
       if (currentView() === 'recent') {
-        const paths = selectionEntries().map((e) => e.path)
         try {
           await removeRecent(paths)
           await reloadCurrent()
@@ -110,7 +108,7 @@ export const createContextActions = (deps: Deps) => {
     }
 
     if (id === 'cloud-export') {
-      deps.prepareExternalCopy?.(selectionEntries())
+      deps.prepareExternalCopy?.(entries)
       return
     }
 
@@ -124,17 +122,16 @@ export const createContextActions = (deps: Deps) => {
       return
     }
     if (id === 'rename-advanced') {
-      startAdvancedRename(selectionEntries())
+      startAdvancedRename(entries)
       return
     }
 
     if (id === 'compress') {
-      openCompress(selectionEntries())
+      openCompress(entries)
       return
     }
 
     if (id === 'check-duplicates') {
-      const entries = selectionEntries()
       if (entries.length !== 1 || entries[0].kind !== 'file') {
         showToast('Check for Duplicates is available for one file at a time')
         return
@@ -144,22 +141,22 @@ export const createContextActions = (deps: Deps) => {
     }
 
     if (id === 'extract') {
-      await extractEntries(selectionEntries())
+      await extractEntries(entries)
       return
     }
 
     if (id === 'move-trash') {
-      await selectionActions.trash(selectionEntries())
+      await selectionActions.trash(entries)
       return
     }
 
     if (id === 'delete-permanent') {
-      await selectionActions.deletePermanently(selectionEntries())
+      await selectionActions.deletePermanently(entries)
       return
     }
 
     if (id === 'properties') {
-      await openProperties(selectionEntries())
+      await openProperties(entries)
       return
     }
   }

@@ -20,9 +20,10 @@
   <div class="group-heading">Archives</div><div class="group-spacer"></div>
 
   {#if showArchiveNameRow}
-    <div class="form-label">Default archive name</div>
+    <label class="form-label" for="settings-archive-name">Default archive name</label>
     <div class="form-control archive-name">
       <input
+        id="settings-archive-name"
         type="text"
         value={settings.archiveName}
         on:input={(e) => {
@@ -36,9 +37,10 @@
   {/if}
 
   {#if showArchiveLevelRow}
-    <div class="form-label">ZIP level</div>
+    <label class="form-label" for="settings-archive-level">ZIP level</label>
     <div class="form-control">
       <Slider
+        id="settings-archive-level"
         min="0"
         max="9"
         step="1"

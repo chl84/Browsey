@@ -100,14 +100,37 @@ fn load_overrides(conn: &Connection) -> KeymapCoreResult<HashMap<String, String>
         if find_definition(&command_id).is_none() {
             continue;
         }
-        let canonical = accelerator::canonicalize_accelerator(&accelerator).map_err(|error| {
-            KeymapCoreError::from_external_message(format!(
-                "invalid shortcut for '{command_id}': {error}"
-            ))
-        })?;
-        out.insert(command_id, canonical);
+        // An older version may have accepted what is not allowed any more.
+        match accelerator::canonicalize_accelerator(&accelerator) {
+            Ok(canonical) => {
+                out.insert(command_id, canonical);
+            }
+            Err(error) => {
+                tracing::warn!(%command_id, %error, "stored shortcut is replaced by its default")
+            }
+        }
+    }
+    while let Some(command_id) = conflicting_override(&out) {
+        tracing::warn!(%command_id, "stored shortcut is in use elsewhere and replaced by its default");
+        out.remove(&command_id);
     }
     Ok(out)
+}
+
+/// The first stored shortcut that shares its keys with another command. That happens
+/// when a command falls back to a default that was given to another one.
+fn conflicting_override(overrides: &HashMap<String, String>) -> Option<String> {
+    let mut used: HashMap<(&str, &str), &str> = HashMap::new();
+    for def in &SHORTCUT_COMMANDS {
+        let stored = overrides.get(def.id);
+        let accelerator = stored.map_or(def.default_accelerator, String::as_str);
+        if let Some(other) = used.insert((def.context, accelerator), def.id) {
+            // Defaults differ from each other, so at least one of the two was stored.
+            let displaced = if stored.is_some() { def.id } else { other };
+            return Some(displaced.to_string());
+        }
+    }
+    None
 }
 
 fn save_overrides(conn: &Connection, overrides: &HashMap<String, String>) -> KeymapCoreResult<()> {
@@ -175,4 +198,74 @@ pub fn reset_all_shortcuts(conn: &Connection) -> KeymapCoreResult<Vec<ShortcutBi
     let bindings = build_bindings(&overrides)?;
     save_overrides(conn, &overrides)?;
     Ok(bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(bindings: &str) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .unwrap();
+        crate::db::set_setting_string(&conn, SHORTCUTS_SETTING_KEY, bindings).unwrap();
+        conn
+    }
+
+    fn accelerator_of<'a>(bindings: &'a [ShortcutBinding], command_id: &str) -> &'a str {
+        let binding = bindings.iter().find(|b| b.command_id == command_id);
+        &binding.unwrap().accelerator
+    }
+
+    #[test]
+    fn a_stored_binding_that_is_no_longer_allowed_falls_back_alone() {
+        let conn = stored(r#"{"delete_to_wastebasket":"Tab","search":"Ctrl+K"}"#);
+        let bindings = load_shortcuts(&conn).unwrap();
+        assert_eq!(accelerator_of(&bindings, "delete_to_wastebasket"), "Delete");
+        assert_eq!(accelerator_of(&bindings, "search"), "Ctrl+K");
+    }
+
+    #[test]
+    fn a_default_that_returns_displaces_the_command_that_had_taken_it() {
+        let conn = stored(
+            r#"{"delete_to_wastebasket":"Enter","rename":"Delete","refresh":"Ctrl+R","search":"Ctrl+K"}"#,
+        );
+        let bindings = load_shortcuts(&conn).unwrap();
+        for (command_id, accelerator) in [
+            ("delete_to_wastebasket", "Delete"),
+            ("rename", "Ctrl+R"),
+            ("refresh", "F5"),
+            ("search", "Ctrl+K"),
+        ] {
+            assert_eq!(accelerator_of(&bindings, command_id), accelerator);
+        }
+        // Changing another shortcut still works, and stores what is in use now.
+        let bindings = set_shortcut_binding(&conn, "copy", "Ctrl+Insert").unwrap();
+        assert_eq!(accelerator_of(&bindings, "copy"), "Ctrl+Insert");
+        let kept = crate::db::get_setting_string(&conn, SHORTCUTS_SETTING_KEY).unwrap();
+        assert_eq!(
+            kept.as_deref(),
+            Some(r#"{"copy":"Ctrl+Insert","search":"Ctrl+K"}"#)
+        );
+    }
+
+    #[test]
+    fn a_bare_navigation_key_is_refused_for_a_new_binding() {
+        let conn = stored("{}");
+        for key in ["Tab", "Enter", "Space", "ArrowDown", "Shift+Home"] {
+            let error = set_shortcut_binding(&conn, "delete_to_wastebasket", key).unwrap_err();
+            assert_eq!(error.code(), KeymapCoreErrorCode::InvalidAccelerator);
+        }
+        let bindings = load_shortcuts(&conn).unwrap();
+        assert_eq!(accelerator_of(&bindings, "delete_to_wastebasket"), "Delete");
+    }
+
+    #[test]
+    fn default_shortcuts_are_valid_and_differ() {
+        assert_eq!(conflicting_override(&HashMap::new()), None);
+        for def in SHORTCUT_COMMANDS {
+            let canonical = accelerator::canonicalize_accelerator(def.default_accelerator);
+            assert_eq!(canonical.unwrap(), def.default_accelerator);
+        }
+    }
 }

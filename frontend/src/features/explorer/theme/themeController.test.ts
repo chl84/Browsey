@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { contrast } from './iconPalette'
 import type { SystemTheme } from './types'
 import {
   destroyThemeController,
@@ -65,5 +66,26 @@ describe('lasso fill', () => {
     await setThemeMode('system')
     expect(value('--lasso-fill')).toBe('')
     expect(value('--selection-fill')).toBe('')
+  })
+})
+
+describe('focus ring', () => {
+  const surfaces = [palette.darkerBackground, palette.darkBackground, palette.background, palette.lighterBackground]
+
+  it('has the accent of the system theme when that stands out', async () => {
+    await setThemeMode('system')
+    expect(value('--focus-ring-color')).toBe(palette.accent)
+  })
+
+  it.each(['#3b4252', '#191c23', '#4c566a'])('stays visible on every surface with the faint accent %s', async (accent) => {
+    loadSystemTheme.mockResolvedValue({ ...palette, accent })
+    await setThemeMode('system')
+    for (const surface of surfaces) expect(contrast(value('--focus-ring-color'), surface)).toBeGreaterThanOrEqual(3)
+  })
+
+  it('has the fixed colour of the high-contrast theme', async () => {
+    await setThemeMode('system')
+    setThemeHighContrast(true)
+    expect(value('--focus-ring-color')).toBe('')
   })
 })

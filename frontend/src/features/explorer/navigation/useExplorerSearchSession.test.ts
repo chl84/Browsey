@@ -23,7 +23,6 @@ const makeDeps = () => {
     getMode: () => mode,
     isSearchSessionEnabled: () => searchEnabled,
     canUseSearch: () => searchAllowed,
-    cancelSearch: vi.fn(),
     clearSearchResults: vi.fn(),
     setSearchMode: (value: boolean) => {
       searchEnabled = value
@@ -122,5 +121,34 @@ describe('useExplorerSearchSession', () => {
     session.submitPath()
 
     expect(deps.goToPath).toHaveBeenCalledWith('/tmp/workspace')
+  })
+
+  it('leaves search at once, so a late listing cannot replace what is typed meanwhile', async () => {
+    const { deps, setSearchEnabled, getMode } = makeDeps()
+    setSearchEnabled(true)
+    deps.setMode('filter')
+    deps.setPathInput('invoice')
+    let listed!: () => void
+    deps.toggleMode.mockImplementationOnce(() => new Promise<void>(resolve => { listed = resolve }))
+    const leaving = useExplorerSearchSession(deps).transitionToAddressMode({ blur: true })
+    expect(getMode()).toBe('address')
+    expect(deps.getPathInput()).toBe('/home/user')
+    expect(deps.setFilterValue).toHaveBeenLastCalledWith('')
+    expect(deps.blurPathInput).toHaveBeenCalledOnce()
+
+    deps.setPathInput('/home/user/Pho')
+    listed()
+    await leaving
+    expect(deps.getPathInput()).toBe('/home/user/Pho')
+    expect(deps.blurPathInput).toHaveBeenCalledOnce()
+  })
+
+  it('does not list the folder again when a navigation has already ended the search', async () => {
+    const { deps, setSearchEnabled } = makeDeps()
+    setSearchEnabled(true)
+    await useExplorerSearchSession(deps).resetInputModeForNavigation(true, '/home/user/Photos')
+    expect(deps.isSearchSessionEnabled()).toBe(false)
+    expect(deps.toggleMode).not.toHaveBeenCalled()
+    expect(deps.getPathInput()).toBe('/home/user/Photos')
   })
 })

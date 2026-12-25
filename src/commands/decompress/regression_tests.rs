@@ -1,4 +1,5 @@
 use super::*;
+use std::fs::File;
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -562,4 +563,709 @@ fn conflict_rename_preserves_tar_gzip_detection_and_extraction() {
         b"generated"
     );
     assert!(original.exists());
+}
+
+#[test]
+fn multi_stream_bzip2_is_decompressed_completely() {
+    let root = Fixture::new();
+    let path = root.0.join("dump.txt.bz2");
+    let mut bytes = Vec::new();
+    for part in [b"first ", b"second"] {
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        encoder.write_all(part).unwrap();
+        bytes.extend(encoder.finish().unwrap());
+    }
+    fs::write(&path, bytes).unwrap();
+    let result = extract_password(&path, None).unwrap();
+    assert_eq!(fs::read(&result.destination).unwrap(), b"first second");
+}
+
+#[test]
+fn damaged_tar_gzip_is_not_reported_as_success() {
+    let root = Fixture::new();
+    let path = root.0.join("damaged.tar.gz");
+    let encoder =
+        flate2::write::GzEncoder::new(File::create(&path).unwrap(), flate2::Compression::none());
+    let mut archive = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o600);
+    header.set_size(4096);
+    archive
+        .append_data(&mut header, "root/photo.jpg", io::repeat(b'P').take(4096))
+        .unwrap();
+    archive.into_inner().unwrap().finish().unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    let payload = bytes.windows(64).position(|w| w == [b'P'; 64]).unwrap();
+    bytes[payload + 100] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(extract_password(&path, None).is_err());
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+}
+
+#[test]
+fn repeated_tar_member_extracts_the_newest_version() {
+    let root = Fixture::new();
+    let path = root.0.join("backup.tar");
+    let mut archive = tar::Builder::new(File::create(&path).unwrap());
+    for content in [&b"version 1"[..], &b"version 2, current"[..]] {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o600);
+        header.set_size(content.len() as u64);
+        archive
+            .append_data(&mut header, "backup/notes.txt", content)
+            .unwrap();
+    }
+    archive.finish().unwrap();
+    drop(archive);
+    let result = extract_password(&path, None).unwrap();
+    assert_eq!(
+        fs::read(Path::new(&result.destination).join("notes.txt")).unwrap(),
+        b"version 2, current"
+    );
+}
+
+#[test]
+fn tar_hard_links_keep_their_content() {
+    let root = Fixture::new();
+    let path = root.0.join("links.tar");
+    let mut archive = tar::Builder::new(File::create(&path).unwrap());
+    let mut file = tar::Header::new_gnu();
+    file.set_mode(0o600);
+    file.set_size(7);
+    archive
+        .append_data(&mut file, "root/a.txt", &b"content"[..])
+        .unwrap();
+    let mut link = tar::Header::new_gnu();
+    link.set_entry_type(tar::EntryType::Link);
+    link.set_mode(0o600);
+    link.set_size(0);
+    archive
+        .append_link(&mut link, "root/b.txt", "root/a.txt")
+        .unwrap();
+    archive.finish().unwrap();
+    drop(archive);
+    let result = extract_password(&path, None).unwrap();
+    assert_eq!(
+        fs::read(Path::new(&result.destination).join("b.txt")).unwrap(),
+        b"content"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_names_starting_with_a_letter_and_colon_are_kept() {
+    let root = Fixture::new();
+    let path = root.0.join("course.zip");
+    let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+    for name in ["course/A: Intro.txt", "course/B: Intro.txt"] {
+        writer
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(name.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap();
+    let result = extract_password(&path, None).unwrap();
+    assert_eq!(result.skipped_entries, 0);
+    assert!(Path::new(&result.destination)
+        .join("A: Intro.txt")
+        .is_file());
+}
+
+#[test]
+fn git_archive_tarball_has_one_root_and_no_skipped_entries() {
+    let root = Fixture::new();
+    let path = root.0.join("project-1.0.tar");
+    let mut archive = tar::Builder::new(File::create(&path).unwrap());
+    let comment = b"52 comment=0123456789abcdef0123456789abcdef01234567\n";
+    let mut global = tar::Header::new_ustar();
+    global.set_entry_type(tar::EntryType::XGlobalHeader);
+    global.set_mode(0o666);
+    global.set_size(comment.len() as u64);
+    archive
+        .append_data(&mut global, "pax_global_header", &comment[..])
+        .unwrap();
+    let mut file = tar::Header::new_ustar();
+    file.set_mode(0o644);
+    file.set_size(4);
+    archive
+        .append_data(&mut file, "project-1.0/README.md", &b"read"[..])
+        .unwrap();
+    archive.finish().unwrap();
+    drop(archive);
+    let result = extract_password(&path, None).unwrap();
+    assert_eq!(result.skipped_entries, 0);
+    assert!(Path::new(&result.destination).join("README.md").is_file());
+}
+
+#[test]
+fn extraction_restores_modification_times() {
+    let root = Fixture::new();
+    let path = root.0.join("dated.tar");
+    let mut archive = tar::Builder::new(File::create(&path).unwrap());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o600);
+    header.set_size(1);
+    header.set_mtime(1_000_000_000);
+    archive
+        .append_data(&mut header, "root/old.txt", &b"x"[..])
+        .unwrap();
+    archive.finish().unwrap();
+    drop(archive);
+    let result = extract_password(&path, None).unwrap();
+    let modified = fs::metadata(Path::new(&result.destination).join("old.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(
+        modified,
+        UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
+    );
+}
+
+#[test]
+fn undo_takes_back_an_extraction_only_while_it_is_unchanged() {
+    for change in ["none", "rename-undone", "edit"] {
+        let root = Fixture::new();
+        let path = root.0.join("project.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(0o555);
+        writer.add_directory("project/docs/", options).unwrap();
+        writer
+            .start_file("project/docs/plan.txt", options.unix_permissions(0o644))
+            .unwrap();
+        writer.write_all(b"plan").unwrap();
+        writer.finish().unwrap();
+        let undo = UndoState::default();
+        let result = do_extract_impl(
+            None,
+            CancelState::default(),
+            undo.clone(),
+            path.to_string_lossy().into_owned(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let destination = PathBuf::from(result.destination);
+        let plan = destination.join("docs/plan.txt");
+        match change {
+            "none" => {}
+            "rename-undone" => {
+                let (from, to) = (destination.clone(), root.0.join("renamed"));
+                undo.record(Action::Rename { from, to }).unwrap();
+                undo.undo().unwrap();
+            }
+            _ => fs::write(&plan, b"plan with hours of work").unwrap(),
+        }
+        let undone = undo.undo();
+        assert_eq!(undone.is_ok(), change != "edit", "{change}: {undone:?}");
+        assert_eq!(destination.exists(), change == "edit");
+        if change == "edit" {
+            assert_eq!(fs::read(&plan).unwrap(), b"plan with hours of work");
+        } else {
+            undo.redo().unwrap();
+            assert_eq!(fs::read(&plan).unwrap(), b"plan");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let writable = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(destination.join("docs"), writable).unwrap();
+        }
+    }
+}
+
+use super::util::streams::tests::{encode, CODECS};
+
+fn tar_header(mode: u32, size: u64) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(mode);
+    header.set_size(size);
+    header
+}
+
+fn tar_with_files(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = tar::Builder::new(Vec::new());
+    for (name, content) in files {
+        let mut header = tar_header(0o600, content.len() as u64);
+        archive.append_data(&mut header, name, *content).unwrap();
+    }
+    archive.into_inner().unwrap()
+}
+
+fn tar_suffix(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Gzip => "tar.gz",
+        Codec::Bzip2 => "tar.bz2",
+        Codec::Xz => "tar.xz",
+        Codec::Zstd => "tar.zst",
+    }
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+fn at(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+}
+
+#[test]
+fn incomplete_or_damaged_compressed_tars_leave_nothing_behind() {
+    // Everything the tar format needs is intact. Only the end of the stream is wrong.
+    let tar = tar_with_files(&[("root/photo.jpg", &[b'P'; 4096])]);
+    for codec in CODECS {
+        let good = encode(codec, &tar);
+        let mut damaged = good.clone();
+        let checksum = good.len() - 3;
+        damaged[checksum] ^= 0x10;
+        for bytes in [&damaged[..], &good[..good.len() - 1]] {
+            let root = Fixture::new();
+            let path = root.0.join(format!("damaged.{}", tar_suffix(codec)));
+            fs::write(&path, bytes).unwrap();
+            let error = extract_password(&path, None).err().expect("must fail");
+            assert_eq!(error.code_str(), "extract_failed", "{codec:?}: {error}");
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1, "{codec:?}");
+        }
+    }
+}
+
+#[test]
+fn data_after_a_complete_compressed_tar_does_not_matter() {
+    let tar = tar_with_files(&[("root/a.txt", b"content")]);
+    for codec in CODECS {
+        let (first, second) = tar.split_at(700);
+        let streams = [encode(codec, first), encode(codec, second)].concat();
+        for tail in [&[][..], &[0; 10_240], b"appended signature"] {
+            let root = Fixture::new();
+            let path = root.0.join(format!("whole.{}", tar_suffix(codec)));
+            fs::write(&path, [&streams, tail].concat()).unwrap();
+            let result = extract_password(&path, None)
+                .unwrap_or_else(|error| panic!("{codec:?} {}: {error}", tail.len()));
+            let file = Path::new(&result.destination).join("a.txt");
+            assert_eq!(fs::read(file).unwrap(), b"content");
+        }
+        // The same bytes in the middle of the archive are a missing part.
+        let root = Fixture::new();
+        let path = root.0.join(format!("torn.{}", tar_suffix(codec)));
+        fs::write(&path, [&encode(codec, first)[..], b"damaged"].concat()).unwrap();
+        assert!(extract_password(&path, None).is_err(), "{codec:?}");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn hard_links_are_copied_or_counted_but_never_reported_as_symlinks() {
+    let root = Fixture::new();
+    fs::write(root.0.join("outside.txt"), b"outside").unwrap();
+    let path = root.0.join("links.tar");
+    let mut archive = tar::Builder::new(File::create(&path).unwrap());
+    let file = |archive: &mut tar::Builder<File>, name: &str, content: &[u8]| {
+        let mut header = tar_header(0o640, content.len() as u64);
+        header.set_mtime(1_000_000_000);
+        archive.append_data(&mut header, name, content).unwrap();
+    };
+    let link = |archive: &mut tar::Builder<File>, kind, name: &str, target: &str| {
+        let mut header = tar_header(0o640, 0);
+        header.set_entry_type(kind);
+        header.set_mtime(1_000_000_000);
+        archive.append_link(&mut header, name, target).unwrap();
+    };
+    use tar::EntryType::{Link, Symlink};
+    file(&mut archive, "root/a.txt", b"first");
+    link(&mut archive, Link, "root/b.txt", "root/a.txt");
+    link(&mut archive, Link, "root/sub/c.txt", "./root/b.txt");
+    // GNU tar writes this when the same file is named twice.
+    link(&mut archive, Link, "root/a.txt", "root/a.txt");
+    file(&mut archive, "root/a.txt", b"second");
+    link(&mut archive, Symlink, "root/link", "a.txt");
+    link(&mut archive, Link, "root/link2", "root/link");
+    link(&mut archive, Link, "root/missing", "root/nowhere");
+    link(&mut archive, Link, "root/escape", "../outside.txt");
+    archive.finish().unwrap();
+    drop(archive);
+
+    let result = extract_password(&path, None).unwrap();
+    let output = Path::new(&result.destination);
+    assert_eq!(fs::read(output.join("a.txt")).unwrap(), b"second");
+    for name in ["b.txt", "sub/c.txt"] {
+        assert_eq!(fs::read(output.join(name)).unwrap(), b"first", "{name}");
+        assert_eq!(modified(&output.join(name)), at(1_000_000_000), "{name}");
+    }
+    assert_eq!(result.skipped_symlinks, 1);
+    assert_eq!(result.skipped_entries, 3);
+    // Copies, so editing one name leaves the others alone.
+    fs::write(output.join("b.txt"), b"edited").unwrap();
+    assert_eq!(fs::read(output.join("sub/c.txt")).unwrap(), b"first");
+}
+
+const SPARSE_SIZE: u64 = 3 << 20;
+
+fn sparse_tar(pax: bool, map: &str) -> Vec<u8> {
+    let data = [[b'D'; 512], [b'T'; 512]].concat();
+    let mut archive = tar::Builder::new(Vec::new());
+    if pax {
+        let size = SPARSE_SIZE.to_string();
+        archive
+            .append_pax_extensions([
+                ("GNU.sparse.major", &b"1"[..]),
+                ("GNU.sparse.minor", b"0"),
+                ("GNU.sparse.name", b"disk.img"),
+                ("GNU.sparse.realsize", size.as_bytes()),
+                ("mtime", b"1000000000.5"),
+            ])
+            .unwrap();
+        let mut stored = map.as_bytes().to_vec();
+        stored.resize(stored.len().next_multiple_of(512), 0);
+        stored.extend(data);
+        let mut header = tar_header(0o600, stored.len() as u64);
+        archive
+            .append_data(&mut header, "GNUSparseFile.0/disk.img", stored.as_slice())
+            .unwrap();
+    } else {
+        let mut header = tar_header(0o600, data.len() as u64);
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_path("disk.img").unwrap();
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.set_real_size(SPARSE_SIZE);
+        for (area, offset, length) in [(0, 1 << 20, 512), (1, 2 << 20, 512), (2, SPARSE_SIZE, 0)] {
+            gnu.sparse[area].set_offset(offset);
+            gnu.sparse[area].set_length(length);
+        }
+        header.set_cksum();
+        archive.append(&header, data.as_slice()).unwrap();
+    }
+    let mut header = tar_header(0o600, 4);
+    archive
+        .append_data(&mut header, "tail.txt", &b"tail"[..])
+        .unwrap();
+    archive.into_inner().unwrap()
+}
+
+#[test]
+fn sparse_files_are_extracted_with_their_holes() {
+    // GNU tar writes the first form, and bsdtar and `tar --format=posix` the second.
+    for pax in [false, true] {
+        let root = Fixture::new();
+        let path = root.0.join("image.tar");
+        let map = format!("3\n{}\n512\n{}\n512\n{SPARSE_SIZE}\n0\n", 1 << 20, 2 << 20);
+        fs::write(&path, sparse_tar(pax, &map)).unwrap();
+        let result = extract_password(&path, None).unwrap();
+        assert_eq!(result.skipped_entries, 0);
+        let output = Path::new(&result.destination);
+        assert_eq!(output, root.0.join("image"), "pax {pax}");
+        assert_eq!(fs::read(output.join("tail.txt")).unwrap(), b"tail");
+        let image = output.join("disk.img");
+        let mut expected = vec![0; SPARSE_SIZE as usize];
+        expected[1 << 20..(1 << 20) + 512].fill(b'D');
+        expected[2 << 20..(2 << 20) + 512].fill(b'T');
+        assert!(fs::read(&image).unwrap() == expected, "pax {pax}");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let used = fs::metadata(&image).unwrap().blocks() * 512;
+            assert!(used < SPARSE_SIZE / 2, "pax {pax}: {used} bytes on disk");
+        }
+        if pax {
+            let half_a_second = std::time::Duration::from_millis(500);
+            assert_eq!(modified(&image), at(1_000_000_000) + half_a_second);
+        }
+    }
+}
+
+#[test]
+fn invalid_sparse_maps_are_refused() {
+    let size = SPARSE_SIZE;
+    for map in [
+        "",
+        "x\n",
+        "1\n0\n",
+        "99999999999\n",
+        "99999999999999999999999\n",
+        "2\n512\n512\n0\n512\n",
+        &format!("1\n{size}\n512\n"),
+        &format!("1\n0\n{size}\n"),
+        &format!("1\n512\n{}\n", u64::MAX),
+    ] {
+        let root = Fixture::new();
+        let path = root.0.join("crafted.tar");
+        fs::write(&path, sparse_tar(true, map)).unwrap();
+        assert!(extract_password(&path, None).is_err(), "{map:?}");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1, "{map:?}");
+    }
+}
+
+#[test]
+fn unknown_sparse_formats_are_counted_instead_of_corrupted() {
+    let root = Fixture::new();
+    let path = root.0.join("old.tar");
+    let mut archive = tar::Builder::new(File::create(&path).unwrap());
+    archive
+        .append_pax_extensions([
+            ("GNU.sparse.size", &b"4096"[..]),
+            ("GNU.sparse.numblocks", b"1"),
+            ("GNU.sparse.map", b"3584,512"),
+        ])
+        .unwrap();
+    let mut header = tar_header(0o600, 512);
+    archive
+        .append_data(&mut header, "root/disk.img", &[b'D'; 512][..])
+        .unwrap();
+    let mut header = tar_header(0o600, 1);
+    archive
+        .append_data(&mut header, "root/other.txt", &b"x"[..])
+        .unwrap();
+    archive.finish().unwrap();
+    drop(archive);
+    let result = extract_password(&path, None).unwrap();
+    assert_eq!(result.skipped_entries, 1);
+    assert!(!Path::new(&result.destination).join("disk.img").exists());
+}
+
+#[test]
+fn old_tar_directories_are_recognized_by_their_trailing_slash() {
+    let root = Fixture::new();
+    let path = root.0.join("v7.tar");
+    let mut archive = tar::Builder::new(File::create(&path).unwrap());
+    for (name, content) in [
+        ("root/", ""),
+        ("root/dir/", ""),
+        ("root/dir/file", "content"),
+    ] {
+        let mut header = tar::Header::new_old();
+        header.set_path(name).unwrap();
+        header.set_mode(0o700);
+        header.set_size(content.len() as u64);
+        header.set_cksum();
+        archive.append(&header, content.as_bytes()).unwrap();
+    }
+    archive.finish().unwrap();
+    drop(archive);
+    let result = extract_password(&path, None).unwrap();
+    assert_eq!(result.skipped_entries, 0);
+    let output = Path::new(&result.destination);
+    assert_eq!(output, root.0.join("root"));
+    assert_eq!(fs::read(output.join("dir/file")).unwrap(), b"content");
+}
+
+#[test]
+fn directories_keep_their_dates_after_their_contents_are_written() {
+    let root = Fixture::new();
+    let path = root.0.join("dated.tar");
+    let mut archive = tar::Builder::new(File::create(&path).unwrap());
+    let mut add = |name: &str, kind, mtime, content: &[u8]| {
+        let mut header = tar_header(0o500, content.len() as u64);
+        header.set_entry_type(kind);
+        header.set_mtime(mtime);
+        archive.append_data(&mut header, name, content).unwrap();
+    };
+    use tar::EntryType::{Directory, Regular};
+    add("root/", Directory, 1_000_000_000, b"");
+    add("root/sub/", Directory, 1_100_000_000, b"");
+    add("root/sub/a.txt", Regular, 1_200_000_000, b"a");
+    add("root/b.txt", Regular, 1_300_000_000, b"b");
+    archive.finish().unwrap();
+    drop(archive);
+    let result = extract_password(&path, None).unwrap();
+    let output = PathBuf::from(&result.destination);
+    for (name, expected) in [
+        ("", 1_000_000_000),
+        ("sub", 1_100_000_000),
+        ("sub/a.txt", 1_200_000_000),
+        ("b.txt", 1_300_000_000),
+    ] {
+        assert_eq!(modified(&output.join(name)), at(expected), "{name:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [output.clone(), output.join("sub")] {
+            let mode = fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o500);
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn dates_beyond_the_calendar_are_not_restored() {
+    let root = Fixture::new();
+    let path = root.0.join("absurd.tar");
+    let mut archive = tar::Builder::new(File::create(&path).unwrap());
+    archive
+        .append_pax_extensions([("mtime", &b"1700000000000000"[..])])
+        .unwrap();
+    let mut header = tar_header(0o600, 1);
+    header.set_mtime(1_700_000_000_000_000);
+    archive
+        .append_data(&mut header, "root/a.txt", &b"x"[..])
+        .unwrap();
+    archive.finish().unwrap();
+    drop(archive);
+    let before = SystemTime::now() - std::time::Duration::from_secs(60);
+    let result = extract_password(&path, None).unwrap();
+    let modified = modified(&Path::new(&result.destination).join("a.txt"));
+    assert!(modified >= before && modified <= SystemTime::now());
+}
+
+fn zip_with(entries: &[(&str, zip::write::SimpleFileOptions)]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    for (name, options) in entries {
+        writer.start_file(*name, *options).unwrap();
+        writer.write_all(name.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_names_follow_the_rules_of_the_system_that_wrote_them() {
+    use zip::{write::SimpleFileOptions, System};
+    let unix = SimpleFileOptions::default().system(System::Unix);
+    let dos = SimpleFileOptions::default().system(System::Dos);
+    for (name, options, expected) in [
+        ("top/a\\b.txt", unix, Some("top/a\\b.txt")),
+        ("top/trailing\\", unix, Some("top/trailing\\")),
+        ("top\\dir\\c.txt", dos, Some("top/dir/c.txt")),
+        ("/top/d.txt", unix, Some("top/d.txt")),
+        ("top/./x/../e.txt", unix, Some("top/e.txt")),
+        ("top/con:1.txt", unix, Some("top/con:1.txt")),
+        ("top/../../f.txt", unix, None),
+        ("..\\g.txt", dos, None),
+    ] {
+        let root = Fixture::new();
+        let path = root.0.join("names.zip");
+        // The second file keeps the archive from having a single root folder.
+        fs::write(&path, zip_with(&[(name, options), ("other", unix)])).unwrap();
+        let result = extract_password(&path, None).unwrap();
+        let output = Path::new(&result.destination);
+        assert_eq!(result.skipped_entries, usize::from(expected.is_none()));
+        if let Some(expected) = expected {
+            assert_eq!(
+                fs::read(output.join(expected)).unwrap(),
+                name.as_bytes(),
+                "{name}"
+            );
+        }
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2, "{name}");
+    }
+}
+
+#[test]
+fn zip_dates_prefer_the_exact_field_over_local_dos_time() {
+    use chrono::TimeZone;
+    let local = |hour, minute, second| {
+        chrono::Local
+            .with_ymd_and_hms(2015, 7, 1, hour, minute, second)
+            .unwrap()
+    };
+    let options = zip::write::SimpleFileOptions::default()
+        .last_modified_time(zip::DateTime::from_date_and_time(2015, 7, 1, 13, 37, 42).unwrap());
+    let plain = zip_with(&[("root/a.txt", options)]);
+
+    // Insert an extended timestamp in both headers, as Info-ZIP does.
+    let field = |seconds: u32| {
+        let mut field = vec![0x55, 0x54, 5, 0, 1];
+        field.extend(seconds.to_le_bytes());
+        field
+    };
+    let exact = {
+        let field = field(1_234_567_891);
+        let central = plain.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let end = plain.windows(4).position(|w| w == b"PK\x05\x06").unwrap();
+        let mut bytes = plain.clone();
+        let length = field.len() as u8;
+        bytes[end + 12] += length;
+        bytes[end + 16] += length;
+        bytes[central + 30] += length;
+        bytes[28] += length;
+        bytes.splice(end..end, field.iter().copied());
+        let name = "root/a.txt".len();
+        bytes.splice(30 + name..30 + name, field.iter().copied());
+        bytes
+    };
+    for (bytes, expected) in [
+        (plain, SystemTime::from(local(13, 37, 42))),
+        (exact, at(1_234_567_891)),
+    ] {
+        let root = Fixture::new();
+        let path = root.0.join("dated.zip");
+        fs::write(&path, bytes).unwrap();
+        let result = extract_password(&path, None).unwrap();
+        let file = Path::new(&result.destination).join("a.txt");
+        assert_eq!(modified(&file), expected);
+    }
+}
+
+#[test]
+fn sevenz_restores_dates_and_the_last_of_repeated_entries() {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, NtTime};
+    let root = Fixture::new();
+    let path = root.0.join("dated.7z");
+    let mut writer = ArchiveWriter::new(File::create(&path).unwrap()).unwrap();
+    let dated = |mut entry: ArchiveEntry, seconds| {
+        entry.has_last_modified_date = true;
+        entry.last_modified_date = NtTime::try_from(at(seconds)).unwrap();
+        entry
+    };
+    for content in [&b"old"[..], b"newer"] {
+        let entry = dated(ArchiveEntry::new_file("root/a.txt"), 1_000_000_000);
+        writer.push_archive_entry(entry, Some(content)).unwrap();
+    }
+    let folder = dated(ArchiveEntry::new_directory("root"), 1_100_000_000);
+    writer.push_archive_entry::<&[u8]>(folder, None).unwrap();
+    writer.finish().unwrap();
+    let result = extract_password(&path, None).unwrap();
+    let output = Path::new(&result.destination);
+    assert_eq!(fs::read(output.join("a.txt")).unwrap(), b"newer");
+    assert_eq!(modified(&output.join("a.txt")), at(1_000_000_000));
+    assert_eq!(modified(output), at(1_100_000_000));
+    assert_eq!(result.skipped_entries, 0);
+}
+
+#[test]
+fn single_files_get_the_stored_date_or_that_of_the_compressed_file() {
+    let set_modified = |path: &Path, time| {
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    for (stored, expected) in [(1_234_567_890, 1_234_567_890), (0, 1_000_000_000)] {
+        let root = Fixture::new();
+        let path = root.0.join("notes.txt.gz");
+        let mut encoder = flate2::GzBuilder::new()
+            .mtime(stored)
+            .write(File::create(&path).unwrap(), flate2::Compression::fast());
+        encoder.write_all(b"content").unwrap();
+        encoder.finish().unwrap();
+        set_modified(&path, at(1_000_000_000));
+        let result = extract_password(&path, None).unwrap();
+        assert_eq!(modified(Path::new(&result.destination)), at(expected));
+    }
+}
+
+#[test]
+fn finished_files_survive_without_an_undo_slot() {
+    const CHILD: &str = "BROWSEY_TEST_NO_UNDO_SLOT";
+    if std::env::var_os(CHILD).is_some() {
+        let root = Fixture::new();
+        let path = root.0.join("a.tar");
+        fs::write(&path, tar_with_files(&[("root/a.txt", b"content")])).unwrap();
+        assert!(temp_backup_path(&path).is_err(), "undo storage must fail");
+        let result = extract_password(&path, None).unwrap();
+        let file = Path::new(&result.destination).join("a.txt");
+        assert_eq!(fs::read(file).unwrap(), b"content");
+        return;
+    }
+    let module = module_path!().split_once("::").unwrap().1;
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!(
+            "{module}::finished_files_survive_without_an_undo_slot"
+        ))
+        .env(CHILD, "1")
+        .env("BROWSEY_UNDO_DIR", "/dev/null/undo")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

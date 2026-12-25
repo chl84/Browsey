@@ -31,4 +31,8 @@ export const emitMockEvent = <T>(eventName: string, payload: T) => {
 
 window.addEventListener('browsey-e2e-volumes-changed', () => emitMockEvent('volumes-changed', null))
 
+window.addEventListener('browsey-e2e-dir-changed', event => emitMockEvent('dir-changed', (event as CustomEvent).detail))
+
+window.addEventListener('browsey-e2e-close-blocked', event => emitMockEvent('close-blocked', (event as CustomEvent).detail))
+
 window.addEventListener('browsey-e2e-cloud-writeback', event => emitMockEvent('cloud-writeback', (event as CustomEvent).detail))

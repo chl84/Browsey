@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local, TimeDelta};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, Metadata};
@@ -6,7 +6,10 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use crate::icons::icon_id_for;
+use crate::icons::{
+    icon_id_for,
+    icon_ids::{FILE, GENERIC_FOLDER, SHORTCUT},
+};
 #[cfg(not(target_os = "windows"))]
 use std::ffi::CString;
 #[cfg(not(target_os = "windows"))]
@@ -22,6 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 const DRIVE_REMOTE: u32 = 4;
 
 mod error;
+pub mod slow_mounts;
 
 pub use error::{EntryError, EntryResult};
 
@@ -43,6 +47,10 @@ pub fn normalize_key_for_db(path: &Path) -> String {
     #[cfg(target_os = "windows")]
     {
         let mut s = path.to_string_lossy().to_string();
+        // A cloud address only works as it is written.
+        if s.starts_with("rclone://") {
+            return s;
+        }
         if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
             s = format!(r"\\{rest}");
         } else if let Some(rest) = s.strip_prefix(r"\\?\") {
@@ -156,12 +164,19 @@ fn dir_item_count(path: &Path) -> Option<u64> {
     }
 }
 
+/// A filesystem can store times far outside the calendar. Those, and years that do
+/// not have the four digits every reader of this format expects, are unknown.
 fn fmt_time(value: Option<SystemTime>) -> Option<String> {
-    value.and_then(|t| {
-        DateTime::<Local>::from(t)
+    let time = match value?.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => DateTime::UNIX_EPOCH.checked_add_signed(TimeDelta::from_std(after).ok()?),
+        Err(before) => {
+            DateTime::UNIX_EPOCH.checked_sub_signed(TimeDelta::from_std(before.duration()).ok()?)
+        }
+    }?;
+    (0..=9999).contains(&time.year()).then(|| {
+        time.with_timezone(&Local)
             .format("%Y-%m-%d %H:%M")
             .to_string()
-            .into()
     })
 }
 
@@ -219,28 +234,73 @@ fn can_read(path: &Path) -> bool {
     path.metadata().is_ok()
 }
 
+/// The check follows links, and a link can lead to a server that does not answer.
+fn is_read_denied(path: &Path, is_link: bool) -> bool {
+    !is_link && !can_read(path)
+}
+
 #[cfg(target_os = "windows")]
 fn is_hidden(path: &Path, meta: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     // Also treat dotfiles as hidden for consistency.
-    meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
-        || path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with('.'))
-            .unwrap_or(false)
+    meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 || has_dot_name(path)
 }
 
 #[cfg(not(target_os = "windows"))]
 fn is_hidden(path: &Path, _meta: &Metadata) -> bool {
+    has_dot_name(path)
+}
+
+fn has_dot_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .map(|n| n.starts_with('.'))
-        .unwrap_or(false)
+        .is_some_and(|n| n.starts_with('.'))
+}
+
+/// A row for something whose details are not known (yet).
+pub fn build_stub_entry(path: &Path, kind: &str, starred: bool) -> FsEntry {
+    FsEntry {
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        path: path.to_string_lossy().into_owned(),
+        kind: kind.to_string(),
+        ext: path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_string()),
+        size: None,
+        items: None,
+        modified: None,
+        original_path: None,
+        trash_id: None,
+        icon_id: match kind {
+            "link" => SHORTCUT,
+            "dir" => GENERIC_FOLDER,
+            _ => FILE,
+        },
+        starred,
+        hidden: has_dot_name(path),
+        network: is_network_location(path),
+        read_only: false,
+        read_denied: false,
+        capabilities: None,
+    }
 }
 
 pub fn build_entry(path: &Path, meta: &Metadata, is_link: bool, starred: bool) -> FsEntry {
+    let mut entry = build_unopened_entry(path, meta, is_link, starred);
+    if meta.is_dir() && !entry.network {
+        entry.items = dir_item_count(path);
+    }
+    entry
+}
+
+/// Like `build_entry`, without looking inside a folder: that can mean asking a
+/// server, or connecting to one that is not mounted yet.
+pub fn build_unopened_entry(path: &Path, meta: &Metadata, is_link: bool, starred: bool) -> FsEntry {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -260,15 +320,6 @@ pub fn build_entry(path: &Path, meta: &Metadata, is_link: bool, starred: bool) -
     } else {
         None
     };
-    let items = if meta.is_dir() {
-        if is_network_location(path) {
-            None
-        } else {
-            dir_item_count(path)
-        }
-    } else {
-        None
-    };
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -282,7 +333,7 @@ pub fn build_entry(path: &Path, meta: &Metadata, is_link: bool, starred: bool) -
         kind,
         ext,
         size,
-        items,
+        items: None,
         modified,
         original_path: None,
         trash_id: None,
@@ -291,7 +342,7 @@ pub fn build_entry(path: &Path, meta: &Metadata, is_link: bool, starred: bool) -
         hidden: is_hidden(path, meta),
         network: is_network_location(path),
         read_only: meta.permissions().readonly(),
-        read_denied: !can_read(path),
+        read_denied: is_read_denied(path, is_link),
         capabilities: None,
     }
 }
@@ -326,7 +377,7 @@ pub fn store_cached_meta(path: &Path, meta: &Metadata, is_link: bool) {
         hidden: is_hidden(path, meta),
         network: is_network_location(path),
         read_only: meta.permissions().readonly(),
-        read_denied: !can_read(path),
+        read_denied: is_read_denied(path, is_link),
         stored: SystemTime::now(),
     };
     if let Ok(mut map) = meta_cache().lock() {
@@ -410,5 +461,42 @@ mod cache_tests {
         cache.insert("c".into(), value(3), 2);
         assert!(!cache.entries.contains_key("a"));
         assert!(cache.entries.contains_key("b") && cache.entries.contains_key("c"));
+    }
+
+    #[test]
+    fn a_timestamp_outside_the_calendar_is_unknown_instead_of_a_panic() {
+        let after = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let before = |seconds| SystemTime::UNIX_EPOCH - Duration::from_secs(seconds);
+        for time in [
+            after(1_700_000_000_000_000),
+            after(9_999_999_999_999),
+            before(9_999_999_999_999),
+            // Year 11476 exists, but no longer fits the four digits of the format.
+            after(300_000_000_000),
+        ] {
+            assert_eq!(fmt_time(Some(time)), None, "{time:?}");
+        }
+        assert_eq!(fmt_time(None), None);
+        // The day depends on the time zone of the machine.
+        assert!(fmt_time(Some(after(1_000_000_000)))
+            .unwrap()
+            .starts_with("2001-09-0"));
+        assert!(fmt_time(Some(before(86_400)))
+            .unwrap()
+            .starts_with("1969-12-3"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_opened_folder_row_counts_its_items() {
+        let root = std::env::temp_dir().join(format!("browsey-unopened-{}", std::process::id()));
+        fs::create_dir_all(root.join("child")).unwrap();
+        let meta = fs::symlink_metadata(&root).unwrap();
+        let opened = build_entry(&root, &meta, false, false);
+        let unopened = build_unopened_entry(&root, &meta, false, false);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(opened.items, Some(1));
+        assert_eq!(unopened.items, None);
+        assert_eq!(unopened.modified, opened.modified);
     }
 }

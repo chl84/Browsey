@@ -2,6 +2,7 @@
   import { createEventDispatcher } from 'svelte'
   import { partitionIcon } from '../utils'
   import BrowseyIcon from '@/shared/icons/BrowseyIcon.svelte'
+  import { visibleText } from '@/shared/ui/visibleText'
   import { fullNameTooltip } from '../helpers/fullNameTooltip'
   import { partitionCapacity } from '../helpers/partitionCapacity'
   import type { Partition } from '../model/types'
@@ -35,7 +36,7 @@
         class:removable={part.removable}
         data-drop-path={isUnmountedPartition(part.path) ? '' : part.path}
         type="button"
-        aria-label={[part.label, isUnmountedPartition(part.path) ? '(not mounted)' : '', partitionCapacity(part.sizeBytes)].filter(Boolean).join(' ')}
+        aria-label={[visibleText(part.label), isUnmountedPartition(part.path) ? '(not mounted)' : '', partitionCapacity(part.sizeBytes)].filter(Boolean).join(' ')}
         on:click={() => onSelect(part.path)}
         on:contextmenu={(e) => openMenu(e, part)}
         on:keydown={(event) => {
@@ -56,7 +57,7 @@
         <span class="nav-text">
           <span class="nav-label" use:fullNameTooltip={part.label}>
             {#each part.label.trim().split(/\s+/) as word}
-              <span class="nav-word">{word}</span>
+              <span class="nav-word">{visibleText(word)}</span>
             {/each}
             {#if isUnmountedPartition(part.path)}
               <span class="nav-word">(not mounted)</span>

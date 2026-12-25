@@ -1,4 +1,7 @@
-use super::ast::{Expr, Predicate, TextField, TextMatchMode, TextMatcher};
+use super::{
+    ast::{Expr, Predicate, TextField, TextMatchMode, TextMatcher},
+    comparable,
+};
 use crate::entry::FsEntry;
 use std::path::Path;
 
@@ -46,12 +49,12 @@ fn matches_predicate(entry: &FsEntry, pred: &Predicate) -> bool {
 }
 
 fn match_text(value: &str, matcher: &TextMatcher) -> bool {
-    let value_lc = value.to_lowercase();
-    let needle_lc = matcher.raw.to_lowercase();
+    let value = comparable(value);
+    let needle = comparable(&matcher.raw);
     match matcher.mode {
-        TextMatchMode::Contains => value_lc.contains(&needle_lc),
-        TextMatchMode::Exact => value_lc == needle_lc,
-        TextMatchMode::Wildcard => wildcard_match(&value_lc, &needle_lc),
+        TextMatchMode::Contains => value.contains(&needle),
+        TextMatchMode::Exact => value == needle,
+        TextMatchMode::Wildcard => wildcard_match(&value, &needle),
     }
 }
 
@@ -156,5 +159,26 @@ mod tests {
             },
         });
         assert!(matches(&file, &expr));
+    }
+
+    #[test]
+    fn combining_accents_match_composed_letters() {
+        let combining = sample_entry(
+            "A\u{30a}rsrapport.pdf",
+            "/tmp/A\u{30a}rsrapport.pdf",
+            "file",
+        );
+        let composed = sample_entry("Årsrapport.pdf", "/tmp/Årsrapport.pdf", "file");
+        for query in [
+            "årsrapport",
+            "a\u{30a}rsrapport",
+            "?rsrapport*",
+            "name:=årsrapport.pdf",
+            "path:/tmp/å",
+        ] {
+            let expr = crate::commands::search::query::parse_query(query).unwrap();
+            assert!(matches(&combining, &expr), "{query}");
+            assert!(matches(&composed, &expr), "{query}");
+        }
     }
 }

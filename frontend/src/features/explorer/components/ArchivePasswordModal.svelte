@@ -2,6 +2,7 @@
   import ModalShell from '@/shared/ui/ModalShell.svelte'
   import Checkbox from '@/shared/ui/Checkbox.svelte'
   import TextField from '@/shared/ui/TextField.svelte'
+  import { visibleText } from '@/shared/ui/visibleText'
   export let open = false
   export let path = ''
   export let error = ''
@@ -20,8 +21,8 @@
 {#if open}
   <ModalShell {open} onClose={onCancel} initialFocusSelector="#extract-password">
     <svelte:fragment slot="header">Archive password</svelte:fragment>
-    <p class="archive-path">{path}</p>
-    {#if error}<div class="pill error" role="alert">{error}</div>{/if}
+    <p class="archive-path">{visibleText(path)}</p>
+    {#if error}<div class="pill error" role="alert">{visibleText(error)}</div>{/if}
     <form id="archive-password-form" on:submit|preventDefault={submit}>
       <label class="field">
         <span>Password</span>

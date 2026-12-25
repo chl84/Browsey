@@ -2,7 +2,6 @@
 
 use crate::{
     commands::fs::MountInfo, errors::api_error::ApiResult, fs_utils::debug_log, runtime_lifecycle,
-    watcher::WatchState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,39 +12,66 @@ use std::fmt;
 
 #[cfg(not(target_os = "windows"))]
 use {
-    super::{discovery, gio_mounts},
+    super::{discovery, gio_mounts, limited_command::output_within},
+    crate::fs_utils::{
+        is_gvfs_mount_path,
+        mounts::{mounted_filesystems, MountEntry},
+    },
     dirs_next,
-    std::fs,
-    std::process::{Command, Stdio},
+    std::{
+        fs,
+        path::Path,
+        process::Command,
+        sync::{Mutex, PoisonError},
+        time::Duration,
+    },
 };
 
 use super::error::{map_api_result, NetworkError, NetworkErrorCode, NetworkResult};
 
 #[cfg(target_os = "windows")]
-use crate::commands::fs::fs_windows;
+use crate::{commands::fs::fs_windows, watcher::WatchState};
+
+/// For servers only. Unwritten data may need minutes to reach a slow drive.
+#[cfg(not(target_os = "windows"))]
+const SERVER_UNMOUNT_LIMIT: Duration = Duration::from_secs(30);
+#[cfg(not(target_os = "windows"))]
+const POWER_OFF_LIMIT: Duration = Duration::from_secs(20);
+/// How long a repeated Disconnect counts as consent to drop unfinished work.
+#[cfg(not(target_os = "windows"))]
+const DISCONNECT_CONSENT: Duration = Duration::from_secs(60);
+
+/// The server that did not answer the last Disconnect, and when.
+#[cfg(not(target_os = "windows"))]
+static UNANSWERED_DISCONNECT: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 #[cfg(not(target_os = "windows"))]
 struct CmdError {
     message: String,
     busy: bool,
+    timed_out: bool,
 }
 
 #[cfg(not(target_os = "windows"))]
 fn command_output(cmd: &str, args: &[&str]) -> Result<(), CmdError> {
-    command_output_text(cmd, args).map(|_| ())
+    run_command(cmd, args, None)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn command_output_text(cmd: &str, args: &[&str]) -> Result<String, CmdError> {
-    let output = Command::new(cmd)
-        .args(args)
-        .output()
-        .map_err(|e| CmdError {
-            message: e.to_string(),
-            busy: false,
-        })?;
+fn run_command(cmd: &str, args: &[&str], limit: Option<Duration>) -> Result<(), CmdError> {
+    let mut command = Command::new(cmd);
+    command.args(args);
+    let output = match limit {
+        Some(limit) => output_within(&mut command, limit),
+        None => command.output(),
+    }
+    .map_err(|e| CmdError {
+        message: e.to_string(),
+        busy: false,
+        timed_out: e.kind() == std::io::ErrorKind::TimedOut,
+    })?;
     if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+        return Ok(());
     }
     let mut parts = Vec::new();
     if !output.stdout.is_empty() {
@@ -60,38 +86,29 @@ fn command_output_text(cmd: &str, args: &[&str]) -> Result<String, CmdError> {
         format!("{}: {}", output.status, parts.join(" | "))
     };
     let busy = msg.to_lowercase().contains("busy");
-    Err(CmdError { message: msg, busy })
+    Err(CmdError {
+        message: msg,
+        busy,
+        timed_out: false,
+    })
 }
 
+/// The topmost mount exactly at `target`. Taken from the mount table, because `findmnt`
+/// resolves the path first, and that never returns when the server behind it is gone.
 #[cfg(not(target_os = "windows"))]
-fn parse_findmnt_source(stdout: &str) -> Option<String> {
-    let first = stdout.split_whitespace().next()?.trim();
-    // Strip Btrfs subvolume annotations such as `/dev/sdb1[/@]`.
-    let stripped = first.split('[').next()?.trim();
-    if stripped.is_empty() {
-        None
-    } else {
-        Some(stripped.to_string())
-    }
+fn mounted_at(target: &str) -> Option<MountEntry> {
+    let target = Path::new(target);
+    mounted_filesystems()
+        .ok()?
+        .into_iter()
+        .rfind(|mount| mount.mount_point == target)
 }
 
 #[cfg(not(target_os = "windows"))]
 fn block_device_for_mount(target: &str) -> Option<String> {
-    if target.is_empty() || target.starts_with('-') || target.contains('\0') {
-        return None;
-    }
-    // Use `--mountpoint` (not `--target`) so an unmounted path never resolves
-    // upward to `/` or another parent filesystem.
-    if let Ok(output) = Command::new("findmnt")
-        .args(["-n", "-o", "SOURCE", "--mountpoint", "--", target])
-        .output()
-    {
-        if output.status.success() {
-            let src = String::from_utf8_lossy(&output.stdout);
-            return parse_findmnt_source(&src);
-        }
-    }
-    None
+    mounted_at(target)
+        .map(|mount| mount.source)
+        .filter(|source| source.starts_with("/dev/"))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -114,12 +131,28 @@ struct LsblkDevice {
     fstype: Option<String>,
     #[serde(rename = "type")]
     kind: String,
-    #[allow(dead_code)]
     rm: bool,
     tran: Option<String>,
     pkname: Option<String>,
     #[serde(default)]
     mountpoints: Vec<Option<String>>,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl LsblkDevice {
+    fn has_transport(&self, name: &str) -> bool {
+        self.tran
+            .as_deref()
+            .is_some_and(|transport| transport.eq_ignore_ascii_case(name))
+    }
+
+    fn used_at(&self) -> impl Iterator<Item = &str> {
+        self.mountpoints
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|path| !path.is_empty())
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -366,6 +399,66 @@ fn is_protected_system_mount(mount: &str) -> bool {
         || trimmed.starts_with("/lib/live/")
 }
 
+/// The physical drive below a partition or an unlocked volume.
+#[cfg(not(target_os = "windows"))]
+fn drive_below<'a>(listing: &'a LsblkOutput, device: &'a LsblkDevice) -> &'a LsblkDevice {
+    let mut current = device;
+    // Real stacks have a few levels. The bound only stops a list that refers to itself.
+    for _ in 0..listing.blockdevices.len() {
+        let parent = current
+            .pkname
+            .as_deref()
+            .and_then(|name| listing.blockdevices.iter().find(|entry| entry.path == name));
+        match parent {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    current
+}
+
+#[cfg(not(target_os = "windows"))]
+fn devices_on<'a>(
+    listing: &'a LsblkOutput,
+    drive: &'a str,
+) -> impl Iterator<Item = &'a LsblkDevice> {
+    listing
+        .blockdevices
+        .iter()
+        .filter(move |entry| drive_below(listing, entry).path == drive)
+}
+
+/// A drive that can be taken out. One that holds the running system never counts.
+#[cfg(not(target_os = "windows"))]
+fn is_on_removable_drive(listing: &LsblkOutput, device: &LsblkDevice) -> bool {
+    let drive = drive_below(listing, device);
+    (drive.rm || drive.has_transport("usb") || drive.has_transport("mmc"))
+        && !devices_on(listing, &drive.path)
+            .flat_map(LsblkDevice::used_at)
+            .any(is_protected_system_mount)
+}
+
+/// The USB drive that `device` is on.
+#[cfg(not(target_os = "windows"))]
+fn usb_drive_below(listing: &LsblkOutput, device: &str) -> Option<String> {
+    let device = listing
+        .blockdevices
+        .iter()
+        .find(|entry| entry.path == device)?;
+    let drive = drive_below(listing, device);
+    (drive.kind == "disk" && drive.has_transport("usb")).then(|| drive.path.clone())
+}
+
+/// Whether nothing on `drive` is mounted, used as swap, unlocked or part of an active volume.
+#[cfg(not(target_os = "windows"))]
+fn is_drive_idle(listing: &LsblkOutput, drive: &str) -> bool {
+    let mut devices = devices_on(listing, drive).peekable();
+    devices.peek().is_some()
+        && devices.all(|entry| {
+            matches!(entry.kind.as_str(), "disk" | "part") && entry.used_at().next().is_none()
+        })
+}
+
 #[cfg(not(target_os = "windows"))]
 fn removable_usb_disk_for_partition(listing: &LsblkOutput, device: &str) -> Option<String> {
     let target = listing
@@ -383,15 +476,9 @@ fn removable_usb_disk_for_partition(listing: &LsblkOutput, device: &str) -> Opti
     if parent.kind != "disk" || !parent.path.starts_with("/dev/") {
         return None;
     }
-    let has_usb_transport = |entry: &LsblkDevice| {
-        entry
-            .tran
-            .as_deref()
-            .is_some_and(|transport| transport.eq_ignore_ascii_case("usb"))
-    };
     // Require USB transport explicitly — hot-plug SATA/eSATA/SAS disks can
     // report RM=1 without being removable USB media.
-    if !(has_usb_transport(parent) || has_usb_transport(target)) {
+    if !(parent.has_transport("usb") || target.has_transport("usb")) {
         return None;
     }
     // Check mounts directly on the parent disk too (e.g. hybrid live-USB ISOs).
@@ -542,6 +629,7 @@ fn unmounted_usb_volumes(listing: &LsblkOutput) -> Vec<MountInfo> {
         path: format!("usb-volume://{}", entry.path),
         fs: entry.fstype.clone().unwrap_or_default(),
         removable: true,
+        formattable: true,
         size_bytes: (entry.size > 0).then_some(entry.size),
     }).collect()
 }
@@ -607,27 +695,37 @@ fn udisks_object_path(device: &str) -> NetworkResult<String> {
     Ok(format!("/org/freedesktop/UDisks2/block_devices/{name}"))
 }
 
+/// Whether the firmware marks the USB device behind `drive` as built in, such as the card
+/// reader of a laptop. Switched off, it would be gone until the next restart.
 #[cfg(not(target_os = "windows"))]
-fn power_off_device(device: Option<String>) {
-    // Only attempt power-off for real block devices; skip pseudo entries like gvfsd-fuse.
-    if let Some(dev) = device {
-        if !dev.starts_with("/dev/") {
-            return;
-        }
-        if let Ok(status) = Command::new("udisksctl")
-            .args(["power-off", "-b", &dev])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            if !status.success() {
-                debug_log(&format!(
-                    "udisksctl power-off failed for {}: status {:?}",
-                    dev,
-                    status.code()
-                ));
-            }
-        }
+fn is_built_in_usb_device(block_devices: &Path, drive: &str) -> bool {
+    let Some(name) = drive.strip_prefix("/dev/") else {
+        return false;
+    };
+    let Ok(device) = fs::canonicalize(block_devices.join(name)) else {
+        return false;
+    };
+    device
+        .ancestors()
+        .find(|dir| dir.join("bDeviceClass").exists())
+        .and_then(|usb_device| fs::read_to_string(usb_device.join("removable")).ok())
+        .is_some_and(|value| value.trim() == "fixed")
+}
+
+/// Switches off a USB drive that is not needed any more. UDisks checks the same again and
+/// writes out what is left, so a refusal here is not an error.
+#[cfg(not(target_os = "windows"))]
+fn power_off_idle_drive(drive: &str) {
+    let idle = lsblk_listing().is_ok_and(|listing| is_drive_idle(&listing, drive));
+    if !idle || is_built_in_usb_device(Path::new("/sys/class/block"), drive) {
+        return;
+    }
+    let args = ["power-off", "--no-user-interaction", "-b", drive];
+    if let Err(error) = run_command("udisksctl", &args, Some(POWER_OFF_LIMIT)) {
+        debug_log(&format!(
+            "udisksctl power-off failed for {drive}: {}",
+            error.message
+        ));
     }
 }
 
@@ -652,24 +750,19 @@ fn invalidate_network_discovery_cache() {
     discovery::invalidate_network_devices_cache();
 }
 
+/// Mounts below `/media` and `/run/media` were made for the user, who may let them go again.
 #[cfg(not(target_os = "windows"))]
-fn parse_linux_mounts(contents: &str, gvfs_root: Option<&str>) -> Vec<MountInfo> {
+fn is_user_media_path(path: &str) -> bool {
+    path.contains("/media/")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn visible_mounts(table: Vec<MountEntry>, gvfs_root: Option<&str>) -> Vec<MountInfo> {
     let mut mounts = Vec::new();
 
-    for line in contents.lines() {
-        let mut parts = line.split_whitespace();
-        let src = match parts.next() {
-            Some(s) => s.replace("\\040", " "),
-            None => continue,
-        };
-        let target = match parts.next() {
-            Some(t) => t.replace("\\040", " "),
-            None => continue,
-        };
-        let fs = match parts.next() {
-            Some(f) => f.to_string(),
-            None => continue,
-        };
+    for mount in table {
+        let target = mount.mount_point.to_string_lossy().into_owned();
+        let fs = mount.fs_type;
         let fs_lc = fs.to_lowercase();
 
         // Skip pseudo/system mounts
@@ -721,29 +814,41 @@ fn parse_linux_mounts(contents: &str, gvfs_root: Option<&str>) -> Vec<MountInfo>
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| target.clone());
 
-        let is_user_mount = target.contains("/media/") || target.contains("/run/media/");
         let is_windows_fs = matches!(
             fs_lc.as_str(),
             "vfat" | "exfat" | "ntfs" | "fuseblk" | "fuse.exfat" | "fuse.ntfs-3g" | "fuse.ntfs"
         );
         let is_boot = target.starts_with("/boot");
-        let removable_hint = (is_user_mount || is_windows_fs) && !is_boot;
-        // device heuristic: only classic removable prefixes
-        let dev_removable = src.starts_with("/dev/sd")
-            || src.starts_with("/dev/mmc")
-            || src.starts_with("/dev/sg")
-            || src.contains("usb");
 
         mounts.push(MountInfo {
             label,
+            // A first guess, for mounts that lsblk does not know.
+            removable: (is_user_media_path(&target) || is_windows_fs) && !is_boot,
+            formattable: false,
             path: target,
             fs,
-            removable: removable_hint || dev_removable,
             size_bytes: None,
         });
     }
 
     mounts
+}
+
+/// lsblk knows how a drive is attached; the device name does not tell.
+#[cfg(not(target_os = "windows"))]
+fn annotate_removable(mounts: &mut [MountInfo], listing: &LsblkOutput) {
+    for mount in mounts {
+        let device = listing.blockdevices.iter().find(|device| {
+            device
+                .used_at()
+                .any(|path| same_mount_path(path, &mount.path))
+        });
+        if let Some(device) = device {
+            mount.removable =
+                is_user_media_path(&mount.path) || is_on_removable_drive(listing, device);
+            mount.formattable = removable_usb_disk_for_partition(listing, &device.path).is_some();
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -754,28 +859,28 @@ fn linux_mounts() -> NetworkResult<Vec<MountInfo>> {
     // Surface GVFS-backed MTP endpoints (e.g., Android phones).
     mounts.extend(gio_mounts::list_gvfs_mounts());
 
-    match fs::read_to_string("/proc/self/mounts") {
-        Ok(contents) => {
-            mounts.extend(parse_linux_mounts(
-                &contents,
+    match mounted_filesystems() {
+        Ok(table) => {
+            mounts.extend(visible_mounts(
+                table,
                 gvfs_root.as_ref().and_then(|p| p.to_str()),
             ));
         }
         Err(error) if mounts.is_empty() => {
             return Err(NetworkError::new(
                 NetworkErrorCode::DiscoveryFailed,
-                format!("Failed to read /proc/self/mounts: {error}"),
+                format!("Failed to read the mount table: {error}"),
             ));
         }
         Err(error) => {
             debug_log(&format!(
-                "mount listing skipped /proc/self/mounts after error: {}",
-                error
+                "mount listing skipped the mount table after error: {error}"
             ));
         }
     }
     if let Ok(listing) = lsblk_listing() {
         annotate_mount_sizes(&mut mounts, &listing);
+        annotate_removable(&mut mounts, &listing);
         mounts.extend(unmounted_usb_volumes(&listing));
     }
     Ok(mounts)
@@ -850,6 +955,7 @@ pub async fn format_removable_partition(
     // Linux inotify watches do not hold mounts busy. Keep the current directory
     // watch alive, especially when validation or authorization fails.
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = crate::tasks::mutations::begin("Formatting drive");
         format_removable_partition_impl(&path, &filesystem, &label, &|progress| {
             let _ = on_progress.send(progress);
         })
@@ -1028,34 +1134,10 @@ fn validate_eject_path(path: &str) -> NetworkResult<&str> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn is_mount_still_present(path: &str) -> bool {
-    if !path.starts_with('/') {
-        return false;
-    }
-    if block_device_for_mount(path).is_some() {
-        return true;
-    }
-    if let Ok(contents) = fs::read_to_string("/proc/self/mounts") {
-        let target = path.trim_end_matches('/');
-        for line in contents.lines() {
-            if let Some(mountpoint) = line.split_whitespace().nth(1) {
-                let decoded = mountpoint.replace("\\040", " ");
-                if decoded.trim_end_matches('/') == target {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-#[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub async fn eject_drive(path: String, watcher: tauri::State<'_, WatchState>) -> ApiResult<()> {
-    // Drop watcher on the command thread to avoid open handles during unmount.
-    if let Err(error) = watcher.replace(None).map_err(NetworkError::from) {
-        return map_api_result(Err(error));
-    }
+pub async fn eject_drive(path: String) -> ApiResult<()> {
+    // Linux inotify watches do not hold mounts busy. The folder in view may be on
+    // another drive and must keep refreshing.
     let result = tauri::async_runtime::spawn_blocking(move || eject_drive_blocking(&path))
         .await
         .map_err(|error| {
@@ -1068,56 +1150,123 @@ pub async fn eject_drive(path: String, watcher: tauri::State<'_, WatchState>) ->
     map_api_result(result)
 }
 
+/// Whether this Disconnect repeats one that the server left unanswered a moment ago.
 #[cfg(not(target_os = "windows"))]
-fn eject_drive_blocking(path: &str) -> NetworkResult<()> {
+fn drops_unfinished_work(path: &str) -> bool {
+    UNANSWERED_DISCONNECT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .is_some_and(|(server, asked)| server == path && asked.elapsed() < DISCONNECT_CONSENT)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn eject_drive_blocking(path: &str) -> NetworkResult<()> {
     let path = validate_eject_path(path)?;
+    #[cfg(target_os = "linux")]
+    let address = super::native_mount::mount_address(path);
+    #[cfg(target_os = "linux")]
+    let path = address.as_str();
 
     gio_mounts::ensure_gvfsd_fuse_running();
 
     let device = block_device_for_mount(path);
+    let _mutation = crate::tasks::mutations::begin(if device.is_some() {
+        "Ejecting drive"
+    } else {
+        "Disconnecting"
+    });
+    let limit = device.is_none().then_some(SERVER_UNMOUNT_LIMIT);
+    let usb_drive = device
+        .as_deref()
+        .and_then(|device| usb_drive_below(&lsblk_listing().ok()?, device));
+    let finish = || {
+        invalidate_network_discovery_cache();
+        if let Some(drive) = &usb_drive {
+            power_off_idle_drive(drive);
+        }
+    };
 
     let mut errors: Vec<String> = Vec::new();
     let mut busy_detected = false;
+    let mut timed_out = false;
 
     // Prefer gio (GVFS) if available; it handles user mounts.
-    match command_output("gio", &["mount", "-u", "--", path]) {
+    let on_gvfs = path.contains("://") || is_gvfs_mount_path(Path::new(path));
+    let forced = on_gvfs && drops_unfinished_work(path);
+    let unmount: &[&str] = if forced {
+        &["mount", "-u", "-f", "--", path]
+    } else {
+        &["mount", "-u", "--", path]
+    };
+    match run_command("gio", unmount, limit) {
         Ok(_) => {
-            invalidate_network_discovery_cache();
-            power_off_device(device);
+            finish();
             return Ok(());
         }
         Err(e) => {
             // Only ignore noisy gvfsd-fuse lookup errors when the mount is
             // verified to be gone; never power off a still-mounted device.
-            if e.message.contains("gvfsd-fuse") && !is_mount_still_present(path) {
-                invalidate_network_discovery_cache();
-                power_off_device(device);
+            if e.message.contains("gvfsd-fuse") && mounted_at(path).is_none() {
+                finish();
                 return Ok(());
             }
+            // GVFS refuses while a request is unfinished, which on a server that is gone
+            // is forever. Other programs may be writing, so dropping their work is up to
+            // the user.
+            if on_gvfs && !forced && !gio_mounts::server_answers(path) {
+                *UNANSWERED_DISCONNECT
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    Some((path.to_owned(), Instant::now()));
+                debug_log(&format!("disconnect without an answer: {}", e.message));
+                let what = if path.contains("mtp:") {
+                    "phone"
+                } else {
+                    "server"
+                };
+                return Err(NetworkError::new(
+                    NetworkErrorCode::EjectFailed,
+                    format!("The {what} does not answer, and some work on it is unfinished. Try again within a minute to drop that work and disconnect."),
+                ));
+            }
             busy_detected |= e.busy;
+            timed_out |= e.timed_out;
             errors.push(format!("gio mount -u: {}", e.message));
         }
     }
 
     // Fallback: plain umount (never lazy `-l`, which could power off while dirty writes exist).
-    match command_output("umount", &["--", path]) {
-        Ok(_) => {
-            invalidate_network_discovery_cache();
-            power_off_device(device);
-            return Ok(());
-        }
-        Err(e) => {
-            busy_detected |= e.busy;
-            errors.push(format!("umount: {}", e.message));
+    // A folder inside the GVFS bridge is no mount of its own.
+    if !on_gvfs {
+        match run_command("umount", &["--", path], limit) {
+            Ok(_) => {
+                finish();
+                return Ok(());
+            }
+            Err(e) => {
+                busy_detected |= e.busy;
+                timed_out |= e.timed_out;
+                errors.push(format!("umount: {}", e.message));
+            }
         }
     }
 
-    // Last resort: udisksctl unmount by block device, if we have one.
-    if let Some(dev) = device.clone() {
-        match command_output("udisksctl", &["unmount", "-b", &dev]) {
+    // Last resort: udisksctl unmount by block device, if we have one. It picks one of the
+    // places itself when the device is mounted in several.
+    let only_mount = |device: &&String| {
+        mounted_filesystems().is_ok_and(|table| {
+            table
+                .iter()
+                .filter(|mount| mount.source == **device)
+                .count()
+                == 1
+        })
+    };
+    if let Some(dev) = device.as_ref().filter(only_mount) {
+        match command_output("udisksctl", &["unmount", "-b", dev]) {
             Ok(_) => {
-                invalidate_network_discovery_cache();
-                power_off_device(Some(dev));
+                finish();
                 return Ok(());
             }
             Err(e) => {
@@ -1126,11 +1275,14 @@ fn eject_drive_blocking(path: &str) -> NetworkResult<()> {
             }
         }
     } else {
-        errors.push("no block device found for this mount".into());
+        errors.push("no block device mounted here alone".into());
     }
 
     let msg = if busy_detected {
         "Volume is in use. Close file managers or terminals using it and try again.".to_string()
+    } else if timed_out {
+        "The server did not answer in time and is still connected. Try again when it can be reached."
+            .to_string()
     } else if let Some(first) = errors.first() {
         first.clone()
     } else {
@@ -1243,6 +1395,12 @@ pub(super) async fn mount_network_uri_impl(
 ) -> NetworkResult<super::native_mount::MountedNetwork> {
     // Reject credential-bearing addresses before publishing/logging an address.
     let path = super::saved::connection_uri(&path, None)?;
+    if super::native_mount::lacks_share(&path) {
+        return Err(tauri::async_runtime::spawn_blocking(move || {
+            super::native_mount::missing_share(&path)
+        })
+        .await?);
+    }
     let fs_kind = super::uri::classify_uri(&path).scheme.unwrap_or_default();
     runtime_lifecycle::emit_if_running(
         &app,
@@ -1314,6 +1472,27 @@ mod tests {
             pkname: parent.map(str::to_owned),
             mountpoints: Vec::new(),
         }
+    }
+
+    /// Rows of `source mount-point type`, as in `/proc/self/mounts`.
+    fn parse_linux_mounts(contents: &str, gvfs_root: Option<&str>) -> Vec<MountInfo> {
+        let table = contents
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace().map(str::to_owned);
+                Some(MountEntry {
+                    source: fields.next()?,
+                    mount_point: fields.next()?.into(),
+                    fs_type: fields.next()?,
+                })
+            })
+            .collect();
+        visible_mounts(table, gvfs_root)
+    }
+
+    fn mounted(mut device: LsblkDevice, path: &str) -> LsblkDevice {
+        device.mountpoints.push(Some(path.into()));
+        device
     }
 
     #[test]
@@ -1641,15 +1820,256 @@ server:/export /mnt/nfs nfs4 rw 0 0\n",
     }
 
     #[test]
-    fn parses_btrfs_subvolume_findmnt_source_and_validates_eject_paths() {
-        assert_eq!(
-            parse_findmnt_source("/dev/sdb1[/@data]\n"),
-            Some("/dev/sdb1".to_string())
-        );
+    fn validates_eject_paths() {
         assert!(validate_eject_path("-f").is_err());
         assert!(validate_eject_path("").is_err());
         assert!(validate_eject_path("relative/path").is_err());
         assert!(validate_eject_path("/run/media/user/USB").is_ok());
         assert!(validate_eject_path("mtp://phone/").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_device_lookup_finds_an_exact_mountpoint() {
+        assert!(block_device_for_mount("/").is_some());
+        assert_eq!(block_device_for_mount("/proc/self/fd"), None);
+    }
+
+    #[test]
+    fn internal_sata_partitions_are_not_removable() {
+        let mounts = parse_linux_mounts(
+            "/dev/sda2 / ext4 rw 0 0\n/dev/sda3 /home ext4 rw 0 0\n",
+            None,
+        );
+        assert!(mounts.iter().all(|mount| !mount.removable));
+    }
+
+    #[test]
+    fn removable_drives_are_recognized_by_how_they_are_attached() {
+        let disk = |path: &str, removable, transport: &str| {
+            lsblk_device(path, "disk", removable, Some(transport), None)
+        };
+        let part = |path: &str, parent: &str| lsblk_device(path, "part", false, None, Some(parent));
+        let listing = LsblkOutput {
+            blockdevices: vec![
+                disk("/dev/sda", false, "sata"),
+                mounted(part("/dev/sda1", "/dev/sda"), "/"),
+                mounted(part("/dev/sda2", "/dev/sda"), "/mnt/windows"),
+                mounted(part("/dev/sda3", "/dev/sda"), "/run/media/u/Internal"),
+                disk("/dev/sdb", false, "usb"),
+                part("/dev/sdb1", "/dev/sdb"),
+                mounted(
+                    lsblk_device(
+                        "/dev/mapper/luks-1",
+                        "crypt",
+                        false,
+                        None,
+                        Some("/dev/sdb1"),
+                    ),
+                    "/mnt/backup",
+                ),
+                disk("/dev/sdc", true, "sata"),
+                mounted(part("/dev/sdc1", "/dev/sdc"), "/mnt/bay"),
+                disk("/dev/sdd", true, "usb"),
+                mounted(part("/dev/sdd1", "/dev/sdd"), "/run/media/u/Stick"),
+                // A tablet that starts from its built-in flash memory, and a card in its slot.
+                disk("/dev/mmcblk0", false, "mmc"),
+                mounted(part("/dev/mmcblk0p1", "/dev/mmcblk0"), "/boot"),
+                mounted(part("/dev/mmcblk0p2", "/dev/mmcblk0"), "/data"),
+                disk("/dev/mmcblk1", false, "mmc"),
+                mounted(part("/dev/mmcblk1p1", "/dev/mmcblk1"), "/mnt/card"),
+            ],
+        };
+        let mut mounts = parse_linux_mounts(
+            "/dev/sda1 / ext4 rw 0 0\n/dev/sda2 /mnt/windows ntfs rw 0 0\n\
+             /dev/sda3 /run/media/u/Internal ext4 rw 0 0\n\
+             /dev/mapper/luks-1 /mnt/backup ext4 rw 0 0\n/dev/sdc1 /mnt/bay ext4 rw 0 0\n\
+             /dev/mmcblk0p2 /data ext4 rw 0 0\n/dev/mmcblk1p1 /mnt/card vfat rw 0 0\n\
+             nas:/export /mnt/nas nfs4 rw 0 0\n/dev/sdd1 /run/media/u/Stick vfat rw 0 0\n",
+            None,
+        );
+        annotate_removable(&mut mounts, &listing);
+        let paths = |filter: fn(&MountInfo) -> bool| -> Vec<_> {
+            let matching = mounts.iter().filter(|mount| filter(mount));
+            matching.map(|mount| mount.path.as_str()).collect()
+        };
+        assert_eq!(
+            paths(|mount| mount.removable),
+            [
+                "/run/media/u/Internal",
+                "/mnt/backup",
+                "/mnt/bay",
+                "/mnt/card",
+                "/run/media/u/Stick"
+            ]
+        );
+        // Only what the format command itself accepts, so never the internal drive.
+        assert_eq!(paths(|mount| mount.formattable), ["/run/media/u/Stick"]);
+    }
+
+    #[test]
+    fn only_an_idle_usb_drive_is_switched_off_after_eject() {
+        let usb = |rest: Vec<LsblkDevice>| {
+            let mut blockdevices = vec![
+                lsblk_device("/dev/sdb", "disk", true, Some("usb"), None),
+                lsblk_device("/dev/sdb1", "part", true, None, Some("/dev/sdb")),
+            ];
+            blockdevices.extend(rest);
+            LsblkOutput { blockdevices }
+        };
+        let second = || lsblk_device("/dev/sdb2", "part", true, None, Some("/dev/sdb"));
+        let idle = |listing: &LsblkOutput| is_drive_idle(listing, "/dev/sdb");
+
+        assert!(idle(&usb(vec![])));
+        assert!(idle(&usb(vec![second()])));
+        assert!(!idle(&usb(vec![mounted(second(), "/mnt/other")])));
+        assert!(!idle(&usb(vec![mounted(second(), "[SWAP]")])));
+        for kind in ["crypt", "lvm", "raid1"] {
+            let layered = lsblk_device("/dev/mapper/x", kind, false, None, Some("/dev/sdb2"));
+            assert!(!idle(&usb(vec![second(), layered])), "{kind}");
+        }
+        assert!(!is_drive_idle(&usb(vec![]), "/dev/unplugged"));
+
+        let mut listing = usb(vec![
+            lsblk_device("/dev/mapper/luks", "crypt", false, None, Some("/dev/sdb1")),
+            lsblk_device("/dev/sda", "disk", true, Some("sata"), None),
+            lsblk_device("/dev/sda1", "part", true, None, Some("/dev/sda")),
+            lsblk_device("/dev/sr0", "rom", true, Some("usb"), None),
+        ]);
+        let drive = |listing: &LsblkOutput, device| usb_drive_below(listing, device);
+        assert_eq!(drive(&listing, "/dev/sdb1").as_deref(), Some("/dev/sdb"));
+        assert_eq!(
+            drive(&listing, "/dev/mapper/luks").as_deref(),
+            Some("/dev/sdb")
+        );
+        for other in ["/dev/sda1", "/dev/sr0", "/dev/gone"] {
+            assert_eq!(drive(&listing, other), None);
+        }
+        // A list that refers to itself must not hang the caller.
+        listing.blockdevices[0].pkname = Some("/dev/sdb1".into());
+        let _ = drive(&listing, "/dev/sdb1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_built_in_usb_reader_is_told_from_a_pluggable_drive() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("browsey-usb-ports-{}", std::process::id()));
+        let class = root.join("class");
+        fs::create_dir_all(&class).unwrap();
+        let mut results = Vec::new();
+        for (name, port) in [
+            ("sdb", Some("fixed\n")),
+            ("sdc", Some("removable\n")),
+            ("sdd", None),
+        ] {
+            let usb_device = root.join(format!("devices/usb1/{name}-port"));
+            let block = usb_device.join(format!("1-1:1.0/host0/block/{name}"));
+            fs::create_dir_all(&block).unwrap();
+            fs::write(usb_device.join("bDeviceClass"), "00\n").unwrap();
+            // The medium, not the port. It must not be mistaken for the answer.
+            fs::write(block.join("removable"), "1\n").unwrap();
+            if let Some(port) = port {
+                fs::write(usb_device.join("removable"), port).unwrap();
+            }
+            symlink(&block, class.join(name)).unwrap();
+            results.push(is_built_in_usb_device(&class, &format!("/dev/{name}")));
+        }
+        let internal = root.join("devices/pci/block/sda");
+        fs::create_dir_all(&internal).unwrap();
+        symlink(&internal, class.join("sda")).unwrap();
+        results.push(is_built_in_usb_device(&class, "/dev/sda"));
+        results.push(is_built_in_usb_device(&class, "/dev/missing"));
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(results, [true, false, false, false, false]);
+    }
+
+    #[test]
+    fn only_a_prompt_repeat_for_the_same_server_drops_unfinished_work() {
+        let remember = |server: &str, asked: Instant| {
+            *UNANSWERED_DISCONNECT.lock().unwrap() = Some((server.into(), asked));
+        };
+        assert!(!drops_unfinished_work("sftp://a.test/"));
+        remember("sftp://a.test/", Instant::now());
+        assert!(!drops_unfinished_work("sftp://b.test/"));
+        assert!(!drops_unfinished_work("sftp://a.test/"));
+        remember("sftp://a.test/", Instant::now());
+        assert!(drops_unfinished_work("sftp://a.test/"));
+        assert!(!drops_unfinished_work("sftp://a.test/"));
+        let long_ago = Instant::now().checked_sub(DISCONNECT_CONSENT).unwrap();
+        remember("sftp://a.test/", long_ago);
+        assert!(!drops_unfinished_work("sftp://a.test/"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs user namespaces and dbus-run-session"]
+    fn mounted_usb_drives_can_be_formatted_and_are_switched_off_when_the_last_volume_goes() {
+        use crate::commands::network::private_session_tests::{
+            private_root, private_session, run_privately, write_program,
+        };
+        let test = "mounts::tests::mounted_usb_drives_can_be_formatted_and_are_switched_off_when_the_last_volume_goes";
+        let Some(root) = private_session() else {
+            let root = private_root("eject");
+            // The mount table is real, the devices are not: a tmpfs may name any source.
+            write_program(
+                &root,
+                "lsblk",
+                r#"at() {
+        while read -r _ _ _ _ where rest; do
+            case "$rest" in *" - tmpfs /dev/$1 "*) printf '"%b"' "$where"; return ;; esac
+        done < /proc/self/mountinfo
+        printf null
+    }
+    row() { printf '{"path":"/dev/%s","type":"%s","rm":%s,"tran":%s,"pkname":%s,"mountpoints":[%s]}' "$1" "$2" "$3" "$4" "$5" "$(at "$1")"; }
+    printf '{"blockdevices":[%s,%s,%s,%s,%s]}' \
+        "$(row sdzz disk true '"usb"' null)" \
+        "$(row sdzz1 part true null '"/dev/sdzz"')" \
+        "$(row sdzz2 part true null '"/dev/sdzz"')" \
+        "$(row sdyy disk true '"sata"' null)" \
+        "$(row sdyy1 part true null '"/dev/sdyy"')""#,
+            );
+            write_program(
+                &root,
+                "gio",
+                r#"[ "$1 $2 $3" = "mount -u --" ] && exec /usr/bin/umount "$4"; exit 1"#,
+            );
+            write_program(
+                &root,
+                "udisksctl",
+                r#"echo "$*" >> "$BROWSEY_PRIVATE_SESSION/udisksctl.log""#,
+            );
+            run_privately(test, &root);
+            return;
+        };
+        let mount = |device: &str, name: &str| {
+            let folder = root.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let mounted = Command::new("mount")
+                .args(["-t", "tmpfs", device])
+                .arg(&folder)
+                .status()
+                .unwrap();
+            assert!(mounted.success());
+            folder.to_str().unwrap().to_owned()
+        };
+        let first = mount("/dev/sdzz1", "first volume");
+        let second = mount("/dev/sdzz2", "second");
+        let internal = mount("/dev/sdyy1", "internal");
+        let power_offs = || fs::read_to_string(root.join("udisksctl.log")).unwrap_or_default();
+
+        assert_eq!(removable_usb_disk_for_mount(&first).unwrap().1, "/dev/sdzz");
+        assert!(removable_usb_disk_for_mount(&internal).is_err());
+
+        eject_drive_blocking(&first).unwrap();
+        assert_eq!(power_offs(), "", "the second volume is still mounted");
+        eject_drive_blocking(&second).unwrap();
+        let expected = "power-off --no-user-interaction -b /dev/sdzz\n";
+        assert_eq!(power_offs(), expected);
+        eject_drive_blocking(&internal).unwrap();
+        assert_eq!(power_offs(), expected, "only USB drives are switched off");
+        // Nothing is mounted there any more.
+        assert!(eject_drive_blocking(&first).is_err());
+        assert_eq!(power_offs(), expected);
     }
 }

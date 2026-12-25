@@ -25,7 +25,7 @@ export const buildExplorerSelectionText = ({
   const dirLine = formatSelectionLine(dirs.length, 'folder')
   const fileLine = formatSelectionLine(fileCount, 'file', fileBytes)
   const hasFilter = filterValue.trim().length > 0
-  const filterLine = hasFilter ? `${filteredCount} results` : ''
+  const filterLine = hasFilter ? `${filteredCount} ${filteredCount === 1 ? 'result' : 'results'}` : ''
 
   return [filterLine, dirLine, fileLine].filter((p) => p.length > 0).join(' | ')
 }

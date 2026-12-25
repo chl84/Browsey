@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte'
   import ModalShell from '@/shared/ui/ModalShell.svelte'
   import ProgressBar from '@/shared/ui/ProgressBar.svelte'
+  import { visibleText } from '@/shared/ui/visibleText'
   import { formatSize } from '@/shared/lib/formatSize'
   import { parentPath } from '@/features/explorer'
   import FolderDestination from './FolderDestination.svelte'
@@ -33,12 +34,12 @@
     {#if $notice}<p class="muted" role="status">{$notice}</p>{/if}
     {#if $restoredPath}
       <div role="status" class="success">
-        <p title={$restoredPath}>Recovered {$restoredName}</p>
+        <p title={visibleText($restoredPath)}>Recovered {visibleText($restoredName)}</p>
         <button type="button" class="secondary" on:click={() => void model.openFolder(recoveredDirectory)}>Open folder</button>
       </div>
     {/if}
     {#if selected}
-      <p class="backup-name">{selected.name}</p>
+      <p class="backup-name">{visibleText(selected.name)}</p>
       <p class="muted">Choose a folder for the recovered copy. Existing files and the backup will be kept.</p>
       <FolderDestination bind:value={destination} disabled={$restoring} />
     {:else}
@@ -50,12 +51,12 @@
           {#each $overview.entries as backup (backup.id)}
             <li>
               <div class="backup-info">
-                <strong>{backup.name}</strong>
+                <strong>{visibleText(backup.name)}</strong>
                 <small class="muted">{backup.kind === 'dir' ? 'Folder' : 'File'}{backup.bytes !== null ? ` · ${formatSize(backup.bytes)}` : ''}{backup.modifiedAt !== null ? ` · ${new Date(backup.modifiedAt * 1000).toLocaleString()}` : ''}</small>
                 {#if backup.blockedReason}<small class="muted">{backup.blockedReason}</small>{/if}
               </div>
               <button type="button" class="secondary" disabled={$loading || $restoring || !!backup.blockedReason}
-                aria-label={`Recover ${backup.name}`} on:click={() => void recoverOriginal(backup)}>Recover</button>
+                aria-label={`Recover ${visibleText(backup.name)}`} on:click={() => void recoverOriginal(backup)}>Recover</button>
             </li>
           {/each}
         </ul>

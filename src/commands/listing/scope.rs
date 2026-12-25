@@ -14,7 +14,7 @@ pub(super) fn list_scope_entries(
         "starred" => Ok(crate::commands::library::list_starred_sync(None)
             .map_err(cloud::listing_error_from_api)?
             .entries),
-        "trash" => Ok(crate::commands::fs::list_trash(None)
+        "trash" => Ok(crate::commands::fs::list_trash_sync(None)
             .map_err(cloud::listing_error_from_api)?
             .entries),
         _ => Err(ListingError::new(

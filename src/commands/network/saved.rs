@@ -6,7 +6,7 @@ use url::Url;
 
 use super::{
     error::{map_api_result, NetworkError, NetworkErrorCode, NetworkResult},
-    uri::{canonicalize_uri, classify_uri, NetworkUriKind},
+    uri::{canonicalize_uri, classify_uri, is_option_like_host, NetworkUriKind},
 };
 use crate::errors::api_error::ApiResult;
 
@@ -123,6 +123,12 @@ pub(super) fn connection_uri(raw: &str, username: Option<&str>) -> NetworkResult
         return Err(invalid_address());
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if is_option_like_host(&host) {
+        return Err(NetworkError::new(
+            NetworkErrorCode::InvalidUri,
+            "Server names cannot begin with a hyphen. Check the address.",
+        ));
+    }
     url.set_host(Some(&host)).map_err(|_| invalid_address())?;
     // Do not pass secrets in addresses to GIO, logs, history, or SQLite.
     if url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
@@ -159,9 +165,8 @@ fn ensure_table(conn: &Connection) -> NetworkResult<()> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn remember_in(conn: &Connection, raw: &str) -> NetworkResult<()> {
-    let uri = connection_uri(raw, None)?;
-    let url = Url::parse(&uri).map_err(|_| invalid_address())?;
+pub(super) fn connection_label(uri: &str) -> NetworkResult<String> {
+    let url = Url::parse(uri).map_err(|_| invalid_address())?;
     let host = url.host_str().ok_or_else(invalid_address)?;
     let user = if url.username().is_empty() {
         String::new()
@@ -173,10 +178,15 @@ pub(super) fn remember_in(conn: &Connection, raw: &str) -> NetworkResult<()> {
         .map(|port| format!(":{port}"))
         .unwrap_or_default();
     let path = url.path().trim_end_matches('/');
-    let label = format!(
+    Ok(format!(
         "{} ({user}{host}{port}{path})",
         url.scheme().to_ascii_uppercase()
-    );
+    ))
+}
+
+pub(super) fn remember_in(conn: &Connection, raw: &str) -> NetworkResult<()> {
+    let uri = connection_uri(raw, None)?;
+    let label = connection_label(&uri)?;
     ensure_table(conn)?;
     conn.execute(
         "INSERT INTO network_connections (uri, label) VALUES (?1, ?2)
@@ -235,21 +245,32 @@ pub(super) fn list() -> NetworkResult<Vec<SavedNetworkConnection>> {
     list_in(&crate::db::open().map_err(database_error)?)
 }
 
-#[tauri::command]
-pub fn list_saved_network_connections() -> ApiResult<Vec<SavedNetworkConnection>> {
-    map_api_result(list())
+fn forget(uri: &str) -> NetworkResult<()> {
+    forget_in(&crate::db::open().map_err(database_error)?, uri)
 }
 
 #[tauri::command]
-pub fn forget_network_connection(uri: String) -> ApiResult<()> {
-    map_api_result((|| {
-        forget_in(&crate::db::open().map_err(database_error)?, &uri)
-    })())
+pub async fn list_saved_network_connections() -> ApiResult<Vec<SavedNetworkConnection>> {
+    let result = tauri::async_runtime::spawn_blocking(list)
+        .await
+        .map_err(NetworkError::from)
+        .and_then(|result| result);
+    map_api_result(result)
+}
+
+#[tauri::command]
+pub async fn forget_network_connection(uri: String) -> ApiResult<()> {
+    let result = tauri::async_runtime::spawn_blocking(move || forget(&uri))
+        .await
+        .map_err(NetworkError::from)
+        .and_then(|result| result);
+    map_api_result(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::domain::DomainError;
 
     #[test]
     fn saved_root_and_home_list_once_and_forget_removes_the_whole_connection() {
@@ -312,6 +333,21 @@ mod tests {
             let error = connection_uri(uri, None).unwrap_err();
             assert!(!error.message().contains("very-secret"));
         }
+    }
+
+    #[test]
+    fn rejects_hosts_that_a_helper_program_could_read_as_an_option() {
+        for uri in [
+            "sftp://-oProxyCommand=touch%20x/",
+            "sftp://alice@-oProxyCommand=x/share",
+            "sftp://%2DoProxyCommand=x/",
+            "smb://-server/share",
+        ] {
+            let error = connection_uri(uri, None).unwrap_err();
+            assert_eq!(error.code_str(), "invalid_uri", "{uri}");
+            assert!(error.message().contains("hyphen"), "{uri}");
+        }
+        assert!(connection_uri("sftp://my-server/-folder", None).is_ok());
     }
 
     #[test]

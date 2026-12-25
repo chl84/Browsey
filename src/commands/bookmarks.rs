@@ -1,8 +1,10 @@
 //! Bookmark CRUD commands backed by SQLite.
 
-use crate::db::{delete_all_bookmarks, delete_bookmark, list_bookmarks, upsert_bookmark};
+use crate::db::{
+    delete_all_bookmarks, delete_bookmark, list_bookmarks, run_in_order, upsert_bookmark,
+};
 use crate::errors::api_error::ApiResult;
-use error::{map_api_result, BookmarkError, BookmarkErrorCode, BookmarkResult};
+use error::{BookmarkError, BookmarkErrorCode, BookmarkResult};
 use serde::Serialize;
 
 mod error;
@@ -26,8 +28,8 @@ pub struct Bookmark {
 }
 
 #[tauri::command]
-pub fn get_bookmarks() -> ApiResult<Vec<Bookmark>> {
-    map_api_result(get_bookmarks_impl())
+pub async fn get_bookmarks() -> ApiResult<Vec<Bookmark>> {
+    run_in_order(get_bookmarks_impl).await
 }
 
 fn get_bookmarks_impl() -> BookmarkResult<Vec<Bookmark>> {
@@ -40,8 +42,8 @@ fn get_bookmarks_impl() -> BookmarkResult<Vec<Bookmark>> {
 }
 
 #[tauri::command]
-pub fn add_bookmark(label: String, path: String) -> ApiResult<()> {
-    map_api_result(add_bookmark_impl(label, path))
+pub async fn add_bookmark(label: String, path: String) -> ApiResult<()> {
+    run_in_order(move || add_bookmark_impl(label, path)).await
 }
 
 fn add_bookmark_impl(label: String, path: String) -> BookmarkResult<()> {
@@ -50,8 +52,8 @@ fn add_bookmark_impl(label: String, path: String) -> BookmarkResult<()> {
 }
 
 #[tauri::command]
-pub fn remove_bookmark(path: String) -> ApiResult<()> {
-    map_api_result(remove_bookmark_impl(path))
+pub async fn remove_bookmark(path: String) -> ApiResult<()> {
+    run_in_order(move || remove_bookmark_impl(path)).await
 }
 
 fn remove_bookmark_impl(path: String) -> BookmarkResult<()> {
@@ -60,8 +62,8 @@ fn remove_bookmark_impl(path: String) -> BookmarkResult<()> {
 }
 
 #[tauri::command]
-pub fn clear_bookmarks() -> ApiResult<u64> {
-    map_api_result(clear_bookmarks_impl())
+pub async fn clear_bookmarks() -> ApiResult<u64> {
+    run_in_order(clear_bookmarks_impl).await
 }
 
 fn clear_bookmarks_impl() -> BookmarkResult<u64> {

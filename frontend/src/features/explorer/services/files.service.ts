@@ -136,11 +136,12 @@ export const extractArchive = (path: string, progressEvent?: string, password?: 
   return invoke<ExtractResult>('extract_archive', { path, progressEvent, ...(password === undefined ? {} : { password }) })
 }
 
-export const extractArchives = async (paths: string[], progressEvent?: string) => {
+export const extractArchives = async (paths: string[], progressEvent?: string, isCancelled?: () => boolean) => {
   if (paths.some(isCloudPath)) {
     if (!paths.every(isCloudPath)) throw new Error('Extract local and cloud archives separately')
     const results: ExtractBatchItem[] = []
     for (const path of paths) {
+      if (isCancelled?.()) break
       try { results.push({ path, ok: true, result: await extractArchive(path, progressEvent) }) }
       catch (error) {
         const normalized = normalizeError(error)

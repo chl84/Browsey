@@ -1,11 +1,12 @@
 use std::{
-    io::BufWriter,
+    io::{BufWriter, Read},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
+    time::SystemTime,
 };
 
 use super::password::{is_password_read_error, PasswordReader};
-use zip::ZipArchive;
+use zip::{read::ZipFile, ExtraField, System, ZipArchive};
 
 fn zip_error(error: zip::result::ZipError) -> DecompressError {
     match error {
@@ -20,11 +21,83 @@ fn zip_error(error: zip::result::ZipError) -> DecompressError {
 use super::error::{DecompressError, DecompressResult};
 use super::util::ScanControl;
 use super::util::{
-    check_cancel, clean_relative_path, copy_with_progress, ensure_dir_nofollow, first_component,
-    map_copy_err, map_io, open_unique_file, path_exists_nofollow, restore_file_mode, CreatedPaths,
-    ExtractBudget, ProgressEmitter, SkipStats, CHUNK, EXTRACT_TOTAL_ENTRIES_CAP,
+    check_cancel, copy_with_progress, entry_destination, first_component, from_local_date_time,
+    from_unix_seconds, from_windows_ticks, map_copy_err, map_io, restore_file_mode,
+    restore_modified, CreatedPaths, ExtractBudget, ProgressEmitter, SkipStats, CHUNK,
+    EXTRACT_TOTAL_ENTRIES_CAP,
 };
 use crate::fs_utils::debug_log;
+
+/// Windows forbids backslashes in names, so there they can only separate folders.
+fn has_windows_names<R: Read>(entry: &ZipFile<'_, R>) -> bool {
+    matches!(
+        entry.system(),
+        System::Dos | System::Os2 | System::WindowsNTFS | System::VFAT
+    )
+}
+
+fn is_dir<R: Read>(entry: &ZipFile<'_, R>, name: &str) -> bool {
+    name.ends_with('/') || (name.ends_with('\\') && has_windows_names(entry))
+}
+
+/// The path of an entry below the destination, or `None` when the name points outside it.
+#[cfg(not(windows))]
+fn entry_path<R: Read>(entry: &ZipFile<'_, R>, name: &str) -> Option<PathBuf> {
+    // `enclosed_name` applies the rules for Windows names on every system. It drops the "A:"
+    // of "A: Introduction.txt".
+    if name.contains('\0') {
+        return None;
+    }
+    let windows_names = has_windows_names(entry);
+    let mut path = PathBuf::new();
+    for part in name.split(|c| c == '/' || (c == '\\' && windows_names)) {
+        match part {
+            "" | "." => {}
+            ".." => path.pop().then_some(())?,
+            part => path.push(part),
+        }
+    }
+    Some(path)
+}
+
+#[cfg(windows)]
+fn entry_path<R: Read>(entry: &ZipFile<'_, R>, _name: &str) -> Option<PathBuf> {
+    entry.enclosed_name()
+}
+
+/// Some writers claim to run on Unix without storing a mode.
+fn unix_mode<R: Read>(entry: &ZipFile<'_, R>) -> Option<u32> {
+    entry.unix_mode().filter(|mode| *mode != 0)
+}
+
+fn modified<R: Read>(entry: &ZipFile<'_, R>) -> Option<SystemTime> {
+    let mut ntfs = None;
+    for field in entry.extra_data_fields() {
+        match field {
+            ExtraField::ExtendedTimestamp(times) => {
+                if let Some(seconds) = times.mod_time() {
+                    // Stored as a signed number, for dates before 1970.
+                    return from_unix_seconds(i64::from(seconds as i32), 0);
+                }
+            }
+            ExtraField::Ntfs(times) => ntfs = from_windows_ticks(times.mtime()),
+            _ => {}
+        }
+    }
+    ntfs.or_else(|| {
+        let dos = entry.last_modified()?;
+        let date = chrono::NaiveDate::from_ymd_opt(
+            dos.year().into(),
+            dos.month().into(),
+            dos.day().into(),
+        )?;
+        from_local_date_time(date.and_hms_opt(
+            dos.hour().into(),
+            dos.minute().into(),
+            dos.second().into(),
+        )?)
+    })
+}
 
 pub(super) fn single_root_in_zip(
     path: &Path,
@@ -51,27 +124,15 @@ pub(super) fn single_root_in_zip(
             .into());
         }
         let raw_name = entry.name().map_err(zip_error)?.into_owned();
-        let enclosed = entry.enclosed_name().ok_or_else(|| {
+        let Some(clean_rel) = entry_path(&entry, &raw_name) else {
             debug_log(&format!("Skipping zip entry with unsafe name: {raw_name}"));
-            "skipped".to_string()
-        });
-        let enclosed = match enclosed {
-            Ok(p) => p.to_path_buf(),
-            Err(_) => continue,
-        };
-        let clean_rel = match clean_relative_path(&enclosed) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        if clean_rel.as_os_str().is_empty() {
             continue;
-        }
+        };
         let Some(first) = first_component(&clean_rel) else {
             continue;
         };
-        let is_dir = entry.is_dir() || raw_name.ends_with('/');
         let rest_is_empty = clean_rel.components().count() == 1;
-        if !is_dir && rest_is_empty {
+        if !is_dir(&entry, &raw_name) && rest_is_empty {
             // A file at the archive root means there is no single root directory.
             return Ok(None);
         }
@@ -112,89 +173,43 @@ pub(super) fn extract_zip(
             .reserve_entry(1)
             .map_err(|e| map_copy_err("Extraction entry cap exceeded", e))?;
         let raw_name = entry.name().map_err(zip_error)?.into_owned();
-        let enclosed = entry.enclosed_name().ok_or_else(|| {
+        check_cancel(cancel).map_err(|e| map_copy_err("Extraction cancelled", e))?;
+        let Some(path) = entry_path(&entry, &raw_name) else {
             stats.skip_unsupported(&raw_name, "path traversal");
-            "skipped".to_string()
-        });
-        let enclosed = match enclosed {
-            Ok(p) => p.to_path_buf(),
-            Err(_) => continue,
+            continue;
         };
-        let clean_rel = match clean_relative_path(&enclosed) {
-            Ok(p) => p,
+        let is_dir = is_dir(&entry, &raw_name);
+        let mode = unix_mode(&entry);
+        let modified = modified(&entry);
+        let dest_path = match entry_destination(dest_dir, &path, strip_prefix) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                if is_dir {
+                    created.defer_dir_metadata(dest_dir.to_path_buf(), mode, modified);
+                }
+                continue;
+            }
             Err(err) => {
                 stats.skip_unsupported(&raw_name, &err.to_string());
                 continue;
             }
         };
-        let clean_rel = if let Some(prefix) = strip_prefix {
-            match clean_rel.strip_prefix(prefix) {
-                Ok(stripped) => stripped.to_path_buf(),
-                Err(_) => clean_rel,
-            }
-        } else {
-            clean_rel
-        };
-        check_cancel(cancel).map_err(|e| map_copy_err("Extraction cancelled", e))?;
-        if clean_rel.as_os_str().is_empty() {
-            if entry.is_dir() {
-                created.defer_directory_mode(dest_dir.to_path_buf(), entry.unix_mode());
-            }
-            continue;
-        }
-        let is_symlink = entry
-            .unix_mode()
-            .map(|mode| (mode & 0o170000) == 0o120000)
-            .unwrap_or(false);
-        if is_symlink {
+        if mode.is_some_and(|mode| (mode & 0o170000) == 0o120000) {
             stats.skip_symlink(&raw_name);
             continue;
         }
-        let dest_path = dest_dir.join(clean_rel);
-        if entry.is_dir() || raw_name.ends_with('/') {
-            created.defer_directory_mode(dest_path.clone(), entry.unix_mode());
-            match ensure_dir_nofollow(&dest_path) {
-                Ok(created_dirs) => {
-                    for dir in created_dirs {
-                        created.record_dir(dir);
-                    }
-                }
-                Err(e) => {
-                    stats.skip_unsupported(&raw_name, &format!("create dir failed: {e}"));
-                    continue;
-                }
+        if is_dir {
+            if created.create_dirs(&dest_path, &raw_name, stats) {
+                created.defer_dir_metadata(dest_path, mode, modified);
             }
             continue;
         }
-        match path_exists_nofollow(&dest_path) {
-            Ok(true) => {
-                if let Some(p) = progress {
-                    let inc = entry.compressed_size().max(1);
-                    p.add(inc);
-                }
-                continue;
+        let Some(file) = created.create_file(&dest_path, &raw_name, stats)? else {
+            if let Some(p) = progress {
+                p.add(entry.size());
             }
-            Ok(false) => {}
-            Err(e) => {
-                stats.skip_unsupported(&raw_name, &format!("stat destination failed: {e}"));
-                continue;
-            }
-        }
-        if let Some(parent) = dest_path.parent() {
-            match ensure_dir_nofollow(parent) {
-                Ok(created_dirs) => {
-                    for dir in created_dirs {
-                        created.record_dir(dir);
-                    }
-                }
-                Err(e) => {
-                    stats.skip_unsupported(&raw_name, &format!("create parent failed: {e}"));
-                    continue;
-                }
-            }
-        }
-        let (file, actual_path) = open_unique_file(&dest_path)?;
-        created.record_file(actual_path);
+            continue;
+        };
         let mut out = BufWriter::with_capacity(CHUNK, file);
         let encrypted = entry.encrypted();
         if let Err(e) = copy_with_progress(
@@ -214,7 +229,8 @@ pub(super) fn extract_zip(
             let msg = map_copy_err(&format!("Failed to write zip entry {raw_name}"), e);
             return Err(DecompressError::from_external_message(msg));
         }
-        restore_file_mode(out.get_ref(), entry.unix_mode())?;
+        restore_file_mode(out.get_ref(), mode)?;
+        restore_modified(out.get_ref(), modified);
     }
 
     Ok(())
@@ -243,9 +259,6 @@ pub(super) fn zip_uncompressed_total(
                 entries_seen, EXTRACT_TOTAL_ENTRIES_CAP
             )
             .into());
-        }
-        if entry.is_dir() {
-            continue;
         }
         total = total.saturating_add(entry.size());
     }

@@ -110,4 +110,16 @@ impl FileIdentity {
     pub(crate) fn matches(&self, path: &Path) -> bool {
         Self::capture(path).as_ref() == Some(self)
     }
+
+    pub(crate) fn same_device(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        return self.device == other.device;
+        #[cfg(windows)]
+        return self.volume == other.volume;
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            false
+        }
+    }
 }

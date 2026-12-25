@@ -80,8 +80,16 @@ The Linux 1.0 undo/redo claim is subject to these hard boundaries:
 - a newly recorded action clears redo history
 - history depth is capped at 50 recorded items
 - copy undo checks a receipt of created directory identities and completed
-  regular-file versions; changed, replaced, missing or unverifiable targets
-  cause an explicit error instead of blind recursive deletion
+  regular-file versions; changed, replaced or unverifiable targets cause an
+  explicit error instead of blind recursive deletion. A target that is already
+  gone counts as undone. When only metadata such as a name changed and was changed
+  back, the content digest decides
+- undo of a new file, an extraction or a new archive is refused once anything in
+  it changed; the contents are kept
+- a refused entry stays for one more attempt; the next undo skips it, keeps its
+  backup and continues with older history
+- permanent deletion across filesystems keeps an undo copy only when it fits.
+  Otherwise nothing is changed until the user confirms deletion without undo
 - GIO-owned copy writers (including some GVfs/MTP transfers) do not provide
   this ownership evidence; their targets are retained when copy undo is refused
 - copy undo removes only recorded unchanged files and empty directories;

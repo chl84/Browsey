@@ -3,7 +3,7 @@
 use std::{path::Path, sync::atomic::AtomicBool};
 
 use crate::errors::api_error::ApiResult;
-use crate::fs_utils::{check_no_symlink_components, TreeSnapshot};
+use crate::fs_utils::{check_no_symlink_components, Links, TreeSnapshot};
 
 use super::{error::*, ops, progress::CopyProgress};
 
@@ -26,7 +26,7 @@ pub(crate) fn copy_recovery_backup(
                 Ok(())
             }
         };
-        let snapshot = TreeSnapshot::capture_with_check(source, check).map_err(|error| {
+        let snapshot = TreeSnapshot::capture_tree(source, Links::Keep, check).map_err(|error| {
             if error.kind() == std::io::ErrorKind::Interrupted {
                 ClipboardError::cancelled()
             } else {
@@ -41,13 +41,13 @@ pub(crate) fn copy_recovery_backup(
             ops::transfer_cancelled(cancel, app)
         })?;
         let progress = event.map(|event| CopyProgress::new(app, event, total));
-        let receipt = ops::copy_entry_with_receipt(
+        let receipt = ops::copy_entry_for(
             source,
             destination,
             app,
             progress.as_ref(),
             cancel,
-            true,
+            ops::CopyPurpose::Recover,
         )?;
         let verified = snapshot
             .verify_with_check(source, check)

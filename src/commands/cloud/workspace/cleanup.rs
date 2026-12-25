@@ -1,4 +1,5 @@
 //! Explicit, local-only cleanup. Never evict user data or permanently delete it.
+//! Only a copy that no editor has opened yet is deleted without the trash.
 use super::*;
 use std::collections::HashSet;
 
@@ -186,28 +187,84 @@ fn overview_at(base: &Path) -> CloudCommandResult<WorkingCopyOverview> {
     Ok(overview)
 }
 
+fn take_idle(base: &Path, id: &str, busy: &str) -> CloudCommandResult<owner::CopyOwner> {
+    owner::acquire_within(base, id, owner::LOCAL_CHECK)?.ok_or_else(|| refused(busy))
+}
+
+fn move_to_trash(path: &Path) -> CloudCommandResult<()> {
+    ::trash::delete(path).map_err(|error| {
+        CloudCommandError::new(
+            CloudCommandErrorCode::TaskFailed,
+            format!("Cannot move this copy to the trash; it was kept: {error}"),
+        )
+    })
+}
+
 fn remove_at(
     base: &Path,
     id: &str,
     trash: impl FnOnce(&Path) -> CloudCommandResult<()>,
 ) -> CloudCommandResult<()> {
-    sync::try_with_copy_lock(id, || {
-        private_dir(base)?;
-        let copy = load_manifest_at(base, id, false)?;
-        let dir = session_dir(base, id)?;
-        validate_removable(&dir, &copy)?;
-        // Detach the path atomically before the final content check. A save
-        // racing the confirmation is retained, never recursively deleted.
-        let staged = operation_dir_at(base, "cleanup")?;
-        let detached = staged.join(id);
-        if let Err(error) = fs::rename(&dir, &detached) {
-            let _ = fs::remove_dir(&staged);
-            return Err(io_error(error));
-        }
-        let result = finish_removal(&dir, &detached, &copy, trash);
+    let owner = take_idle(
+        base,
+        id,
+        "This working copy is busy saving; try cleanup after it finishes",
+    )?;
+    private_dir(base)?;
+    let copy = load_manifest_at(base, id, false)?;
+    let dir = session_dir(base, id)?;
+    validate_removable(&dir, &copy)?;
+    // Detach the path atomically before the final content check. A save
+    // racing the confirmation is retained, never recursively deleted.
+    let staged = operation_dir_at(base, "cleanup")?;
+    let detached = staged.join(id);
+    if let Err(error) = fs::rename(&dir, &detached) {
         let _ = fs::remove_dir(&staged);
-        result
-    })
+        return Err(io_error(error));
+    }
+    let result = finish_removal(&dir, &detached, &copy, trash);
+    let _ = fs::remove_dir(&staged);
+    if result.is_ok() {
+        owner.retire();
+    }
+    result
+}
+
+/// Ends a copy the user gives up, whatever its state: also with unsaved edits, in conflict
+/// or after an error. The whole folder goes to the trash, so nothing is lost by mistake.
+fn discard_at(
+    base: &Path,
+    id: &str,
+    trash: impl FnOnce(&Path) -> CloudCommandResult<()>,
+) -> CloudCommandResult<()> {
+    let owner = take_idle(
+        base,
+        id,
+        "This copy is being uploaded. Wait until that has finished, then try again.",
+    )?;
+    trash(&session_dir(base, id)?)?;
+    owner.retire();
+    Ok(())
+}
+
+fn remove_unopened_at(base: &Path, id: &str) -> CloudCommandResult<()> {
+    let owner = owner::acquire(base, id, None)?;
+    let copy = load_at(base, id)?;
+    if copy.dirty || copy.pending_save.is_some() {
+        return Err(refused("This copy has local changes"));
+    }
+    fs::remove_dir_all(session_dir(base, id)?).map_err(io_error)?;
+    owner.retire();
+    Ok(())
+}
+
+/// Removes a copy that was prepared but could not be opened. Its file is still in the cloud,
+/// and every new attempt prepares its own copy.
+pub(in super::super) fn remove_unopened(app: &tauri::AppHandle, copy: &CloudWorkingCopy) {
+    match root().and_then(|base| remove_unopened_at(&base, &copy.id)) {
+        Ok(()) => monitor::forget(app, &copy.id),
+        Err(error) => tracing::warn!(error = %error, "keeping a cloud copy that was not opened"),
+    }
 }
 
 fn finish_removal(
@@ -253,6 +310,7 @@ pub async fn remove_cloud_working_copies(
                     "Close these files in your editor and confirm before cleanup",
                 ));
             }
+            let _mutation = crate::tasks::mutations::begin("Deleting files");
             let base = root()?;
             let mut result = CleanupResult::default();
             let mut seen = HashSet::new();
@@ -260,14 +318,7 @@ pub async fn remove_cloud_working_copies(
                 if !seen.insert(id.clone()) {
                     continue;
                 }
-                match remove_at(&base, &id, |path| {
-                    ::trash::delete(path).map_err(|error| {
-                        CloudCommandError::new(
-                            CloudCommandErrorCode::TaskFailed,
-                            format!("Cannot move this copy to the trash; it was kept: {error}"),
-                        )
-                    })
-                }) {
+                match remove_at(&base, &id, move_to_trash) {
                     Ok(()) => {
                         monitor::forget(&app, &id);
                         result.removed_ids.push(id);
@@ -282,6 +333,22 @@ pub async fn remove_cloud_working_copies(
         })
         .await,
         "Working-copy cleanup failed",
+    ))
+}
+
+/// Moves one local copy to the system trash, also in conflict or error state. The cloud
+/// original is not touched.
+#[tauri::command]
+pub async fn discard_cloud_working_copy(id: String, app: tauri::AppHandle) -> ApiResult<()> {
+    map_api_result(super::super::map_spawn_result(
+        tauri::async_runtime::spawn_blocking(move || {
+            let _mutation = crate::tasks::mutations::begin("Deleting files");
+            discard_at(&root()?, &id, move_to_trash)?;
+            monitor::forget(&app, &id);
+            Ok(())
+        })
+        .await,
+        "Discarding the working copy failed",
     ))
 }
 

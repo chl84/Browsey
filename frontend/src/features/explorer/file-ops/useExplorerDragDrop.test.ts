@@ -48,6 +48,7 @@ vi.mock('../services/clipboard.service', () => ({
   setClipboardCmd: (...args: unknown[]) => setClipboardCmdMock(...args),
 }))
 
+import type { Entry } from '../model/types'
 import { useExplorerDragDrop } from './useExplorerDragDrop'
 import { useDragDrop } from './useDragDrop'
 
@@ -115,6 +116,7 @@ describe('useExplorerDragDrop bookmark drop handlers', () => {
       currentView: () => 'dir',
       currentPath: () => '/tmp/current',
       getSelectedSet: () => new Set(['/tmp/source.txt']),
+      getEntries: () => [],
       loadDir: vi.fn(async () => {}),
       isBlocked: () => false, isSearchActive: () => false,
       handlePasteOrMove,
@@ -149,7 +151,7 @@ describe('useExplorerDragDrop bookmark drop handlers', () => {
     const handlePasteOrMove = vi.fn(async () => true)
     useExplorerDragDrop({
       currentView: () => 'dir', currentPath: () => dest,
-      getSelectedSet: () => new Set(), loadDir: vi.fn(),
+      getSelectedSet: () => new Set(), getEntries: () => [], loadDir: vi.fn(),
       isBlocked: () => false, isSearchActive: () => false, showToast: vi.fn(), handlePasteOrMove,
     })
     const background = document.createElement('div')
@@ -169,7 +171,7 @@ describe('drop policy and destination safety', () => {
   const setup = (overrides: Partial<Parameters<typeof useExplorerDragDrop>[0]> = {}) => {
     const deps = {
       currentView: () => 'dir' as const, currentPath: () => '/tmp',
-      getSelectedSet: () => new Set<string>(), loadDir: vi.fn(async () => {}),
+      getSelectedSet: () => new Set<string>(), getEntries: (): Entry[] => [], loadDir: vi.fn(async () => {}),
       isBlocked: () => false, isSearchActive: () => false,
       handlePasteOrMove: vi.fn(async () => true), showToast: vi.fn(), ...overrides,
     }
@@ -454,8 +456,24 @@ describe('drop policy and destination safety', () => {
     expect(get(hook.dragAction)).toBe('copy')
   })
 
+  it('drags only the selected items that are listed', () => {
+    const entry = (name: string): Entry => ({ path: `/tmp/${name}`, name, kind: 'file', iconId: 0 })
+    const { hook } = setup({
+      getSelectedSet: () => new Set(['/tmp/a', '/tmp/hidden-by-filter', '/tmp/b', '/tmp/gone']),
+      getEntries: () => [entry('a'), entry('b'), entry('not-selected')],
+    })
+    hook.handleRowDragStart(entry('b'), createDragEvent())
+    expect(get(hook.dragState).paths).toEqual(['/tmp/a', '/tmp/b'])
+    hook.handleRowDragEnd()
+    hook.handleRowDragStart(entry('not-selected'), createDragEvent())
+    expect(get(hook.dragState).paths).toEqual(['/tmp/not-selected'])
+  })
+
   it('rejects mixed selections and does not expose cloud paths as file URIs', () => {
-    const { hook, deps } = setup({ getSelectedSet: () => new Set(['/tmp/source.txt', 'rclone://remote/file']) })
+    const { hook, deps } = setup({
+      getSelectedSet: () => new Set(['/tmp/source.txt', 'rclone://remote/file']),
+      getEntries: () => [source, { path: 'rclone://remote/file', kind: 'file', name: 'file' } as never],
+    })
     const event = createDragEvent()
     hook.handleRowDragStart(source, event)
     expect(event.preventDefault).toHaveBeenCalled()
@@ -747,6 +765,61 @@ describe('drop policy and destination safety', () => {
   })
 })
 
+describe('drops while a transfer runs', () => {
+  const busy = 'Finish or cancel the current transfer first'
+  const point = { x: 20, y: 30 }
+  const start = async (overrides: Partial<Parameters<typeof useExplorerDragDrop>[0]> = {}) => {
+    const el = document.createElement('div')
+    el.dataset.dropPath = '/tmp/dest'
+    document.body.append(el)
+    document.elementFromPoint = vi.fn(() => el)
+    let finish!: (result: boolean) => void
+    const showToast = vi.fn()
+    const handlePasteOrMove = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve }))
+    const hook = useExplorerDragDrop({
+      currentView: () => 'dir', currentPath: () => '/tmp', getSelectedSet: () => new Set(), getEntries: () => [],
+      loadDir: vi.fn(async () => {}), isBlocked: () => false, isSearchActive: () => false,
+      handlePasteOrMove, showToast, ...overrides,
+    })
+    const first = onNativeDrop(['/other/first'], point)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(handlePasteOrMove).toHaveBeenCalledOnce()
+    return { hook, handlePasteOrMove, showToast, finish: async () => { finish(true); await first } }
+  }
+  beforeEach(() => { vi.useFakeTimers(); vi.clearAllMocks() })
+  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); document.body.innerHTML = '' })
+
+  it('says why a new drop or drag is refused, and accepts one again afterwards', async () => {
+    const { hook, handlePasteOrMove, showToast, finish } = await start()
+    await onNativeDrop(['/other/second'], point)
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(busy)
+
+    const drag = createDragEvent()
+    hook.handleRowDragStart({ path: '/tmp/third', name: 'third', kind: 'file', iconId: 0 }, drag)
+    expect(drag.preventDefault).toHaveBeenCalled()
+    expect(showToast).toHaveBeenCalledTimes(2)
+    expect(handlePasteOrMove).toHaveBeenCalledOnce()
+
+    await finish()
+    const next = onNativeDrop(['/other/second'], point)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(handlePasteOrMove).toHaveBeenCalledTimes(2)
+    await finish()
+    await next
+    expect(showToast).toHaveBeenCalledTimes(2)
+  })
+
+  it('stays silent when the same gesture is reported twice, but not for a later drop of the same files', async () => {
+    const { showToast, finish } = await start()
+    await onNativeDrop(['/other/first'], point)
+    expect(showToast).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2001)
+    await onNativeDrop(['/other/first'], point)
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(busy)
+    await finish()
+  })
+})
+
 describe('cross-instance cloud copies', () => {
   const token = 'ab'.repeat(32)
   const offer = [`browsey-drag://cloud/${token}`]
@@ -758,7 +831,7 @@ describe('cross-instance cloud copies', () => {
     document.elementFromPoint = vi.fn(() => background)
     const paste = vi.fn(async () => true), trash = vi.fn(async () => true), toast = vi.fn()
     const drag = useExplorerDragDrop({ currentView: () => 'dir', currentPath: () => dest,
-      getSelectedSet: () => new Set(), loadDir: vi.fn(async () => {}), isBlocked: () => false,
+      getSelectedSet: () => new Set(), getEntries: () => [], loadDir: vi.fn(async () => {}), isBlocked: () => false,
       isSearchActive: () => false, handlePasteOrMove: paste, handleTrashDrop: trash, showToast: toast })
     return { drag, paste, trash, toast }
   }

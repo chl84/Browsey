@@ -24,6 +24,7 @@ mod path_guard;
 mod pdfium_runtime;
 #[cfg(all(test, target_os = "linux"))]
 mod performance_fixture;
+mod render_helper;
 mod runtime_lifecycle;
 mod sorting;
 mod statusbar;
@@ -40,7 +41,7 @@ use commands::*;
 use context_menu::context_menu_actions;
 use db::DbErrorCode;
 use errors::domain::ErrorCode;
-use fs_utils::debug_log;
+use fs_utils::{debug_log, FileIdentity};
 use once_cell::sync::OnceCell;
 use runtime_lifecycle::RuntimeLifecycle;
 use statusbar::dir_sizes;
@@ -54,6 +55,7 @@ use undo::{
 use watcher::WatchState;
 
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
+const DEFAULT_LOG_LEVEL: &str = "warn";
 type LogFilterReloadHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 static LOG_FILTER_HANDLE: OnceCell<LogFilterReloadHandle> = OnceCell::new();
 
@@ -96,15 +98,16 @@ impl SizeLimitedWriter {
             }
         }
         let _ = self.file.flush();
-        let rotated = self.path.with_extension("log.1");
-        let _ = std::fs::remove_file(&rotated);
-        let _ = std::fs::rename(&self.path, &rotated);
-        if let Ok(new_file) = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .open(&self.path)
-        {
-            self.file = new_file;
+        // Another window writes to the same log. Once it has rotated, this file is
+        // already the kept one, and only the new one has to be opened.
+        let current = std::fs::File::open(&self.path)
+            .ok()
+            .and_then(|file| FileIdentity::from_file(&file));
+        if current.is_none() || current == FileIdentity::from_file(&self.file) {
+            let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
+        }
+        if let Ok(new_log) = Self::new(self.path.clone(), self.max_bytes) {
+            self.file = new_log.file;
         }
     }
 }
@@ -140,9 +143,11 @@ fn init_logging() {
     let _ = GUARD.set(guard);
     let env_filter = std::env::var("RUST_LOG")
         .ok()
-        .and_then(|value| EnvFilter::try_new(value).ok())
-        .unwrap_or_else(resolve_log_level_filter_from_settings);
-    let (env_filter_layer, reload_handle) = tracing_subscriber::reload::Layer::new(env_filter);
+        .and_then(|value| EnvFilter::try_new(value).ok());
+    let follows_settings = env_filter.is_none();
+    let (env_filter_layer, reload_handle) = tracing_subscriber::reload::Layer::new(
+        env_filter.unwrap_or_else(|| build_log_filter(DEFAULT_LOG_LEVEL)),
+    );
     let _ = LOG_FILTER_HANDLE.set(reload_handle);
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_timer(LocalTimestamp)
@@ -153,6 +158,14 @@ fn init_logging() {
         .with(fmt_layer);
     if let Err(e) = subscriber.try_init() {
         eprintln!("Failed to init tracing subscriber: {e}");
+    }
+    // Read once there is a log, so that trouble with the database ends up in it.
+    if follows_settings {
+        if let Some(level) = configured_log_level() {
+            if let Err(error) = apply_runtime_log_level(&level) {
+                warn!(%error, "configured log level is not in use");
+            }
+        }
     }
 
     let log_file = log_dir.join("browsey.log");
@@ -189,12 +202,14 @@ fn build_log_filter(level: &str) -> EnvFilter {
     EnvFilter::new(format!("{level},usvg=error"))
 }
 
-fn resolve_log_level_filter_from_settings() -> EnvFilter {
-    let configured = db::open()
+fn configured_log_level() -> Option<String> {
+    let conn = db::open()
+        .inspect_err(|error| warn!(%error, "settings are not available"))
+        .ok()?;
+    db::get_setting_string(&conn, "logLevel")
         .ok()
-        .and_then(|conn| db::get_setting_string(&conn, "logLevel").ok().flatten())
-        .and_then(|value| normalize_log_level(&value).map(str::to_string));
-    build_log_filter(configured.as_deref().unwrap_or("warn"))
+        .flatten()
+        .filter(|value| normalize_log_level(value).is_some())
 }
 
 pub(crate) fn apply_runtime_log_level(value: &str) -> Result<(), String> {
@@ -239,7 +254,7 @@ fn apply_webview_rendering_policy_from_settings() {
 
     if !hardware_acceleration {
         // Keep compositing enabled, but disable the DMA-BUF renderer to reduce artifacts.
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        commands::open_with::disable_dmabuf_renderer();
     }
 }
 
@@ -247,6 +262,9 @@ fn apply_webview_rendering_policy_from_settings() {
 fn apply_webview_rendering_policy_from_settings() {}
 
 fn main() {
+    if let Some(code) = render_helper::run_from_args() {
+        std::process::exit(code);
+    }
     #[cfg(feature = "native-test")]
     native_test::initialize().expect("native test candidate requires an isolated approved session");
     if !cfg!(feature = "native-test") {
@@ -257,7 +275,6 @@ fn main() {
     init_logging();
     apply_webview_rendering_policy_from_settings();
     undo::cleanup_stale_backups(None);
-    commands::fs::cleanup_stale_trash_staging();
     let app = tauri::Builder::default()
         .manage(WatchState::default())
         .manage(CancelState::default())
@@ -290,11 +307,14 @@ fn main() {
                 #[cfg(not(target_os = "linux"))]
                 let _ = webview;
             }
+            // The items can be on a slow drive, and the window does not wait for them.
+            tauri::async_runtime::spawn_blocking(commands::fs::cleanup_stale_trash_staging);
             Ok(())
         })
         .invoke_handler(native_test_handler(tauri::generate_handler![
             about_info,
             get_window_control_policy,
+            confirm_close,
             get_startup_path,
             list_dir,
             list_facets,
@@ -328,6 +348,7 @@ fn main() {
             list_cloud_working_copies,
             cloud_working_copy_overview,
             remove_cloud_working_copies,
+            discard_cloud_working_copy,
             cloud_working_copy_storage_path,
             create_cloud_file,
             upload_cloud_working_copy,
@@ -483,8 +504,20 @@ fn main() {
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
+        if let tauri::RunEvent::WindowEvent {
+            event: tauri::WindowEvent::CloseRequested { api, .. },
+            ..
+        } = &event
+        {
+            if runtime_lifecycle::blocks_close_request(app_handle) {
+                api.prevent_close();
+            }
+        }
         if let tauri::RunEvent::Exit = event {
             runtime_lifecycle::begin_shutdown_from_app(app_handle);
+            // While the window answered, other programs got copied files from it.
+            #[cfg(target_os = "linux")]
+            commands::system_clipboard::hand_over();
             commands::cloud::stop_cloud_writeback(app_handle);
             #[cfg(target_os = "linux")]
             mtp::stop();
@@ -494,11 +527,9 @@ fn main() {
             if let Some(monitor) = app_handle.try_state::<volume_monitor::VolumeMonitor>() {
                 monitor.stop();
             }
-            if let Some(cancel) = app_handle.try_state::<CancelState>() {
-                if let Err(error) = cancel.cancel_all() {
-                    warn!(%error, "failed to cancel running tasks during shutdown");
-                }
-            }
+            // The window is gone. Changes that were still running put things in
+            // order first, which can need rclone.
+            runtime_lifecycle::finish_changes(app_handle);
             if let Some(watch) = app_handle.try_state::<WatchState>() {
                 if let Err(error) = watch.stop_all() {
                     warn!(%error, "failed to stop file watchers during shutdown");
@@ -523,6 +554,7 @@ fn main() {
             if let Some(undo) = app_handle.try_state::<UndoState>() {
                 undo::release_on_exit(undo.inner());
             }
+            commands::fs::release_trash_session_lock();
         }
     });
 }
@@ -539,5 +571,48 @@ where
         }
         #[cfg(not(feature = "native-test"))]
         handler(invoke)
+    }
+}
+
+#[cfg(test)]
+mod log_rotation_tests {
+    use super::SizeLimitedWriter;
+    use std::io::Write;
+
+    #[test]
+    fn rotation_keeps_the_previous_log_and_continues_in_a_new_file() {
+        let dir = std::env::temp_dir().join(format!("browsey-log-rotation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("browsey.log");
+        let mut writer = SizeLimitedWriter::new(path.clone(), 8).unwrap();
+        for line in ["first line\n", "second\n", "third\n"] {
+            writer.write_all(line.as_bytes()).unwrap();
+        }
+        let (old, new) = (
+            std::fs::read_to_string(dir.join("browsey.log.1")),
+            std::fs::read_to_string(&path),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(old.unwrap(), "first line\n");
+        assert_eq!(new.unwrap(), "second\nthird\n");
+    }
+
+    #[test]
+    fn two_windows_rotate_their_shared_log_once() {
+        let dir = std::env::temp_dir().join(format!("browsey-log-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("browsey.log");
+        let mut one = SizeLimitedWriter::new(path.clone(), 8).unwrap();
+        let mut other = SizeLimitedWriter::new(path.clone(), 8).unwrap();
+        one.write_all(b"first line\n").unwrap();
+        one.write_all(b"one\n").unwrap();
+        other.write_all(b"two\n").unwrap();
+        let (old, new) = (
+            std::fs::read_to_string(dir.join("browsey.log.1")),
+            std::fs::read_to_string(&path),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(old.unwrap(), "first line\n");
+        assert_eq!(new.unwrap(), "one\ntwo\n");
     }
 }

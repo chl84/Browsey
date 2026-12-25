@@ -10,7 +10,8 @@ use image::Limits;
 use image::{imageops::FilterType, GenericImageView, ImageFormat};
 use image::{DynamicImage, GrayImage, ImageEncoder, RgbImage};
 use jpeg_decoder::{
-    Decoder as JpegScaleDecoder, ImageInfo as JpegImageInfo, PixelFormat as JpegPixelFormat,
+    CodingProcess as JpegCodingProcess, Decoder as JpegScaleDecoder, ImageInfo as JpegImageInfo,
+    PixelFormat as JpegPixelFormat,
 };
 use once_cell::sync::Lazy;
 use serde::Serialize;
@@ -19,11 +20,13 @@ use std::sync::RwLock;
 use std::time::Duration;
 use tauri::AppHandle;
 use tauri::Manager;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 mod thumbnails_svg;
+pub(crate) use thumbnails_svg::draw_svg_thumbnail;
 use thumbnails_svg::render_svg_thumbnail;
 mod thumbnails_pdf;
+pub(crate) use thumbnails_pdf::draw_pdf_thumbnail;
 use thumbnails_pdf::render_pdf_thumbnail;
 mod thumbnails_video;
 use thumbnails_video::render_video_thumbnail;
@@ -39,6 +42,7 @@ use crate::db;
 use crate::errors::api_error::ApiResult;
 use crate::errors::domain::ErrorCode;
 use crate::fs_utils::debug_log;
+use crate::render_helper::{self, HelperError, Job, Reply};
 use error::{map_api_result, ThumbnailError, ThumbnailErrorCode, ThumbnailResult};
 
 const MAX_DIM_DEFAULT: u32 = 96;
@@ -56,7 +60,13 @@ const GLOBAL_HARD_MAX_INFLIGHT: usize = 8;
 const CACHE_DEFAULT_MB: u64 = 300;
 const CACHE_MIN_MB: u64 = 50;
 const CACHE_MAX_MB: u64 = 1000;
-const MAX_DECODE_BYTES: u64 = (MAX_SOURCE_DIM as u64) * (MAX_SOURCE_DIM as u64) * 4;
+/// Memory that the image decoders of all running thumbnails share. Enough for one photo of 100
+/// megapixels, including the copies that decoders make.
+const DECODE_MEMORY_MIB: u64 = 768;
+const MIB: u64 = 1024 * 1024;
+const HEADER_MEMORY_BYTES: u64 = 32 * MIB;
+/// The largest composite image that the PSD reader accepts.
+const PSD_MEMORY_BYTES: u64 = 64 * MIB;
 const JPEG_SCALED_DECODE_TARGET_MULTIPLIER: u32 = 4;
 
 #[derive(Clone, Debug)]
@@ -203,6 +213,8 @@ static BLOCKING_SEM: Lazy<Semaphore> = Lazy::new(|| {
         .clamp(POOL_MIN_THREADS, GLOBAL_HARD_MAX_INFLIGHT);
     Semaphore::new(permits)
 });
+/// One permit per MiB.
+static DECODE_MEMORY: Semaphore = Semaphore::const_new(DECODE_MEMORY_MIB as usize);
 // Leave worker capacity for local folders even if a remote filesystem stalls.
 static REMOTE_SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(4));
 
@@ -221,8 +233,15 @@ pub struct ThumbnailCacheClearResult {
 }
 
 #[tauri::command]
-pub fn clear_thumbnail_cache() -> ApiResult<ThumbnailCacheClearResult> {
-    map_api_result(clear_thumbnail_cache_impl())
+pub async fn clear_thumbnail_cache() -> ApiResult<ThumbnailCacheClearResult> {
+    let result = tauri::async_runtime::spawn_blocking(clear_thumbnail_cache_impl)
+        .await
+        .unwrap_or_else(|error| {
+            Err(ThumbnailError::from_external_message(format!(
+                "Failed to clear thumbnail cache: {error}"
+            )))
+        });
+    map_api_result(result)
 }
 
 fn clear_thumbnail_cache_impl() -> ThumbnailResult<ThumbnailCacheClearResult> {
@@ -273,6 +292,8 @@ pub async fn get_thumbnail(
         None => None,
     };
     let flag = guard.as_ref().map(|g| g.token()).unwrap_or_default();
+    // Turning thumbnails on asks for them at once, while the setting is being stored.
+    crate::db::earlier_commands().await;
     let source_kind = if path.starts_with("rclone://") {
         "cloud"
     } else if path.contains("/gvfs/") {
@@ -393,7 +414,7 @@ fn get_thumbnail_sync(
     } else {
         let (target, meta, kind, ffmpeg_override) =
             resolve_local_thumbnail_source(&path, &settings)?;
-        let key = cache_key(&target, meta.modified().ok(), max_dim);
+        let key = cache_key(&target, &meta, max_dim);
         (target, meta, kind, ffmpeg_override, key)
     };
     control.check()?;
@@ -536,9 +557,13 @@ fn thumbnail_cache_stats(root: &Path) -> ThumbnailResult<(u64, u64)> {
     Ok((files, bytes))
 }
 
-fn cache_key(path: &Path, mtime: Option<std::time::SystemTime>, max_dim: u32) -> String {
+/// The size counts too: a file that takes the place of another can have the same date, as
+/// when both come from one archive.
+fn cache_key(path: &Path, meta: &fs::Metadata, max_dim: u32) -> String {
     let mut hasher = Hasher::new();
     hasher.update(path.to_string_lossy().as_bytes());
+    hasher.update(&meta.len().to_le_bytes());
+    let mtime = meta.modified().ok();
     if let Some(ts) = mtime.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
         hasher.update(&ts.as_secs().to_le_bytes());
         hasher.update(&ts.subsec_nanos().to_le_bytes());
@@ -591,7 +616,7 @@ fn generate_thumbnail(
         .map(|s| s.eq_ignore_ascii_case("pdf"))
         .unwrap_or(false)
     {
-        let (w, h) = render_pdf_thumbnail(path, cache_path, max_dim, resource_dir)?;
+        let (w, h) = render_pdf_thumbnail(path, cache_path, max_dim, resource_dir, control)?;
         return Ok(ThumbnailResponse {
             path: cache_path.to_string_lossy().into_owned(),
             width: w,
@@ -606,7 +631,7 @@ fn generate_thumbnail(
         .map(|s| s.eq_ignore_ascii_case("svg"))
         .unwrap_or(false)
     {
-        let (w, h) = render_svg_thumbnail(path, cache_path, max_dim)?;
+        let (w, h) = render_svg_thumbnail(path, cache_path, max_dim, control)?;
         return Ok(ThumbnailResponse {
             path: cache_path.to_string_lossy().into_owned(),
             width: w,
@@ -615,29 +640,32 @@ fn generate_thumbnail(
         });
     }
 
-    let (img, orientation) = if matches!(thumb_kind(path), ThumbKind::Psd) {
+    let decoded = if matches!(thumb_kind(path), ThumbKind::Psd) {
+        let memory = reserve_decode_memory(PSD_MEMORY_BYTES, control)?;
         let decode_control = control::Control::new(
             control.cancelled.clone(),
             control.remaining(decode_timeout_for_path(path))?,
         );
-        (
-            thumbnails_psd::decode_psd_preview(path, &decode_control)?,
-            None,
-        )
+        DecodedImage {
+            image: thumbnails_psd::decode_psd_preview(path, &decode_control)?,
+            orientation: None,
+            _memory: memory,
+        }
     } else {
         decode_raster_thumbnail(path, max_dim, control)?
     };
 
-    let (src_w, src_h) = img.dimensions();
+    let (src_w, src_h) = decoded.image.dimensions();
     if src_w > MAX_SOURCE_DIM || src_h > MAX_SOURCE_DIM {
         return Err(ThumbnailError::from_external_message(
             "Image dimensions too large for thumbnail",
         ));
     }
-    let mut thumb = img.resize(max_dim, max_dim, FilterType::Nearest);
-    if let Some(orientation) = orientation {
+    let mut thumb = decoded.image.resize(max_dim, max_dim, FilterType::Nearest);
+    if let Some(orientation) = decoded.orientation {
         thumb.apply_orientation(orientation);
     }
+    drop(decoded);
     let (w, h) = thumb.dimensions();
 
     // Save quickly: fast compression and no PNG filters to cut CPU time.
@@ -670,11 +698,78 @@ fn generate_thumbnail(
     })
 }
 
+#[derive(Debug)]
+struct DecodedImage {
+    image: DynamicImage,
+    orientation: Option<Orientation>,
+    /// Held for as long as the image is in memory.
+    _memory: SemaphorePermit<'static>,
+}
+
+/// Waits until the running decoders leave room for `bytes`.
+fn reserve_decode_memory(
+    bytes: u64,
+    control: &control::Control,
+) -> ThumbnailResult<SemaphorePermit<'static>> {
+    let permits = bytes.div_ceil(MIB).max(1);
+    if permits > DECODE_MEMORY_MIB {
+        return Err(ThumbnailError::new(
+            ThumbnailErrorCode::InvalidInput,
+            "Image is too large for a thumbnail",
+        ));
+    }
+    loop {
+        if let Ok(memory) = DECODE_MEMORY.try_acquire_many(permits as u32) {
+            return Ok(memory);
+        }
+        control.check()?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The decoded image, and the copies of it that the decoder for this format makes.
+fn decode_memory(format: ImageFormat, decoder: &impl ImageDecoder) -> u64 {
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width).saturating_mul(height.into());
+    match format {
+        // Colour planes or an RGBA copy, and another image for transparency.
+        ImageFormat::WebP if decoder.color_type().has_alpha() => pixels.saturating_mul(11),
+        ImageFormat::WebP => pixels.saturating_mul(7),
+        ImageFormat::Jpeg
+        | ImageFormat::Gif
+        | ImageFormat::Tiff
+        | ImageFormat::Tga
+        | ImageFormat::OpenExr => decoder.total_bytes().saturating_mul(2),
+        _ => decoder.total_bytes(),
+    }
+}
+
+fn render_in_helper(job: Job, control: &control::Control) -> ThumbnailResult<(u32, u32)> {
+    let budget = control.remaining(Duration::MAX)?;
+    let (code, message) = match render_helper::run(job, budget, &control.cancelled) {
+        Ok(Reply::Thumbnail(width, height)) => return Ok((width, height)),
+        Ok(Reply::Failed(message)) => return Err(ThumbnailError::from_external_message(message)),
+        Ok(Reply::Metadata(_)) | Err(HelperError::Died) => (
+            ThumbnailErrorCode::DecodeFailed,
+            "The file is damaged or too complex for a thumbnail".to_owned(),
+        ),
+        Err(HelperError::Cancelled) => {
+            (ThumbnailErrorCode::Cancelled, "Thumbnail cancelled".into())
+        }
+        Err(HelperError::TimedOut) => (ThumbnailErrorCode::TimedOut, "Thumbnail timed out".into()),
+        Err(HelperError::Unavailable(error)) => (
+            ThumbnailErrorCode::UnknownError,
+            format!("Cannot start the thumbnail renderer: {error}"),
+        ),
+    };
+    Err(ThumbnailError::new(code, message))
+}
+
 fn decode_raster_thumbnail(
     path: &Path,
     max_dim: u32,
     control: &control::Control,
-) -> ThumbnailResult<(DynamicImage, Option<Orientation>)> {
+) -> ThumbnailResult<DecodedImage> {
     let reader = ImageReader::open(path)
         .map_err(|e| ThumbnailError::from_external_message(format!("Open failed: {e}")))?
         .with_guessed_format()
@@ -746,27 +841,47 @@ fn decode_with_timeout<R: BufRead + Seek + Send + 'static>(
     format: ImageFormat,
     timeout: Duration,
     control: &control::Control,
-) -> ThumbnailResult<(DynamicImage, Option<Orientation>)> {
+) -> ThumbnailResult<DecodedImage> {
+    let failed = |e| ThumbnailError::from_external_message(format!("Decode failed: {e}"));
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_DIM);
     limits.max_image_height = Some(MAX_SOURCE_DIM);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_alloc = Some(HEADER_MEMORY_BYTES);
+    let mut input = CancelableReader {
+        inner: reader.into_inner(),
+        control: control.clone(),
+    };
+    let needed = {
+        let mut header = ImageReader::with_format(&mut input, format);
+        header.limits(limits.clone());
+        header
+            .into_decoder()
+            .map(|decoder| decode_memory(format, &decoder))
+    };
+    control.check()?;
+    let needed = needed.map_err(failed)?;
+    let memory = reserve_decode_memory(needed, control)?;
+    // Waiting for other thumbnails does not count as decoding time.
     let decode_control =
         control::Control::new(control.cancelled.clone(), control.remaining(timeout)?);
-    let wrapped = CancelableReader {
-        inner: reader.into_inner(),
-        control: decode_control.clone(),
-    };
-    let mut reader = ImageReader::with_format(wrapped, format);
-    reader.limits(limits);
-    let result = (|| {
+    input.control = decode_control.clone();
+    limits.max_alloc = Some(needed.max(HEADER_MEMORY_BYTES));
+    let result = (move || {
+        input.rewind()?;
+        let mut reader = ImageReader::with_format(input, format);
+        reader.limits(limits);
         let mut decoder = reader.into_decoder()?;
         let orientation = decoder.orientation().ok();
         let image = DynamicImage::from_decoder(decoder)?;
         Ok::<_, image::ImageError>((image, orientation))
     })();
     decode_control.check()?;
-    result.map_err(|e| ThumbnailError::from_external_message(format!("Decode failed: {e}")))
+    let (image, orientation) = result.map_err(failed)?;
+    Ok(DecodedImage {
+        image,
+        orientation,
+        _memory: memory,
+    })
 }
 
 fn decode_jpeg_scaled_with_timeout<R: BufRead + Seek>(
@@ -774,7 +889,7 @@ fn decode_jpeg_scaled_with_timeout<R: BufRead + Seek>(
     max_dim: u32,
     timeout: Duration,
     control: &control::Control,
-) -> ThumbnailResult<(DynamicImage, Option<Orientation>)> {
+) -> ThumbnailResult<DecodedImage> {
     let decode_control =
         control::Control::new(control.cancelled.clone(), control.remaining(timeout)?);
     let wrapped = CancelableReader {
@@ -783,7 +898,7 @@ fn decode_jpeg_scaled_with_timeout<R: BufRead + Seek>(
     };
     let result = (|| {
         let mut decoder = JpegScaleDecoder::new(wrapped);
-        decoder.set_max_decoding_buffer_size(MAX_DECODE_BYTES.min(usize::MAX as u64) as usize);
+        decoder.set_max_decoding_buffer_size((DECODE_MEMORY_MIB * MIB) as usize);
         decoder.read_info().map_err(|e| {
             ThumbnailError::from_external_message(format!("JPEG scaled decode failed: {e}"))
         })?;
@@ -798,9 +913,22 @@ fn decode_jpeg_scaled_with_timeout<R: BufRead + Seek>(
         let requested = max_dim
             .saturating_mul(JPEG_SCALED_DECODE_TARGET_MULTIPLIER)
             .clamp(1, u16::MAX as u32) as u16;
-        decoder.scale(requested, requested).map_err(|e| {
+        let (width, height) = decoder.scale(requested, requested).map_err(|e| {
             ThumbnailError::from_external_message(format!("JPEG scaled decode setup failed: {e}"))
         })?;
+        // Only these two processes keep data for every pixel of the source.
+        let bytes_per_sample = match src.coding_process {
+            JpegCodingProcess::DctSequential => 0,
+            JpegCodingProcess::DctProgressive => 2,
+            JpegCodingProcess::Lossless => 8,
+        };
+        let samples = |width: u16, height: u16| {
+            u64::from(width) * u64::from(height) * src.pixel_format.pixel_bytes() as u64
+        };
+        let memory = reserve_decode_memory(
+            samples(width, height) + samples(src.width, src.height) * bytes_per_sample,
+            &decode_control,
+        )?;
         let pixels = decoder.decode().map_err(|e| {
             ThumbnailError::from_external_message(format!("JPEG scaled decode failed: {e}"))
         })?;
@@ -808,7 +936,11 @@ fn decode_jpeg_scaled_with_timeout<R: BufRead + Seek>(
         let info = decoder.info().ok_or_else(|| {
             ThumbnailError::from_external_message("JPEG scaled decode missing output metadata")
         })?;
-        Ok((jpeg_pixels_to_dynamic_image(pixels, info)?, orientation))
+        Ok(DecodedImage {
+            image: jpeg_pixels_to_dynamic_image(pixels, info)?,
+            orientation,
+            _memory: memory,
+        })
     })();
     decode_control.check()?;
     result
@@ -996,6 +1128,21 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_with_the_same_date_gets_a_picture_of_its_own() {
+        let path = std::env::temp_dir().join(format!("browsey-same-date-{}", std::process::id()));
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let [first, same, other] = ["first", "again", "another one"].map(|content| {
+            std::fs::write(&path, content).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(date).unwrap();
+            super::cache_key(&path, &std::fs::metadata(&path).unwrap(), 96)
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+    }
+
+    #[test]
     fn stalled_io_times_out_without_releasing_its_worker_permit() {
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
@@ -1126,6 +1273,62 @@ mod tests {
         assert!(
             guard.is_none(),
             "cache should be cleared after invalidation"
+        );
+    }
+
+    #[test]
+    fn decode_budget_covers_the_output_buffer() {
+        fn exr(display_max: i32) -> Vec<u8> {
+            let ints = |values: &[i32]| -> Vec<u8> {
+                values.iter().flat_map(|v| v.to_le_bytes()).collect()
+            };
+            let mut channels = Vec::new();
+            for name in *b"ABGR" {
+                channels.extend([name, 0]);
+                channels.extend(ints(&[1, 0, 1, 1]));
+            }
+            channels.push(0);
+            let one = 1f32.to_le_bytes().to_vec();
+            let mut out = vec![0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0];
+            for (name, kind, value) in [
+                ("channels", "chlist", channels),
+                ("compression", "compression", vec![0]),
+                ("dataWindow", "box2i", ints(&[0, 0, 0, 0])),
+                (
+                    "displayWindow",
+                    "box2i",
+                    ints(&[0, 0, display_max, display_max]),
+                ),
+                ("lineOrder", "lineOrder", vec![0]),
+                ("pixelAspectRatio", "float", one.clone()),
+                ("screenWindowCenter", "v2f", vec![0; 8]),
+                ("screenWindowWidth", "float", one),
+            ] {
+                out.extend(format!("{name}\0{kind}\0").bytes());
+                out.extend(ints(&[value.len() as i32]));
+                out.extend(value);
+            }
+            out.push(0);
+            let chunk = out.len() as u64 + 8;
+            out.extend(chunk.to_le_bytes());
+            out.extend(ints(&[0, 8]));
+            out.extend([0u8; 8]);
+            out
+        }
+        let budget = std::time::Duration::from_secs(60);
+        let control = super::control::Control::new(Default::default(), budget);
+        let decode = |max| {
+            super::decode_with_timeout(
+                image::ImageReader::new(std::io::Cursor::new(exr(max))),
+                image::ImageFormat::OpenExr,
+                budget,
+                &control,
+            )
+        };
+        assert!(decode(3).is_ok(), "fixture must be valid");
+        assert!(
+            decode(10_000).is_err(),
+            "1.6003 GB exceeds the shared decode memory"
         );
     }
 }

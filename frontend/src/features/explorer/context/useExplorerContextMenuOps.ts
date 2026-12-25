@@ -1,3 +1,4 @@
+import { isServerAddress } from '../helpers/location'
 import { getErrorMessage } from '@/shared/lib/error'
 import {
   buildNetworkEntryContextActions,
@@ -7,8 +8,10 @@ import {
   forgetNetworkConnection,
 } from '@/features/network'
 import { shortcutFor, type ShortcutBinding, type ShortcutCommandId } from '@/features/shortcuts'
+import { systemClipboardMayHaveFiles } from '../file-ops/systemClipboardSync'
 import { ensureSelectionBeforeMenu } from '../helpers/contextMenuHelpers'
 import type { Entry } from '../model/types'
+import { entriesForAction } from '../selection/selection'
 import { openConsole } from '../services/console.service'
 import { fetchContextMenuActions } from '../services/contextMenu.service'
 import { ejectDrive } from '../services/drives.service'
@@ -140,10 +143,8 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
     deps.setSelection(new Set(), null, null)
   }
 
-  const selectedPathsForEntry = (entry: Entry): string[] => {
-    const selected = deps.getSelectedSet()
-    return selected.has(entry.path) ? Array.from(selected) : [entry.path]
-  }
+  const selectionForEntry = (entry: Entry) =>
+    entriesForAction(deps.getFilteredEntries(), deps.getSelectedSet(), entry)
 
   let contextMenuSeq = 0
 
@@ -158,13 +159,9 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
       deps.currentView() !== requestView ||
       deps.getCurrentPath() !== requestPath
     try {
-      const selectionPaths = selectedPathsForEntry(entry)
+      const selectionEntries = selectionForEntry(entry)
+      const selectionPaths = selectionEntries.map((candidate) => candidate.path)
       const selectionCount = selectionPaths.length
-      const selectedPathSet = new Set(selectionPaths)
-      const selectionEntries =
-        selectionCount > 1
-          ? deps.getFilteredEntries().filter((candidate) => selectedPathSet.has(candidate.path))
-          : [entry]
 
       let actions = await fetchContextMenuActions<ContextAction[]>({
         count: selectionCount,
@@ -179,7 +176,8 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
       while (actions.length > 0 && actions[0].id.startsWith('divider')) {
         actions.shift()
       }
-      if (requestView === 'network') {
+      // A starred server is no file either: it can only be opened, copied or forgotten.
+      if (requestView === 'network' || isServerAddress(entry.path)) {
         const networkActions = await buildNetworkEntryContextActions(entry.path, selectionCount)
         if (isStale()) return
         if (networkActions) {
@@ -222,7 +220,7 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
   }
 
   const handleBlankContextMenu = (event: MouseEvent) => {
-    contextMenuSeq += 1
+    const requestSeq = ++contextMenuSeq
     event.preventDefault()
     event.stopPropagation()
     if (deps.currentView() === 'network') {
@@ -236,10 +234,11 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
       return
     }
 
+    const requestPath = deps.getCurrentPath()
     const openConsoleShortcut =
       shortcutFor(deps.shortcutBindings(), 'open_console')?.accelerator ?? 'Ctrl+T'
     const pasteShortcut = shortcutFor(deps.shortcutBindings(), 'paste')?.accelerator ?? 'Ctrl+V'
-    const isCloudDir = isCloudPath(deps.getCurrentPath())
+    const isCloudDir = isCloudPath(requestPath)
     const actions: ContextAction[] = [
       { id: 'new-file', label: 'New File…' },
       { id: 'new-folder', label: 'New Folder…' },
@@ -247,11 +246,20 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
     if (!isCloudDir) {
       actions.push({ id: 'open-console', label: 'Open in console', shortcut: openConsoleShortcut })
     }
-    if (deps.getClipboardPathCount() > 0) {
-      actions.push({ id: 'paste', label: 'Paste', shortcut: pasteShortcut })
-    }
     clearSelection()
-    deps.openBlankContextMenu(actions, event.clientX, event.clientY)
+    const openMenu = (canPaste: boolean) => {
+      if (canPaste) actions.push({ id: 'paste', label: 'Paste', shortcut: pasteShortcut })
+      deps.openBlankContextMenu(actions, event.clientX, event.clientY)
+    }
+    if (deps.getClipboardPathCount() > 0) {
+      openMenu(true)
+      return
+    }
+    // Another application can have files on the clipboard.
+    void systemClipboardMayHaveFiles().then((canPaste) => {
+      if (requestSeq !== contextMenuSeq || deps.currentView() !== 'dir' || deps.getCurrentPath() !== requestPath) return
+      openMenu(canPaste)
+    })
   }
 
   const handleBlankContextAction = async (id: string) => {
@@ -291,7 +299,7 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
     deps.closeContextMenu()
 
     if (entry && id === 'copy-network-address') {
-      const selectedPaths = selectedPathsForEntry(entry)
+      const selectedPaths = selectionForEntry(entry).map((candidate) => candidate.path)
       const uriFlags = await Promise.all(selectedPaths.map((path) => isMountUri(path)))
       const payload = selectedPaths.filter((_, idx) => uriFlags[idx]).join('\n')
       const result = await copyTextToSystemClipboard(payload || entry.path)
@@ -354,22 +362,11 @@ export const useExplorerContextMenuOps = (deps: Deps) => {
     }
 
     if (id === 'rename-advanced') {
-      const selectedPaths = (() => {
-        const selected = deps.getSelectedSet()
-        return selected.size > 0 ? Array.from(selected) : entry ? [entry.path] : []
-      })()
-      const entries =
-        selectedPaths.length > 0
-          ? (() => {
-              const selectedPathSet = new Set(selectedPaths)
-              return deps.getFilteredEntries().filter((candidate) => selectedPathSet.has(candidate.path))
-            })()
-          : entry
-            ? [entry]
-            : []
+      if (!entry) return
+      const entries = selectionForEntry(entry)
       if (entries.length > 1) {
         deps.openAdvancedRename(entries)
-      } else if (entry) {
+      } else {
         deps.startRename(entry)
       }
       return

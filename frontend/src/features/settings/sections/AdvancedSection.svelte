@@ -14,9 +14,10 @@
   <div class="group-heading">Advanced</div><div class="group-spacer"></div>
 
   {#if showLogLevelRow}
-    <div class="form-label">Log level</div>
+    <div class="form-label" id="settings-log-level">Log level</div>
     <div class="form-control">
       <ComboBox
+        ariaLabelledby="settings-log-level"
         value={settings.logLevel}
         on:change={(e) => {
           const next = e.detail as Settings['logLevel']

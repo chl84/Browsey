@@ -1,7 +1,13 @@
-//! Desktop-specific presentation policy, not a claim about compositor capabilities.
+//! Window controls of the title bar, and closing after a confirmation.
 
+use crate::{
+    errors::api_error::{ApiError, ApiResult},
+    runtime_lifecycle,
+};
 use serde::Serialize;
+use tauri::Manager;
 
+/// Desktop-specific presentation policy, not a claim about compositor capabilities.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowControlPolicy {
@@ -47,6 +53,24 @@ pub fn get_window_control_policy() -> WindowControlPolicy {
         std::env::var("XDG_SESSION_DESKTOP").ok().as_deref(),
         std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref(),
     )
+}
+
+/// Closes the window after the user agreed to stop the work that is running.
+#[tauri::command]
+pub async fn confirm_close(window: tauri::Window) -> ApiResult<()> {
+    let app = window.app_handle().clone();
+    let finished =
+        tauri::async_runtime::spawn_blocking(move || runtime_lifecycle::finish_changes(&app)).await;
+    if let Err(error) = finished {
+        tracing::warn!(%error, "could not wait for running changes before closing");
+    }
+    // `close` would be a new request that can be blocked again.
+    window.destroy().map_err(|error| {
+        ApiError::new(
+            "close_failed",
+            format!("The window could not be closed: {error}"),
+        )
+    })
 }
 
 #[cfg(test)]

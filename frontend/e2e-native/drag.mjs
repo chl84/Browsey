@@ -112,9 +112,10 @@ export async function drag(plan,fixture,ui,record) {
           try {route.gesture=await nativeInput(ui,'drag',{points:dragPoints(await elementPoint(ui,first),[target.origin[0]+650,target.origin[1]+700],25),mode,modifier_after_press:true});await ui.browser.waitUntil(()=>fixture.exists(child(to,first.split('/').at(-1))),{timeout:30_000,interval:100,timeoutMsg:'External file manager created no independently observed transfer'})}
           finally {route.sourceEvents=await endDragObservation(ui)}
           for(const entry of shape)expected.set(...entry)
-          const expectedSource=isFolio?new Map():shape
+          const moved=isFolio&&mode==='default'
+          const expectedSource=moved?new Map():shape
           await verifyTree(fixture,from,expectedSource);await verifyTree(fixture,to,expected);route.verification='INDEPENDENT_MATCH'
-          route.negotiated=isFolio?'move (Folio same-filesystem drop policy)':'copy (Nautilus X11 policy)'
+          route.negotiated=moved?'move (Folio same-filesystem drop policy)':isFolio?'copy (requested with Control)':'copy (Nautilus X11 policy)'
         }
       });part.ui='ACKNOWLEDGED';part.verification='INDEPENDENT_MATCH'
     })

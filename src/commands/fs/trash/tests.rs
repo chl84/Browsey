@@ -1,6 +1,6 @@
 use super::{
     super::error::{FsError, FsErrorCode, FsResult},
-    backend::TrashBackend,
+    backend::{Abort, TrashBackend},
     empty_trash_with_ops,
     listing::apply_original_trash_fields,
     move_ops::{move_single_to_trash_with_backend, move_to_trash_many_with_backend},
@@ -80,7 +80,12 @@ impl TrashBackend for FakeTrashBackend {
         Ok(self.items.borrow().clone())
     }
 
-    fn delete_path(&self, path: &Path) -> FsResult<()> {
+    fn delete_path(
+        &self,
+        path: &Path,
+        _original: &Path,
+        _abort: Abort<'_>,
+    ) -> FsResult<Option<TrashItem>> {
         let next_call = self.delete_call_count.get().saturating_add(1);
         self.delete_call_count.set(next_call);
         self.delete_calls.borrow_mut().push(path.to_path_buf());
@@ -133,7 +138,7 @@ impl TrashBackend for FakeTrashBackend {
             original_parent,
             time_deleted: 0,
         });
-        Ok(())
+        Ok(None)
     }
 
     fn restore_item(&self, item: &TrashItem, original_path: &Path) -> FsResult<()> {
@@ -533,7 +538,7 @@ fn restore_with_ops_rejects_empty_selection_after_filtering() {
 }
 
 #[test]
-fn restore_with_ops_conflict_failure_does_not_emit_change() {
+fn restore_with_ops_refreshes_after_a_failure_that_may_be_partial() {
     let ops = FakeTrashOps::default();
     ops.items.borrow_mut().push(TrashItem {
         id: OsString::from("id-conflict"),
@@ -560,8 +565,8 @@ fn restore_with_ops_conflict_failure_does_not_emit_change() {
         "restore backend should not report successful ids"
     );
     assert!(
-        !emitted.get(),
-        "restore conflict should not emit change event"
+        emitted.get(),
+        "other items may have been restored before the conflict"
     );
 }
 
@@ -585,7 +590,7 @@ fn purge_with_ops_purges_selected_ids_and_emits_change() {
 }
 
 #[test]
-fn purge_with_ops_failure_does_not_emit_change() {
+fn purge_with_ops_refreshes_after_a_failure_that_may_be_partial() {
     let ops = FakeTrashOps::default();
     ops.fail_purge.set(true);
     ops.items.borrow_mut().push(TrashItem {
@@ -607,7 +612,10 @@ fn purge_with_ops_failure_does_not_emit_change() {
         ops.purged_ids.borrow().is_empty(),
         "no ids should be recorded"
     );
-    assert!(!emitted.get(), "failed purge should not emit change event");
+    assert!(
+        emitted.get(),
+        "other items may have been deleted before the failure"
+    );
 }
 
 #[test]
@@ -907,8 +915,16 @@ fn real_trash_isolated_child() {
                 SystemTrashBackend.list_items()
             }
         }
-        fn delete_path(&self, path: &Path) -> FsResult<()> {
-            SystemTrashBackend.delete_path(path)
+        fn delete_path(
+            &self,
+            staged: &Path,
+            _original: &Path,
+            abort: Abort<'_>,
+        ) -> FsResult<Option<TrashItem>> {
+            // Like a catalog that knows the item under its temporary name, and not at once.
+            SystemTrashBackend
+                .delete_path(staged, staged, abort)
+                .map(|_| None)
         }
         fn restore_item(&self, item: &TrashItem, path: &Path) -> FsResult<()> {
             SystemTrashBackend.restore_item(item, path)
@@ -947,10 +963,14 @@ fn deferred_trash_never_resolves_an_older_item_with_the_same_original_path() {
     let source = root.join("same.txt");
     let backend = FakeTrashBackend::default();
     write_file(&source, b"older");
-    backend.delete_path(&source).unwrap();
+    backend
+        .delete_path(&source, &source, &mut || false)
+        .unwrap();
     let older = backend.items.borrow()[0].clone();
     write_file(&source, b"newer");
-    backend.delete_path(&source).unwrap();
+    backend
+        .delete_path(&source, &source, &mut || false)
+        .unwrap();
     assert!(
         super::move_ops::resolve_pending_trash_with_backend(&source, &source, &backend, &[])
             .is_err()
@@ -968,4 +988,1070 @@ fn deferred_trash_never_resolves_an_older_item_with_the_same_original_path() {
         b"older"
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+fn in_private_profile(test: &str, root: &Path, disk: &Path) -> std::process::Output {
+    fs::create_dir_all(root.join("home")).unwrap();
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!("commands::fs::trash::tests::{test}"))
+        .arg("--nocapture")
+        .env("BROWSEY_TRASH_CHILD", test)
+        .env("BROWSEY_TRASH_ROOT", root)
+        .env("BROWSEY_TRASH_DISK", disk)
+        .env("HOME", root.join("home"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .output()
+        .unwrap()
+}
+fn private_profile(test: &str) -> Option<(PathBuf, PathBuf)> {
+    let path = |key: &str| std::env::var_os(key).map(PathBuf::from);
+    (std::env::var("BROWSEY_TRASH_CHILD").ok()? == test)
+        .then(|| path("BROWSEY_TRASH_ROOT").zip(path("BROWSEY_TRASH_DISK")))?
+}
+fn other_filesystem(root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let disk = Path::new("/dev/shm").join(root.file_name()?);
+    fs::create_dir(&disk).ok()?;
+    let device = |path: &Path| fs::metadata(path).unwrap().dev();
+    if device(&disk) == device(&std::env::temp_dir()) {
+        fs::remove_dir(&disk).unwrap();
+        return None;
+    }
+    Some(disk)
+}
+fn journal_of_this_process() -> PathBuf {
+    std::env::temp_dir()
+        .join(format!(
+            "browsey-trash-journal-tests-{}",
+            std::process::id()
+        ))
+        .join("journal.tsv")
+}
+/// What the private profile below `root` has in its trash folders.
+fn trashed_in(root: &Path) -> Vec<TrashItem> {
+    let mut items = super::SystemTrashOps.list_items().unwrap();
+    items.retain(|item| Path::new(&item.id).starts_with(root));
+    items.sort_by_key(|item| item.original_path());
+    items
+}
+fn ids(items: &[TrashItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| item.id.to_string_lossy().into_owned())
+        .collect()
+}
+/// Puts metadata into the private home trash, as another program would, and returns the place
+/// for the content.
+fn announce_in_trash(root: &Path, name: &str, original: &Path) -> PathBuf {
+    let trash = root.join("data/Trash");
+    fs::create_dir_all(trash.join("files")).unwrap();
+    write_file(
+        &trash.join("info").join(format!("{name}.trashinfo")),
+        format!(
+            "[Trash Info]\nPath={}\nDeletionDate=2026-12-24T12:00:00\n",
+            encode_trash_info_path(original)
+        )
+        .as_bytes(),
+    );
+    trash.join("files").join(name)
+}
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+/// A project as `npm install` leaves it: with a link, and older than today.
+fn write_project(folder: &Path) {
+    write_file(&folder.join("bin/tool.js"), b"tool");
+    std::os::unix::fs::symlink("tool.js", folder.join("bin/tool")).unwrap();
+    for path in ["bin/tool.js", "bin", ""] {
+        fs::File::open(folder.join(path).components().as_path())
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(project_date()))
+            .unwrap();
+    }
+}
+fn project_date() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+}
+fn assert_project(folder: &Path) {
+    assert_eq!(fs::read(folder.join("bin/tool.js")).unwrap(), b"tool");
+    let link = fs::read_link(folder.join("bin/tool")).unwrap();
+    assert_eq!(link, Path::new("tool.js"));
+    for path in [
+        folder.join("bin/tool.js"),
+        folder.join("bin"),
+        folder.into(),
+    ] {
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(modified, project_date(), "{}", path.display());
+    }
+}
+fn trash_all(paths: &[&Path], undo: &UndoState) -> FsResult<()> {
+    move_to_trash_many_with_backend(
+        paths
+            .iter()
+            .map(|path| path.to_str().unwrap().to_owned())
+            .collect(),
+        undo.clone(),
+        None,
+        &super::backend::SystemTrashBackend,
+        |_| false,
+        |_, _, _| {},
+        || {},
+    )
+}
+fn assert_child(output: std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+fn remove_tree(path: &Path) {
+    let _ = std::process::Command::new("chmod")
+        .args(["-R", "u+rwX"])
+        .arg(path)
+        .status();
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn failed_trash_across_filesystems_keeps_the_source_complete() {
+    let root = uniq_path("trash-fallback");
+    let Some(disk) = other_filesystem(&root) else {
+        return;
+    };
+    let volume_trash = Path::new("/dev/shm").join(format!(".Trash-{}", unsafe { libc::getuid() }));
+    let existed = volume_trash.exists();
+    let output = in_private_profile("fallback_child", &root, &disk);
+    remove_tree(&root);
+    remove_tree(&disk);
+    if !existed {
+        let _ = fs::remove_dir_all(&volume_trash);
+    }
+    assert_child(output);
+}
+#[test]
+fn fallback_child() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((root, disk)) = private_profile("fallback_child") else {
+        return;
+    };
+    let folder = disk.join("copied-from-disc");
+    let files = ["a", "b", "c"].map(|name| folder.join(name).join("file.txt"));
+    for file in &files {
+        write_file(file, b"only copy");
+    }
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    if move_single_to_trash_with_backend(
+        folder.to_str().unwrap(),
+        &super::backend::SystemTrashBackend,
+    )
+    .is_err()
+    {
+        let lost: Vec<_> = files.iter().filter(|file| !file.exists()).collect();
+        assert!(lost.is_empty(), "trashing failed but deleted {lost:?}");
+        let hidden = fs::read_dir(root.join("data/Trash/files")).map_or(0, |dir| dir.count());
+        assert_eq!(hidden, 0, "untracked copy left in the home trash");
+    }
+}
+
+/// Runs `test` in a mount namespace of its own. Its user is root there, so it can mount drives
+/// that nobody else sees, but permission bits do not stop it.
+fn in_private_mounts(test: &str) {
+    let root = uniq_path(test);
+    fs::create_dir_all(root.join("home")).unwrap();
+    let output = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount"])
+        .arg(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!("commands::fs::trash::tests::{test}"))
+        .arg("--nocapture")
+        .env("BROWSEY_TRASH_CHILD", test)
+        .env("BROWSEY_TRASH_ROOT", &root)
+        .env("BROWSEY_TRASH_DISK", &root)
+        .env("HOME", root.join("home"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .output();
+    remove_tree(&root);
+    match output {
+        Ok(output) if String::from_utf8_lossy(&output.stdout).contains("mount ready") => {
+            assert_child(output)
+        }
+        _ => eprintln!("skipped: no unprivileged user namespaces"),
+    }
+}
+/// Mounts an empty drive, or shows the folder `source` a second time.
+fn mount(source: Option<&Path>, at: &Path) -> bool {
+    fs::create_dir_all(at).unwrap();
+    let path = |path: &Path| std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let (from, kind, flags) = match source {
+        Some(source) => (path(source), None, libc::MS_BIND),
+        None => (c"tmpfs".to_owned(), Some(c"tmpfs"), 0),
+    };
+    let kind = kind.map_or(std::ptr::null(), |kind| kind.as_ptr());
+    let at = path(at);
+    let mounted = unsafe { libc::mount(from.as_ptr(), at.as_ptr(), kind, flags, std::ptr::null()) };
+    if mounted == 0 {
+        println!("mount ready");
+    }
+    mounted == 0
+}
+
+#[test]
+fn purging_a_trashed_folder_spares_a_mount_inside_it() {
+    in_private_mounts("mount_child");
+}
+#[test]
+fn mount_child() {
+    let Some((root, _)) = private_profile("mount_child") else {
+        return;
+    };
+    let backend = super::backend::SystemTrashBackend;
+    let folder = root.join("home/projects");
+    let server = folder.join("server");
+    fs::create_dir_all(&server).unwrap();
+    if !mount(None, &server) {
+        return;
+    }
+    write_file(&server.join("remote.txt"), b"remote");
+    let kept = if move_single_to_trash_with_backend(folder.to_str().unwrap(), &backend).is_err() {
+        server // refusing such a folder is a valid fix
+    } else {
+        let item = backend
+            .list_items()
+            .unwrap()
+            .into_iter()
+            .find(|item| Path::new(&item.id).starts_with(&root))
+            .unwrap();
+        let _ = purge_trash_items_with_ops(
+            vec![item.id.to_string_lossy().into_owned()],
+            &super::SystemTrashOps,
+            || {},
+        );
+        super::listing::trash_item_path(&item).join("server")
+    };
+    assert!(
+        kept.join("remote.txt").exists(),
+        "files on the mounted filesystem were deleted"
+    );
+}
+
+#[test]
+fn restore_reaches_another_filesystem() {
+    let root = uniq_path("trash-restore");
+    let Some(disk) = other_filesystem(&root) else {
+        return;
+    };
+    let output = in_private_profile("restore_child", &root, &disk);
+    remove_tree(&root);
+    remove_tree(&disk);
+    assert_child(output);
+}
+#[test]
+fn restore_child() {
+    let Some((root, disk)) = private_profile("restore_child") else {
+        return;
+    };
+    let original = disk.join("report.txt");
+    let info = root.join("data/Trash/info/report.txt.trashinfo");
+    write_file(&root.join("data/Trash/files/report.txt"), b"payload");
+    write_file(
+        &info,
+        format!(
+            "[Trash Info]\nPath={}\nDeletionDate=2026-12-24T12:00:00\n",
+            encode_trash_info_path(&original)
+        )
+        .as_bytes(),
+    );
+    let result = restore_trash_items_with_ops(
+        vec![info.to_string_lossy().into_owned()],
+        &super::SystemTrashOps,
+        || {},
+    );
+    assert!(
+        result.is_ok(),
+        "{result:?}; placeholder left: {}",
+        original.exists()
+    );
+    assert_eq!(fs::read(&original).unwrap(), b"payload");
+}
+
+#[test]
+fn trash_keeps_names_behind_a_symlinked_data_home() {
+    let root = uniq_path("trash-linked-home");
+    fs::create_dir_all(root.join("real-data")).unwrap();
+    std::os::unix::fs::symlink("real-data", root.join("data")).unwrap();
+    let output = in_private_profile("linked_home_child", &root, &root);
+    fs::remove_dir_all(&root).unwrap();
+    assert_child(output);
+}
+#[test]
+fn linked_home_child() {
+    let Some((root, _)) = private_profile("linked_home_child") else {
+        return;
+    };
+    let backend = super::backend::SystemTrashBackend;
+    let source = root.join("home/report.txt");
+    write_file(&source, b"original");
+    move_single_to_trash_with_backend(source.to_str().unwrap(), &backend).unwrap();
+    let names: Vec<_> = backend
+        .list_items()
+        .unwrap()
+        .into_iter()
+        .filter(|item| Path::new(&item.id).starts_with(&root))
+        .map(|item| item.original_path())
+        .collect();
+    assert_eq!(names, [source]);
+}
+
+#[test]
+fn undo_restore_and_purge_work_behind_symlinks() {
+    use std::os::unix::fs::symlink;
+    let root = uniq_path("trash-links");
+    let elsewhere = root.join("larger-drive/files");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(root.join("real-data/Trash")).unwrap();
+    symlink("real-data", root.join("data")).unwrap();
+    symlink(&elsewhere, root.join("real-data/Trash/files")).unwrap();
+    let output = in_private_profile("links_child", &root, &root);
+    fs::remove_dir_all(&root).unwrap();
+    assert_child(output);
+}
+#[test]
+fn links_child() {
+    let Some((root, _)) = private_profile("links_child") else {
+        return;
+    };
+    let letter = root.join("home/letter.txt");
+    write_file(&letter, b"letter");
+    let undo = UndoState::default();
+    let selected = || ids(&trashed_in(&root));
+    let ops = super::SystemTrashOps;
+
+    trash_all(&[&letter], &undo).unwrap();
+    assert_eq!(trashed_in(&root)[0].original_path(), letter);
+    assert_eq!(names_in(&root.join("larger-drive/files")).len(), 1);
+    undo.undo().unwrap();
+    assert_eq!(fs::read(&letter).unwrap(), b"letter");
+    trash_all(&[&letter], &undo).unwrap();
+    restore_trash_items_with_ops(selected(), &ops, || {}).unwrap();
+    assert_eq!(fs::read(&letter).unwrap(), b"letter");
+    trash_all(&[&letter], &undo).unwrap();
+    purge_trash_items_with_ops(selected(), &ops, || {}).unwrap();
+    assert!(names_in(&root.join("larger-drive/files")).is_empty());
+    assert!(names_in(&root.join("data/Trash/info")).is_empty());
+
+    // A link in place of the metadata itself could lead to any file, so it is not followed.
+    let outside = root.join("home/outside");
+    write_file(&outside, b"[Trash Info]\nPath=/outside\n");
+    write_file(&root.join("larger-drive/files/x"), b"x");
+    let info = root.join("data/Trash/info/x.trashinfo");
+    std::os::unix::fs::symlink(&outside, &info).unwrap();
+    assert!(trashed_in(&root).is_empty());
+    let item = TrashItem {
+        id: info.into_os_string(),
+        name: "x".into(),
+        original_parent: root.join("home"),
+        time_deleted: 0,
+    };
+    let backend = super::backend::SystemTrashBackend;
+    assert!(backend.rewrite_original_path(&item, &letter).is_err());
+    assert!(backend.restore_item(&item, &letter).is_err());
+    assert_eq!(
+        fs::read(&outside).unwrap(),
+        b"[Trash Info]\nPath=/outside\n"
+    );
+    assert!(!letter.exists());
+}
+
+#[test]
+fn purge_continues_past_read_only_folders() {
+    let root = uniq_path("trash-read-only");
+    let output = in_private_profile("read_only_child", &root, &root);
+    remove_tree(&root);
+    assert_child(output);
+}
+#[test]
+fn read_only_child() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((root, _)) = private_profile("read_only_child") else {
+        return;
+    };
+    let module = root.join("home/go/pkg/mod/example@v1");
+    write_file(&module.join("LICENSE"), b"text");
+    fs::set_permissions(&module, fs::Permissions::from_mode(0o555)).unwrap();
+    write_file(&root.join("home/notes.txt"), b"text");
+    for name in ["home/go", "home/notes.txt"] {
+        move_single_to_trash_with_backend(
+            root.join(name).to_str().unwrap(),
+            &super::backend::SystemTrashBackend,
+        )
+        .unwrap();
+    }
+    let own = || -> Vec<String> {
+        super::SystemTrashOps
+            .list_items()
+            .unwrap()
+            .into_iter()
+            .filter(|item| Path::new(&item.id).starts_with(&root))
+            .map(|item| item.id.to_string_lossy().into_owned())
+            .collect()
+    };
+    let result = purge_trash_items_with_ops(own(), &super::SystemTrashOps, || {});
+    assert!(
+        result.is_ok() && own().is_empty(),
+        "{result:?}; still there: {:?}",
+        own()
+    );
+}
+
+#[test]
+fn staged_name_is_journaled_before_the_rename() {
+    use crate::fs_utils::copy_test_hooks::{Phase, Scope};
+    let dir = uniq_path("journal-order");
+    let source = dir.join("report.txt");
+    write_file(&source, b"data");
+    let journal = journal_of_this_process();
+    let journaled = std::rc::Rc::new(Cell::new(false));
+    let (seen, original) = (journaled.clone(), source.clone());
+    let scope = Scope::new(move |from, to, phase, _| {
+        if phase == Phase::Rename && from == original {
+            let entries = load_trash_stage_journal_entries_at(&journal).unwrap();
+            seen.set(
+                entries
+                    .iter()
+                    .any(|entry| entry.staged == to && entry.original == from),
+            );
+        }
+        Ok(())
+    });
+    move_single_to_trash_with_backend(source.to_str().unwrap(), &FakeTrashBackend::default())
+        .unwrap();
+    drop(scope);
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(journaled.get());
+}
+
+#[test]
+fn wastebasket_commands_leave_the_ui_thread() {
+    for (source, command) in [
+        (include_str!("mod.rs"), "restore_trash_items"),
+        (include_str!("mod.rs"), "purge_trash_items"),
+        (include_str!("listing.rs"), "list_trash"),
+    ] {
+        assert!(
+            source.contains(&format!("pub async fn {command}(")),
+            "{command} blocks the window"
+        );
+    }
+}
+
+#[test]
+fn a_drive_without_a_trash_folder_uses_the_one_in_the_home_folder() {
+    in_private_mounts("drive_child");
+}
+#[test]
+fn drive_child() {
+    let Some((root, _)) = private_profile("drive_child") else {
+        return;
+    };
+    let drive = root.join("drive");
+    if !mount(None, &drive) {
+        return;
+    }
+    // Root can write anywhere, so something in its place is what takes the trash away here.
+    write_file(&drive.join(".Trash-0"), b"in the way");
+    let project = drive.join("work/project");
+    write_project(&project);
+    let undo = UndoState::default();
+    let trash = root.join("data/Trash");
+    let assert_trashed = || {
+        assert!(names_in(&drive.join("work")).is_empty());
+        let items = trashed_in(&root);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].original_path(), project);
+        assert_eq!(names_in(&trash.join("files")).len(), 1);
+        assert_project(&super::listing::trash_item_path(&items[0]));
+    };
+    let assert_back = || {
+        assert_project(&project);
+        assert_eq!(names_in(&drive.join("work")), ["project"]);
+        assert!(names_in(&trash.join("files")).is_empty());
+        assert!(names_in(&trash.join("info")).is_empty());
+    };
+
+    trash_all(&[&project], &undo).unwrap();
+    assert_trashed();
+    undo.undo().unwrap();
+    assert_back();
+    undo.redo().unwrap();
+    assert_trashed();
+    let selected = ids(&trashed_in(&root));
+    restore_trash_items_with_ops(selected, &super::SystemTrashOps, || {}).unwrap();
+    assert_back();
+    assert!(!journal_of_this_process().exists());
+}
+
+#[test]
+fn a_selection_that_cannot_be_copied_completely_is_left_as_it_is() {
+    in_private_mounts("incomplete_child");
+}
+#[test]
+fn incomplete_child() {
+    let Some((root, _)) = private_profile("incomplete_child") else {
+        return;
+    };
+    let drive = root.join("drive");
+    if !mount(None, &drive) {
+        return;
+    }
+    write_file(&drive.join(".Trash-0"), b"in the way");
+    let (letter, project) = (drive.join("letter.txt"), drive.join("project"));
+    write_file(&letter, b"letter");
+    write_project(&project);
+    let pipe = std::ffi::CString::new(project.join("pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let renames = std::rc::Rc::new(Cell::new(0));
+    let seen = renames.clone();
+    let scope = crate::fs_utils::copy_test_hooks::Scope::new(move |_, _, phase, _| {
+        if phase == crate::fs_utils::copy_test_hooks::Phase::Rename {
+            seen.set(seen.get() + 1);
+        }
+        Ok(())
+    });
+    let error = trash_all(&[&letter, &project], &UndoState::default()).unwrap_err();
+    drop(scope);
+    let message = error.to_string();
+    assert!(message.contains(project.to_str().unwrap()), "{message}");
+    assert!(message.contains("pipe is a pipe"), "{message}");
+    assert_eq!(renames.get(), 0, "something was renamed before the refusal");
+    assert_eq!(names_in(&drive), [".Trash-0", "letter.txt", "project"]);
+    assert!(names_in(&root.join("data/Trash/files")).is_empty());
+}
+
+#[test]
+fn a_copy_whose_original_cannot_be_deleted_can_be_restored() {
+    in_private_mounts("remains_child");
+}
+#[test]
+fn remains_child() {
+    use crate::fs_utils::copy_test_hooks::{Phase, Scope};
+    let Some((root, _)) = private_profile("remains_child") else {
+        return;
+    };
+    let drive = root.join("drive");
+    if !mount(None, &drive) {
+        return;
+    }
+    write_file(&drive.join(".Trash-0"), b"in the way");
+    let (letter, project) = (drive.join("letter.txt"), drive.join("project"));
+    write_file(&letter, b"letter");
+    write_project(&project);
+    // The letter and then a part of the project are deleted before the drive refuses.
+    let mut deletions = 0;
+    let scope = Scope::new(move |from, _, phase, _| {
+        if phase == Phase::CopyUndoEntry && from.starts_with(&drive) {
+            deletions += 1;
+            if deletions == 3 {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+        }
+        Ok(())
+    });
+    let error = trash_all(&[&letter, &project], &UndoState::default()).unwrap_err();
+    drop(scope);
+    let message = error.to_string();
+    assert!(
+        message.contains("A complete copy is in the Wastebasket"),
+        "{message}"
+    );
+    assert!(!message.contains("browsey-trash-stage"), "{message}");
+    // The rest of the batch is back, and so is what remains of the project.
+    assert_eq!(fs::read(&letter).unwrap(), b"letter");
+    assert!(project.is_dir());
+    let items = trashed_in(&root);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].original_path(), project);
+    assert_project(&super::listing::trash_item_path(&items[0]));
+    assert!(!journal_of_this_process().exists());
+}
+
+#[test]
+fn a_second_mount_of_the_same_drive_has_a_trash_folder_of_its_own() {
+    in_private_mounts("bind_child");
+}
+#[test]
+fn bind_child() {
+    let Some((root, _)) = private_profile("bind_child") else {
+        return;
+    };
+    let work = root.join("work");
+    fs::create_dir_all(root.join("home/work")).unwrap();
+    if !mount(Some(&root.join("home/work")), &work) {
+        return;
+    }
+    let project = work.join("project");
+    write_project(&project);
+    let undo = UndoState::default();
+    trash_all(&[&project], &undo).unwrap();
+    let items = trashed_in(&root);
+    assert_eq!(items.len(), 1);
+    assert!(Path::new(&items[0].id).starts_with(work.join(".Trash-0/info")));
+    undo.undo().unwrap();
+    assert_project(&project);
+}
+
+#[test]
+fn purging_goes_on_past_items_with_a_mount_inside() {
+    in_private_mounts("purge_mounts_child");
+}
+#[test]
+fn purge_mounts_child() {
+    let Some((root, _)) = private_profile("purge_mounts_child") else {
+        return;
+    };
+    let precious = root.join("home/precious");
+    write_file(&precious.join("photo.jpg"), b"photo");
+    let content = |name: &str| announce_in_trash(&root, name, &root.join("home").join(name));
+    let (server, twice, plain) = (content("server"), content("twice"), content("plain"));
+    write_file(&plain.join("file"), b"file");
+    // The second one has the same device number as the folder it is in.
+    if !mount(None, &server.join("mount")) || !mount(Some(&precious), &twice.join("mount")) {
+        return;
+    }
+    write_file(&server.join("mount/remote.txt"), b"remote");
+    let selected = ids(&trashed_in(&root));
+    let error = purge_trash_items_with_ops(selected, &super::SystemTrashOps, || {}).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.starts_with("2 of 3 items could not be deleted and remain in the Wastebasket"),
+        "{message}"
+    );
+    assert!(
+        message.contains(server.join("mount").to_str().unwrap()),
+        "{message}"
+    );
+    assert_eq!(
+        fs::read(server.join("mount/remote.txt")).unwrap(),
+        b"remote"
+    );
+    assert_eq!(fs::read(precious.join("photo.jpg")).unwrap(), b"photo");
+    assert_eq!(
+        names_in(&root.join("data/Trash/files")),
+        ["server", "twice"]
+    );
+    assert_eq!(trashed_in(&root).len(), 2);
+}
+
+#[test]
+fn a_crash_at_any_point_is_repaired_at_the_next_start() {
+    let root = uniq_path("trash-repair");
+    let output = in_private_profile("repair_child", &root, &root);
+    remove_tree(&root);
+    assert_child(output);
+}
+#[test]
+fn repair_child() {
+    let Some((root, _)) = private_profile("repair_child") else {
+        return;
+    };
+    let folder = root.join("home/folder");
+    let trash = root.join("data/Trash");
+    fs::create_dir_all(&folder).unwrap();
+    let entry = |state: &str| TrashStageJournalEntry {
+        staged: folder.join(format!("browsey-trash-stage-1-1-{state}")),
+        original: folder.join(state),
+        owner_pid: None,
+    };
+    let name = |state: &str| format!("browsey-trash-stage-1-1-{state}");
+    let in_folder = |state: &str| write_file(&entry(state).staged, state.as_bytes());
+    let in_trash = |state: &str| write_file(&trash.join("files").join(name(state)), b"complete");
+    let info = |state: &str| {
+        announce_in_trash(&root, &name(state), &entry(state).staged);
+    };
+
+    // Recorded, but not renamed yet.
+    write_file(&entry("planned").original, b"planned");
+    in_folder("renamed");
+    in_folder("announced");
+    info("announced");
+    in_trash("arrived");
+    info("arrived");
+    in_trash("finished");
+    announce_in_trash(&root, &name("finished"), &entry("finished").original);
+    // Between two drives: while copying, and while the original was being deleted.
+    in_folder("copying");
+    info("copying");
+    let partial = format!("files/{}.browsey-partial/half", name("copying"));
+    write_file(&trash.join(partial), b"half");
+    in_folder("deleting");
+    info("deleting");
+    in_trash("deleting");
+    // A power failure can keep the item and lose the metadata.
+    in_trash("emptied");
+    write_file(
+        &trash.join(format!("info/{}.trashinfo", name("emptied"))),
+        b"",
+    );
+    in_trash("lost");
+    // Drives that are not connected: one has no folder now, the other an empty one.
+    let on_drive = |drive: &Path, state: &str| TrashStageJournalEntry {
+        staged: drive.join(name(state)),
+        original: drive.join(state),
+        owner_pid: None,
+    };
+    let (drive, mount_point) = (root.join("home/drive"), root.join("home/mount"));
+    fs::create_dir(&mount_point).unwrap();
+    let unplugged = [
+        on_drive(&drive, "unplugged"),
+        on_drive(&mount_point, "unmounted"),
+    ];
+
+    let mut entries: Vec<_> = [
+        "planned",
+        "renamed",
+        "announced",
+        "arrived",
+        "finished",
+        "copying",
+        "deleting",
+        "emptied",
+        "lost",
+        "deleted-by-user",
+    ]
+    .map(entry)
+    .into();
+    entries.extend(unplugged.clone());
+    let journal = root.join("journal.tsv");
+    store_trash_stage_journal_entries_at(&journal, &entries).unwrap();
+
+    cleanup_stale_trash_staging_at(&journal);
+    let in_place = ["announced", "copying", "deleting", "planned", "renamed"];
+    assert_eq!(names_in(&folder), in_place);
+    for state in in_place {
+        assert_eq!(fs::read(folder.join(state)).unwrap(), state.as_bytes());
+    }
+    let trashed = ["arrived", "deleting", "emptied", "finished", "lost"];
+    let items = trashed_in(&root);
+    let originals: Vec<_> = items.iter().map(|item| item.original_path()).collect();
+    assert_eq!(originals, trashed.map(|state| folder.join(state)));
+    assert_eq!(names_in(&trash.join("files")), trashed.map(name));
+    assert_eq!(names_in(&trash.join("info")).len(), trashed.len());
+    for item in &items {
+        let content = fs::read(super::listing::trash_item_path(item)).unwrap();
+        assert_eq!(content, b"complete");
+    }
+
+    // The drives are connected again before the next start.
+    let left = load_trash_stage_journal_entries_at(&journal).unwrap();
+    assert_eq!(left, unplugged);
+    for entry in &unplugged {
+        write_file(&entry.staged, b"unplugged");
+    }
+    cleanup_stale_trash_staging_at(&journal);
+    assert_eq!(names_in(&drive), ["unplugged"]);
+    assert_eq!(names_in(&mount_point), ["unmounted"]);
+    assert!(!journal.exists());
+}
+
+/// Another instance that holds `path` locked for as long as the returned file is open.
+fn lock_like_another_instance(path: &Path) -> fs::File {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::create(path).unwrap();
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(locked, 0);
+    file
+}
+fn journal_with_staged_file(root: &Path, owner_pid: Option<u32>) -> (PathBuf, PathBuf, PathBuf) {
+    let journal = root.join("journal.tsv");
+    let (staged, original) = (root.join("browsey-trash-stage-1-1-1"), root.join("letter"));
+    write_file(&staged, b"letter");
+    let entry = TrashStageJournalEntry {
+        staged: staged.clone(),
+        original: original.clone(),
+        owner_pid,
+    };
+    store_trash_stage_journal_entries_at(&journal, &[entry]).unwrap();
+    (journal, staged, original)
+}
+
+#[test]
+fn names_of_a_running_instance_are_left_alone_until_it_is_gone() {
+    let root = uniq_path("trash-running");
+    let other = std::process::id() + 1;
+    let (journal, staged, original) = journal_with_staged_file(&root, Some(other));
+    let session = root.join(format!("trash-stage-session-{other}.lock"));
+    let lock = lock_like_another_instance(&session);
+    let backend = FakeTrashBackend::default();
+    let start = || super::staging::cleanup_stale_trash_staging_with_backend_at(&journal, &backend);
+    start();
+    assert!(staged.exists() && !original.exists() && session.exists());
+    assert_eq!(
+        load_trash_stage_journal_entries_at(&journal).unwrap()[0].owner_pid,
+        Some(other)
+    );
+    drop(lock);
+    start();
+    assert!(!staged.exists() && original.exists());
+    assert!(!journal.exists() && !session.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_journal_in_use_does_not_hold_up_the_start() {
+    let root = uniq_path("trash-busy");
+    let (journal, staged, _) = journal_with_staged_file(&root, None);
+    let lock = lock_like_another_instance(&root.join("journal.lock"));
+    let started = std::time::Instant::now();
+    let backend = FakeTrashBackend::default();
+    super::staging::cleanup_stale_trash_staging_with_backend_at(&journal, &backend);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    drop(lock);
+    assert!(staged.exists());
+    let left = load_trash_stage_journal_entries_at(&journal).unwrap();
+    assert_eq!(left.len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn items_on_a_mount_that_may_block_stay_in_the_journal() {
+    let root = uniq_path("trash-slow");
+    let (journal, _, _) = journal_with_staged_file(&root, None);
+    let slow = |path: &Path| path.starts_with(&root);
+    let found =
+        |skip: &dyn Fn(&Path) -> bool| super::staging::stale_entries(&journal, skip).unwrap().len();
+    assert_eq!((found(&slow), found(&|_| false)), (0, 1));
+    assert!(journal.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_session_lock_exists_while_this_process_has_names_on_record() {
+    let root = uniq_path("trash-session");
+    let output = in_private_profile("session_child", &root, &root);
+    fs::remove_dir_all(&root).unwrap();
+    assert_child(output);
+}
+#[test]
+fn session_child() {
+    let Some((root, _)) = private_profile("session_child") else {
+        return;
+    };
+    let folder = journal_of_this_process().parent().unwrap().to_path_buf();
+    let own = folder.join(format!("trash-stage-session-{}.lock", std::process::id()));
+    let forgotten = folder.join("trash-stage-session-4000000000.lock");
+    write_file(&forgotten, b"");
+    // An earlier process can have had the same id. Its names are not in use.
+    let (journal, _, original) = journal_with_staged_file(&root, Some(std::process::id()));
+    fs::rename(&journal, journal_of_this_process()).unwrap();
+    super::cleanup_stale_trash_staging();
+    assert!(original.exists());
+    assert!(!forgotten.exists() && !own.exists());
+
+    // Names of this process are, also when the repair runs at the same moment.
+    let letter = root.join("home/letter");
+    let staged = super::staging::record_staged_names(&[letter.as_path()]).unwrap();
+    write_file(&staged[0], b"on its way");
+    super::cleanup_stale_trash_staging();
+    assert!(staged[0].exists() && !letter.exists());
+    assert!(own.exists());
+
+    super::release_trash_session_lock();
+    assert!(!own.exists());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_batch_records_all_names_before_the_first_rename_and_forgets_them_together() {
+    use crate::fs_utils::copy_test_hooks::{Phase, Scope};
+    for failing in [None, Some(2)] {
+        let dir = uniq_path("journal-batch");
+        let sources = ["a", "b", "c"].map(|name| dir.join(name));
+        for source in &sources {
+            write_file(source, b"data");
+        }
+        let ours = {
+            let sources = sources.clone();
+            move || {
+                load_trash_stage_journal_entries_at(&journal_of_this_process())
+                    .unwrap()
+                    .iter()
+                    .filter(|entry| sources.contains(&entry.original))
+                    .count()
+            }
+        };
+        let recorded = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let (seen, count, from) = (recorded.clone(), ours.clone(), sources.clone());
+        let scope = Scope::new(move |source, target, phase, _| {
+            let staging = target.to_string_lossy().contains("browsey-trash-stage-");
+            if phase == Phase::Rename && staging && from.iter().any(|path| path == source) {
+                seen.borrow_mut().push(count());
+            }
+            Ok(())
+        });
+        let backend = failing.map_or_else(
+            FakeTrashBackend::default,
+            FakeTrashBackend::with_fail_on_delete_call,
+        );
+        let result = move_to_trash_many_with_backend(
+            sources
+                .iter()
+                .map(|source| source.to_string_lossy().into_owned())
+                .collect(),
+            UndoState::default(),
+            None,
+            &backend,
+            |_| false,
+            |_, _, _| {},
+            || {},
+        );
+        drop(scope);
+        assert_eq!(result.is_err(), failing.is_some());
+        assert_eq!(*recorded.borrow(), vec![3; failing.unwrap_or(3)]);
+        assert_eq!(ours(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn trashing_works_without_a_journal() {
+    let root = uniq_path("trash-no-journal");
+    let output = in_private_profile("no_journal_child", &root, &root);
+    fs::remove_dir_all(&root).unwrap();
+    assert_child(output);
+}
+#[test]
+fn no_journal_child() {
+    let Some((root, _)) = private_profile("no_journal_child") else {
+        return;
+    };
+    // A folder in its place makes the journal unusable, like a full home drive would.
+    let journal = journal_of_this_process();
+    fs::create_dir_all(&journal).unwrap();
+    let letter = root.join("home/letter.txt");
+    write_file(&letter, b"letter");
+    let undo = UndoState::default();
+    trash_all(&[&letter], &undo).unwrap();
+    // Nothing had a temporary name that a crash could have left behind.
+    assert_eq!(names_in(&root.join("data/Trash/files")), ["letter.txt"]);
+    assert_eq!(trashed_in(&root)[0].original_path(), letter);
+    undo.undo().unwrap();
+    assert_eq!(fs::read(&letter).unwrap(), b"letter");
+    fs::remove_dir_all(journal.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn restoring_goes_on_after_a_failure_and_names_what_remains() {
+    let root = uniq_path("restore-many");
+    let disk = other_filesystem(&root);
+    let output = in_private_profile("restore_many_child", &root, disk.as_ref().unwrap_or(&root));
+    remove_tree(&root);
+    if let Some(disk) = disk {
+        remove_tree(&disk);
+    }
+    assert_child(output);
+}
+#[test]
+fn restore_many_child() {
+    use std::os::unix::fs::symlink;
+    let Some((root, disk)) = private_profile("restore_many_child") else {
+        return;
+    };
+    let home = root.join("home");
+    fs::create_dir(home.join("real")).unwrap();
+    symlink("real", home.join("documents")).unwrap();
+    let trashed =
+        |name: &str, original: PathBuf| (announce_in_trash(&root, name, &original), original);
+
+    let (content, new_folder) = trashed("1", home.join("made/again/1.txt"));
+    write_file(&content, b"1");
+    let (content, taken) = trashed("2", home.join("taken.txt"));
+    write_file(&content, b"trashed");
+    write_file(&taken, b"occupant");
+    let (content, _) = trashed("3", home.join("documents/3.txt"));
+    write_file(&content, b"3");
+    let (content, link) = trashed("4", home.join("link"));
+    symlink("real", &content).unwrap();
+    let (content, project) = trashed("5", disk.join("project"));
+    write_project(&content);
+    // Metadata whose content is gone, and whose folder must not be left behind either.
+    trashed("6", home.join("never/made/6.txt"));
+    // A photo that was deleted before the album it was in.
+    let (content, photo) = trashed("7", home.join("album/photo.jpg"));
+    write_file(&content, b"photo");
+    let (content, album) = trashed("8", home.join("album"));
+    write_file(&content.join("list.txt"), b"list");
+
+    let selected = ids(&trashed_in(&root));
+    assert_eq!(selected.len(), 8);
+    let error = restore_trash_items_with_ops(selected, &super::SystemTrashOps, || {}).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.starts_with("2 of 8 items could not be restored and remain in the Wastebasket"),
+        "{message}"
+    );
+    assert!(
+        message.contains("taken.txt: Destination already exists"),
+        "{message}"
+    );
+    assert!(message.contains("6.txt: "), "{message}");
+
+    assert_eq!(fs::read(new_folder).unwrap(), b"1");
+    assert_eq!(fs::read(&taken).unwrap(), b"occupant");
+    assert_eq!(fs::read(home.join("real/3.txt")).unwrap(), b"3");
+    assert_eq!(fs::read_link(link).unwrap(), Path::new("real"));
+    assert_project(&project);
+    assert_eq!(fs::read(photo).unwrap(), b"photo");
+    assert_eq!(names_in(&album), ["list.txt", "photo.jpg"]);
+    assert_eq!(
+        names_in(&home),
+        ["album", "documents", "link", "made", "real", "taken.txt"]
+    );
+    assert_eq!(names_in(&root.join("data/Trash/files")), ["2"]);
+    assert_eq!(
+        names_in(&root.join("data/Trash/info")),
+        ["2.trashinfo", "6.trashinfo"]
+    );
+}
+
+#[test]
+fn purging_spares_what_a_link_leads_to_and_copies_that_are_still_arriving() {
+    let root = uniq_path("purge-details");
+    let output = in_private_profile("purge_details_child", &root, &root);
+    fs::remove_dir_all(&root).unwrap();
+    assert_child(output);
+}
+#[test]
+fn purge_details_child() {
+    let Some((root, _)) = private_profile("purge_details_child") else {
+        return;
+    };
+    let home = root.join("home");
+    write_file(&home.join("photos/photo.jpg"), b"photo");
+    let link = announce_in_trash(&root, "link", &home.join("link"));
+    std::os::unix::fs::symlink(home.join("photos"), &link).unwrap();
+    announce_in_trash(&root, "without-content", &home.join("without-content"));
+    let arriving = announce_in_trash(&root, "arriving", &home.join("arriving"));
+    write_file(
+        &arriving.with_file_name("arriving.browsey-partial/file"),
+        b"half",
+    );
+
+    let selected = ids(&trashed_in(&root));
+    assert_eq!(selected.len(), 3);
+    purge_trash_items_with_ops(selected, &super::SystemTrashOps, || {}).unwrap();
+    assert_eq!(fs::read(home.join("photos/photo.jpg")).unwrap(), b"photo");
+    let trash = root.join("data/Trash");
+    assert_eq!(names_in(&trash.join("files")), ["arriving.browsey-partial"]);
+    assert_eq!(names_in(&trash.join("info")), ["arriving.trashinfo"]);
 }

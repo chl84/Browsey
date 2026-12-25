@@ -45,4 +45,10 @@ describe('Google Drive object references', () => {
     }
     expect(joinCloudPath('rclone://Onedrive/Documents', 'a b.txt')).toBe('rclone://Onedrive/Documents/a b.txt')
   })
+  it('treats a backslash as part of a name except in Windows paths', () => {
+    expect(cloudLeafName('/home/me/AC\\DC')).toBe('AC\\DC')
+    expect(cloudLeafName('rclone://Onedrive/AC\\DC/back\\in.flac')).toBe('back\\in.flac')
+    expect(cloudLeafName('C:\\Music\\back.flac')).toBe('back.flac')
+    expect(cloudLeafName('\\\\server\\share\\back.flac')).toBe('back.flac')
+  })
 })

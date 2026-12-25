@@ -1,7 +1,7 @@
 use super::{
     configured_rclone_provider, ensure_cloud_enabled,
     error::{CloudCommandError, CloudCommandErrorCode, CloudCommandResult},
-    limits::with_cloud_remote_permits,
+    limits::with_cancellable_cloud_permits,
     map_spawn_result, parse_cloud_path_arg,
     provider::CloudProvider,
     providers::rclone::RcloneCloudProvider,
@@ -28,17 +28,6 @@ pub(crate) struct CloudOpenCacheClearResult {
     pub removed_bytes: u64,
 }
 
-struct CloudMaterializeContext<'a> {
-    provider: &'a RcloneCloudProvider,
-    path: &'a super::path::CloudPath,
-    original_name: &'a str,
-    size: Option<u64>,
-    modified: Option<&'a str>,
-    app: &'a tauri::AppHandle,
-    progress_event: Option<&'a str>,
-    cancel: Option<&'a AtomicBool>,
-}
-
 pub(super) async fn open_cloud_entry_impl(
     path: String,
     app: tauri::AppHandle,
@@ -53,19 +42,25 @@ pub(super) async fn open_cloud_entry_impl(
     let cancel_guard = register_cloud_cancel(&cancel_state, &progress_event)?;
     let cancel_token = cancel_guard.as_ref().map(|guard| guard.token());
     let task = tauri::async_runtime::spawn_blocking(move || {
-        let mut copy = with_cloud_remote_permits(vec![remote], || {
-            prepare_working_copy_unregistered(
-                &path,
-                &app,
-                progress_event.as_deref(),
-                cancel_token.as_deref(),
-            )
-        })?;
+        let _mutation = crate::tasks::mutations::begin("Downloading files");
+        let mut copy =
+            with_cancellable_cloud_permits(vec![remote], cancel_token.as_deref(), || {
+                prepare_working_copy_unregistered(
+                    &path,
+                    &app,
+                    progress_event.as_deref(),
+                    cancel_token.as_deref(),
+                )
+            })?;
         // Register with the background writeback monitor only AFTER releasing
         // remote permits so monitor registration cannot AB-BA deadlock with the
         // monitor thread waiting on a remote permit.
-        super::workspace::register_open_copy(&app, &mut copy)?;
-        open_prepared_working_copy(&copy)
+        let opened = super::workspace::register_open_copy(&app, &mut copy)
+            .and_then(|()| open_prepared_working_copy(&copy));
+        if opened.is_err() {
+            super::workspace::remove_unopened(&app, &copy);
+        }
+        opened
     });
     let result = map_spawn_result(task.await, "cloud open task failed");
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -96,7 +91,6 @@ pub(super) async fn open_cloud_entry_impl(
 }
 
 pub(super) fn clear_cloud_open_cache_impl() -> CloudCommandResult<CloudOpenCacheClearResult> {
-    let _workspace_guard = super::workspace::lock()?;
     let _cache_guard = cache_store::lock_cache_for_clear()?;
     let dir = cache_store::cloud_open_cache_root_path();
     if !dir.exists() {
@@ -145,6 +139,9 @@ pub(super) fn prepare_working_copy_unregistered(
         .map_err(CloudCommandError::from)?
         .with_progress(app, progress_event);
     let (resolved_path, snapshot) = resolve_cloud_materialize_snapshot(&provider, path)?;
+    if !matches!(snapshot.kind, CloudEntryKind::File) {
+        return Err(only_files_can_be_opened(&resolved_path));
+    }
     let (version, message) = match provider.cloud_write_version(&resolved_path, None, cancel) {
         Ok(version) => (Some(version), None),
         Err(error) if error.code() == CloudCommandErrorCode::Cancelled => return Err(error),
@@ -157,42 +154,35 @@ pub(super) fn prepare_working_copy_unregistered(
         .unwrap_or_else(|| resolved_path.clone());
     // An editable copy must be bracketed by provider versions. Preview caches
     // use size/time and cannot establish a write validator for same-size edits.
-    let (cached, _fresh_dir_guard) = if let Some(editable) = version.as_ref() {
-        let dir = super::workspace::TempDirGuard::new(super::workspace::operation_dir(
-            "cloud-edit-open",
-        )?);
-        let cached = dir.path().join("download");
-        let on_progress =
-            |bytes, total| emit_cloud_open_progress(app, progress_event, bytes, total, false);
-        if editable.provider == super::types::CloudProviderKind::Onedrive {
+    // Copies that stay manual are not taken from that cache either: it is limited
+    // in size and may be cleared, by any window, while a large file is copied.
+    let download =
+        super::workspace::TempDirGuard::new(super::workspace::operation_dir("cloud-edit-open")?);
+    let cached = download.path().join("download");
+    let on_progress =
+        |bytes, total| emit_cloud_open_progress(app, progress_event, bytes, total, false);
+    match &version {
+        Some(editable) if editable.provider == super::types::CloudProviderKind::Onedrive => {
             provider.download_cloud_write_version_with_progress(
                 editable,
                 &cached,
                 cancel,
                 on_progress,
             )?;
-        } else {
+        }
+        _ => {
             let group = format!(
                 "cloud-edit-open-{}",
-                dir.path().file_name().unwrap_or_default().to_string_lossy()
+                download
+                    .path()
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
             );
             provider.download_file_with_progress(&source, &cached, &group, cancel, on_progress)?;
         }
-        super::workspace::private_permissions(&cached, false)?;
-        (cached, Some(dir))
-    } else {
-        (
-            materialize_cloud_file_for_local_use_with_provider_and_snapshot(
-                &provider,
-                &resolved_path,
-                &snapshot,
-                app,
-                progress_event,
-                cancel,
-            )?,
-            None,
-        )
-    };
+    }
+    super::workspace::private_permissions(&cached, false)?;
     let (version, message) = if let Some(version) = version {
         match provider.cloud_write_version(&source, Some(&version), cancel) {
             Ok(after) if after == version => (Some(version), message),
@@ -204,15 +194,28 @@ pub(super) fn prepare_working_copy_unregistered(
         (None, message)
     };
     let base = super::workspace::root()?;
-    let mut copy =
-        super::workspace::create_at(&base, &source, &cached, snapshot.size, snapshot.modified)?;
-    drop(_fresh_dir_guard);
-    super::workspace::enable_for_open(&base, &mut copy, version, message)?;
+    let copy = super::workspace::create_for_open(
+        &base,
+        &source,
+        &cached,
+        snapshot.size,
+        snapshot.modified,
+        version,
+        message,
+    )?;
+    drop(download);
     let size = fs::metadata(&copy.local_path)
         .map_err(super::workspace::io_error)?
         .len();
     emit_cloud_open_progress(app, progress_event, size, size, true);
     Ok(copy)
+}
+
+fn only_files_can_be_opened(path: &super::path::CloudPath) -> CloudCommandError {
+    CloudCommandError::new(
+        CloudCommandErrorCode::Unsupported,
+        format!("Only cloud files can be opened directly: {path}"),
+    )
 }
 
 pub(crate) fn materialize_cloud_file_for_local_use_with_snapshot(
@@ -223,41 +226,18 @@ pub(crate) fn materialize_cloud_file_for_local_use_with_snapshot(
     cancel: Option<&AtomicBool>,
 ) -> CloudCommandResult<PathBuf> {
     let provider = configured_rclone_provider().map_err(CloudCommandError::from)?;
-    materialize_cloud_file_for_local_use_with_provider_and_snapshot(
-        &provider,
-        path,
-        snapshot,
-        app,
-        progress_event,
-        cancel,
-    )
-}
-
-fn materialize_cloud_file_for_local_use_with_provider_and_snapshot(
-    provider: &RcloneCloudProvider,
-    path: &super::path::CloudPath,
-    snapshot: &CloudMaterializeSnapshot,
-    app: &tauri::AppHandle,
-    progress_event: Option<&str>,
-    cancel: Option<&AtomicBool>,
-) -> CloudCommandResult<PathBuf> {
     if !matches!(snapshot.kind, CloudEntryKind::File) {
-        return Err(CloudCommandError::new(
-            CloudCommandErrorCode::Unsupported,
-            format!("Only cloud files can be opened directly: {path}"),
-        ));
+        return Err(only_files_can_be_opened(path));
     }
     inflight::materialize_with_inflight_dedupe(path, snapshot, cancel, || {
-        materialize_cloud_file_for_local_use_inner(CloudMaterializeContext {
-            provider,
+        materialize_cloud_file_for_local_use_inner(
+            &provider,
             path,
-            original_name: &snapshot.name,
-            size: snapshot.size,
-            modified: snapshot.modified.as_deref(),
+            snapshot,
             app,
             progress_event,
             cancel,
-        })
+        )
     })
 }
 
@@ -287,25 +267,21 @@ fn resolve_cloud_materialize_snapshot(
 }
 
 fn materialize_cloud_file_for_local_use_inner(
-    ctx: CloudMaterializeContext<'_>,
+    provider: &RcloneCloudProvider,
+    path: &super::path::CloudPath,
+    snapshot: &CloudMaterializeSnapshot,
+    app: &tauri::AppHandle,
+    progress_event: Option<&str>,
+    cancel: Option<&AtomicBool>,
 ) -> CloudCommandResult<PathBuf> {
     let _cache_guard = cache_store::lock_cache()?;
-    let CloudMaterializeContext {
-        provider,
-        path,
-        original_name,
-        size,
-        modified,
-        app,
-        progress_event,
-        cancel,
-    } = ctx;
+    let size = snapshot.size;
     let expected_meta = cache_store::CloudOpenCacheMetadata {
         source_path: path.to_string(),
         size,
-        modified: modified.map(str::to_string),
+        modified: snapshot.modified.clone(),
     };
-    let cache_path = cache_store::cloud_open_cache_path(path, original_name, &expected_meta)?;
+    let cache_path = cache_store::cloud_open_cache_path(path, &snapshot.name, &expected_meta)?;
     let metadata_path = cache_store::cloud_open_metadata_path(&cache_path);
 
     if cache_store::cache_is_fresh(&cache_path, &metadata_path, &expected_meta) {
@@ -495,8 +471,15 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Clearing never waits for a user of the cache, so tests that use it take turns.
+    fn whole_cache() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn clear_cloud_open_cache_reports_removed_files_and_bytes() {
+        let _turn = whole_cache();
         let root = cache_store::cloud_open_cache_root_path();
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create cache root");
@@ -583,6 +566,55 @@ mod tests {
     }
 
     #[test]
+    fn a_waiter_takes_over_when_the_first_request_is_cancelled() {
+        let path = CloudPath::parse(&format!(
+            "rclone://work/docs/takeover-{}.png",
+            std::process::id()
+        ))
+        .unwrap();
+        let snapshot = crate::commands::cloud::CloudMaterializeSnapshot {
+            name: "takeover.png".to_string(),
+            size: Some(42),
+            modified: None,
+            kind: crate::commands::cloud::types::CloudEntryKind::File,
+        };
+        let leading = std::sync::Barrier::new(2);
+        let cancelled = || {
+            super::CloudCommandError::new(CloudCommandErrorCode::Cancelled, "first is cancelled")
+        };
+        let downloads = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                inflight::materialize_with_inflight_dedupe(&path, &snapshot, None, || {
+                    leading.wait();
+                    // Long enough for the others to queue up, short of their time limit.
+                    std::thread::sleep(Duration::from_millis(20));
+                    Err(cancelled())
+                })
+            });
+            leading.wait();
+            let others: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        inflight::materialize_with_inflight_dedupe(&path, &snapshot, None, || {
+                            downloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(5));
+                            Ok(PathBuf::from("/tmp/takeover.png"))
+                        })
+                    })
+                })
+                .collect();
+            for other in others {
+                let received = other.join().unwrap().unwrap();
+                assert_eq!(received, PathBuf::from("/tmp/takeover.png"));
+            }
+            let first = first.join().unwrap().unwrap_err();
+            assert_eq!(first.code(), CloudCommandErrorCode::Cancelled);
+        });
+        assert!(downloads.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
     fn materialize_leader_panic_unblocks_waiters_and_cleans_key() {
         let path = CloudPath::parse("rclone://work/docs/panic.txt").expect("cloud path");
         let snapshot = crate::commands::cloud::CloudMaterializeSnapshot {
@@ -645,5 +677,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn size_cap_keeps_a_single_download_larger_than_the_cap() {
+        let root =
+            std::env::temp_dir().join(format!("browsey-cloud-oversize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let data = root.join("video.mkv");
+        fs::write(&data, vec![1u8; 64]).unwrap();
+        fs::write(cache_store::cloud_open_metadata_path(&data), b"{}").unwrap();
+        cache_store::enforce_cloud_open_cache_size_cap(&root, 40).unwrap();
+        let kept = data.exists();
+        let _ = fs::remove_dir_all(&root);
+        assert!(kept);
+    }
+
+    #[test]
+    fn clearing_the_cache_returns_promptly_while_a_download_runs() {
+        let _turn = whole_cache();
+        let _download = cache_store::lock_cache().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(clear_cloud_open_cache_impl());
+        });
+        let error = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("clearing must not wait for the download")
+            .unwrap_err();
+        assert_eq!(error.code(), CloudCommandErrorCode::Conflict);
+        assert!(error.message().contains("being downloaded"));
     }
 }

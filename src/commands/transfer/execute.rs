@@ -14,7 +14,7 @@ use crate::commands::cloud::providers::rclone::{
 use crate::commands::cloud::rclone_cli::{
     RcloneCli, RcloneCliError, RcloneCommandSpec, RcloneSubcommand,
 };
-use crate::commands::cloud::types::CloudEntryKind;
+use crate::commands::cloud::types::{CloudEntry, CloudEntryKind};
 use crate::runtime_lifecycle;
 use crate::tasks::{CancelGuard, CancelState};
 use std::fs;
@@ -26,6 +26,7 @@ use std::sync::{
 use std::time::Instant;
 
 mod flow;
+mod preflight;
 mod progress;
 
 pub(super) fn copy_staged_entry(
@@ -78,6 +79,28 @@ fn native_probe_path(arg: &LocalOrCloudArg) -> String {
     }
 }
 
+fn activity_label(op: MixedTransferOp, upload: bool) -> &'static str {
+    match (op, upload) {
+        (MixedTransferOp::Move, _) => "Moving files",
+        (MixedTransferOp::Copy, true) => "Uploading files",
+        (MixedTransferOp::Copy, false) => "Downloading files",
+    }
+}
+
+/// Validation reads local folders, which can hang on a mount that stopped answering.
+async fn validate_in_background<T: Send + 'static>(
+    validation: impl std::future::Future<Output = TransferResult<T>> + Send + 'static,
+) -> TransferResult<T> {
+    tauri::async_runtime::spawn_blocking(|| tauri::async_runtime::block_on(validation))
+        .await
+        .unwrap_or_else(|error| {
+            Err(api_err(
+                "task_failed",
+                format!("Transfer validation failed: {error}"),
+            ))
+        })
+}
+
 pub(super) async fn execute_mixed_entries(
     op: MixedTransferOp,
     sources: Vec<String>,
@@ -91,7 +114,8 @@ pub(super) async fn execute_mixed_entries(
     let source_count = sources.len();
     let route_hint = mixed_route_hint(&sources, &dest_dir);
     let cancel_guard = register_mixed_cancel(&cancel_state, &progress_event)?;
-    let route = match validate_mixed_transfer_route(sources, dest_dir).await {
+    let route = match validate_in_background(validate_mixed_transfer_route(sources, dest_dir)).await
+    {
         Ok(route) => route,
         Err(err) => {
             let result = Err(err);
@@ -107,6 +131,10 @@ pub(super) async fn execute_mixed_entries(
             event_name,
         });
     let task = tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = crate::tasks::mutations::begin(activity_label(
+            op,
+            matches!(route, MixedTransferRoute::LocalToCloud { .. }),
+        ));
         execute_mixed_entries_blocking(op, route, options, cancel_token, progress)
     });
     let result = match task.await {
@@ -161,7 +189,7 @@ pub(super) async fn execute_mixed_entry_to(
     if let Some(error) = crate::native_test::probes::cloud_fault(&src, &dst) {
         return Err(map_cloud_error_to_transfer(error));
     }
-    let pair = match validate_mixed_transfer_pair(src, dst).await {
+    let pair = match validate_in_background(validate_mixed_transfer_pair(src, dst)).await {
         Ok(pair) => pair,
         Err(err) => {
             let result = Err(err);
@@ -176,6 +204,8 @@ pub(super) async fn execute_mixed_entry_to(
             event_name,
         });
     let task = tauri::async_runtime::spawn_blocking(move || {
+        let upload = pair.dst.cloud_path().is_some();
+        let _mutation = crate::tasks::mutations::begin(activity_label(op, upload));
         execute_mixed_entry_to_blocking(op, pair, options, cancel_token, progress)
     });
     let result = match task.await {
@@ -290,10 +320,7 @@ fn execute_rclone_transfer(
             "Transfer cancelled",
         ));
     }
-    if !options.overwrite
-        && !options.prechecked
-        && mixed_target_exists(cli, &dst, cloud_remote_for_error_mapping, cancel)?
-    {
+    if !options.overwrite && !options.prechecked && mixed_target_exists(cli, &dst, cancel)? {
         return Err(api_err(
             "destination_exists",
             "A file or folder with the same name already exists",
@@ -304,7 +331,7 @@ fn execute_rclone_transfer(
     // versa) must not recursively delete the original destination. Even an
     // explicitly prechecked name still needs this current kind check.
     if options.overwrite
-        && mixed_target_exists(cli, &dst, cloud_remote_for_error_mapping, cancel)?
+        && mixed_target_exists(cli, &dst, cancel)?
         && transfer_source_is_directory(cli, &src, cancel)?
             != transfer_source_is_directory(cli, &dst, cancel)?
     {
@@ -366,7 +393,27 @@ fn execute_rclone_transfer(
         return result;
     }
 
-    let directory = transfer_source_is_directory(cli, &src, cancel)?;
+    let source_entry = src
+        .cloud_path()
+        .map(|path| stat_cloud_source(cli, path, cancel))
+        .transpose()?;
+    let directory = match &source_entry {
+        Some(entry) => matches!(entry.kind, CloudEntryKind::Dir),
+        None => transfer_source_is_directory(cli, &src, cancel)?,
+    };
+    // rclone refuses a single file whose name is taken, but merges a folder into one that is
+    // there, and a move then deletes files it only takes for copies. The listing behind
+    // `prechecked` can be old, so look again.
+    if directory
+        && options.prechecked
+        && !options.overwrite
+        && mixed_target_exists(cli, &dst, cancel)?
+    {
+        return Err(api_err(
+            "destination_exists",
+            "A file or folder with the same name already exists",
+        ));
+    }
     if directory {
         if let Some(target) = dst
             .cloud_path()
@@ -377,9 +424,10 @@ fn execute_rclone_transfer(
                 .map_err(map_cloud_error_to_transfer)?;
         }
     }
-    if let Some(source) = src.cloud_path().filter(|path| path.is_drive_address()) {
+    if let (Some(source), Some(entry)) = (src.cloud_path(), &source_entry) {
         let provider = mixed_cloud_provider_for_cli(cli);
-        if !directory {
+        // rclone's own move would not look at the source again before removing it.
+        if !directory && (source.is_drive_address() || op == MixedTransferOp::Move) {
             let destination = dst.local_path().ok_or_else(|| {
                 api_err(
                     "unsupported",
@@ -393,15 +441,15 @@ fn execute_rclone_transfer(
             };
             download.map_err(map_cloud_error_to_transfer)?;
             if op == MixedTransferOp::Move {
-                provider
-                    .delete_file(source, cancel)
-                    .map_err(map_cloud_error_to_transfer)?;
+                remove_downloaded_source(&provider, source, entry, destination, cancel)?;
             }
             return Ok(());
         }
-        provider
-            .ensure_drive_tree_unambiguous(source, cancel)
-            .map_err(map_cloud_error_to_transfer)?;
+        if source.is_drive_address() {
+            provider
+                .ensure_drive_tree_unambiguous(source, cancel)
+                .map_err(map_cloud_error_to_transfer)?;
+        }
     }
     if let Some(progress) = progress {
         emit_transfer_progress(progress, 0, 0, false);
@@ -472,6 +520,15 @@ fn execute_rclone_transfer(
             .arg("--create-empty-src-dirs")
             .arg("--delete-empty-src-dirs");
     }
+    if subcommand == RcloneSubcommand::Move && !options.overwrite {
+        // Otherwise rclone removes a source file when it takes a file that appeared at
+        // the destination for the same one. What stays behind is noticed below, when the
+        // source root is removed.
+        spec = spec.arg("--ignore-existing");
+    }
+    if op == MixedTransferOp::Move && src.cloud_path().is_some() {
+        spec = cloud::rclone_trash_flags().fold(spec, RcloneCommandSpec::arg);
+    }
     if !options.overwrite && dst.local_path().is_some() {
         spec = spec.arg("--immutable").arg("--checksum");
         if matches!(
@@ -493,7 +550,8 @@ fn execute_rclone_transfer(
         staging = "direct",
         "transfer dispatch"
     );
-    cli.run_capture_text_with_cancel(spec, cancel)
+    let output = cli
+        .run_capture_text_with_cancel(spec, cancel)
         .map_err(|error| map_rclone_cli_error(error, cloud_remote_for_error_mapping))?;
     #[cfg(feature = "native-test")]
     crate::native_test::probes::checkpoint(
@@ -504,21 +562,22 @@ fn execute_rclone_transfer(
         || transfer_cancelled(cancel),
     );
     if directory {
+        if let Some(message) = output.left_out_message(op == MixedTransferOp::Move) {
+            return Err(transfer_err(TransferErrorCode::TaskFailed, message));
+        }
         // rclone transfers directory contents; even --create-empty-src-dirs does
         // not create the destination root when the source itself is empty.
         ensure_transferred_directory_root(cli, &dst, cloud_remote_for_error_mapping, cancel)?;
         if shortcut_directory_move {
+            // Only the shortcut goes; the folder it points to is not part of the move.
             mixed_cloud_provider_for_cli(cli)
-                .delete_dir_recursive(src.cloud_path().expect("shortcut"), cancel)
-                .map_err(map_cloud_error_to_transfer)?;
+                .trash_entry(src.cloud_path().expect("shortcut"), cancel)
+                .map_err(|error| {
+                    map_cloud_error_to_transfer(error)
+                        .after_transfer("The folder was copied, but its cloud shortcut was kept")
+                })?;
         } else if op == MixedTransferOp::Move {
-            remove_moved_source_root(
-                cli,
-                &src,
-                source_identity.as_ref(),
-                cloud_remote_for_error_mapping,
-                cancel,
-            )?;
+            remove_moved_source_root(cli, &src, source_identity.as_ref(), cancel)?;
         }
     }
     Ok(())
@@ -528,7 +587,6 @@ fn remove_moved_source_root(
     cli: &RcloneCli,
     src: &LocalOrCloudArg,
     identity: Option<&crate::fs_utils::FileIdentity>,
-    cloud_remote: Option<&str>,
     cancel: Option<&AtomicBool>,
 ) -> TransferResult<()> {
     if transfer_cancelled(cancel) {
@@ -566,28 +624,15 @@ fn remove_moved_source_root(
                 )),
             }
         }
+        // rclone's move flags clean descendants, leaving its filesystem root. Only an
+        // empty root is removed; purge is never used for cleanup.
         LocalOrCloudArg::Cloud(path) => {
-            if path.is_drive_address() {
-                return mixed_cloud_provider_for_cli(cli)
-                    .delete_dir_empty(path, cancel)
-                    .map_err(map_cloud_error_to_transfer);
-            }
-
-            // rclone's move flags clean descendants, leaving its filesystem root.
-            // rmdir removes only an empty root; purge is never used for cleanup.
-            match cli.run_capture_text_with_cancel(
-                RcloneCommandSpec::new(RcloneSubcommand::Rmdir).arg(path.to_rclone_remote_spec()),
-                cancel,
-            ) {
-                Ok(_) => Ok(()),
-                Err(error) => {
-                    let mapped = map_rclone_cli_error(error, cloud_remote);
-                    if mapped.code_str() == "not_found" {
-                        Ok(())
-                    } else {
-                        Err(mapped)
-                    }
-                }
+            match mixed_cloud_provider_for_cli(cli).remove_moved_source(path, true, cancel) {
+                Err(error) if error.code() == cloud::CloudCommandErrorCode::NotFound => Ok(()),
+                result => result.map_err(|error| {
+                    map_cloud_error_to_transfer(error)
+                        .after_transfer("The files were moved, but their old cloud folder was kept")
+                }),
             }
         }
     }
@@ -647,29 +692,34 @@ fn transfer_source_is_directory(
                 };
                 transfer_err(code, format!("Failed to read source metadata: {error}"))
             }),
-        LocalOrCloudArg::Cloud(path) => {
-            let entry = mixed_cloud_provider_for_cli(cli)
-                .stat_path_with_read_options(
-                    path,
-                    RcloneReadOptions {
-                        cancel,
-                        backend: RcloneReadBackend::CliOnly,
-                        ..Default::default()
-                    },
-                )
-                .map_err(map_cloud_error_to_transfer)?
-                .ok_or_else(|| {
-                    transfer_err(TransferErrorCode::NotFound, "Cloud source was not found")
-                })?;
-            Ok(matches!(entry.kind, CloudEntryKind::Dir))
-        }
+        LocalOrCloudArg::Cloud(path) => Ok(matches!(
+            stat_cloud_source(cli, path, cancel)?.kind,
+            CloudEntryKind::Dir
+        )),
     }
+}
+
+fn stat_cloud_source(
+    cli: &RcloneCli,
+    path: &CloudPath,
+    cancel: Option<&AtomicBool>,
+) -> TransferResult<CloudEntry> {
+    mixed_cloud_provider_for_cli(cli)
+        .stat_path_with_read_options(
+            path,
+            RcloneReadOptions {
+                cancel,
+                backend: RcloneReadBackend::CliOnly,
+                ..Default::default()
+            },
+        )
+        .map_err(map_cloud_error_to_transfer)?
+        .ok_or_else(|| transfer_err(TransferErrorCode::NotFound, "Cloud source was not found"))
 }
 
 fn mixed_target_exists(
     cli: &RcloneCli,
     dst: &LocalOrCloudArg,
-    cloud_remote_for_error_mapping: Option<&str>,
     cancel: Option<&AtomicBool>,
 ) -> TransferResult<bool> {
     if transfer_cancelled(cancel) {
@@ -692,30 +742,22 @@ fn mixed_target_exists(
     let Some(cloud_path) = dst.cloud_path() else {
         return Ok(false);
     };
-    if cloud_path.is_drive_address() {
-        return mixed_cloud_provider_for_cli(cli)
-            .stat_path_with_read_options(
-                cloud_path,
-                RcloneReadOptions {
-                    cancel,
-                    ..Default::default()
-                },
-            )
-            .map(|e| e.is_some())
-            .map_err(map_cloud_error_to_transfer);
-    }
-    let spec = RcloneCommandSpec::new(RcloneSubcommand::LsJson)
-        .arg("--stat")
-        .arg(cloud_path.to_rclone_remote_spec());
-    match cli.run_capture_text_with_cancel(spec, cancel) {
-        Ok(_) => Ok(true),
-        Err(RcloneCliError::NonZero { stderr, stdout, .. })
-            if is_rclone_not_found_text(&stderr, &stdout) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(map_rclone_cli_error(error, cloud_remote_for_error_mapping)),
-    }
+    let backend = if cloud_path.is_drive_address() {
+        RcloneReadBackend::Auto
+    } else {
+        RcloneReadBackend::CliOnly
+    };
+    mixed_cloud_provider_for_cli(cli)
+        .stat_path_with_read_options(
+            cloud_path,
+            RcloneReadOptions {
+                cancel,
+                backend,
+                ..Default::default()
+            },
+        )
+        .map(|entry| entry.is_some())
+        .map_err(map_cloud_error_to_transfer)
 }
 
 fn map_rclone_cli_error(
@@ -869,22 +911,69 @@ fn remove_local_source_after_mixed_file_move(
     })
 }
 
-fn mixed_cloud_provider_for_cli(cli: &RcloneCli) -> RcloneCloudProvider {
-    RcloneCloudProvider::from_cli(cli.clone())
+/// Finishes the move of a file out of the cloud: removes the original once the local copy is
+/// known to be complete and the original is still the file it was before the download.
+fn remove_downloaded_source(
+    provider: &RcloneCloudProvider,
+    source: &CloudPath,
+    before: &CloudEntry,
+    copy: &std::path::Path,
+    cancel: Option<&AtomicBool>,
+) -> TransferResult<()> {
+    if transfer_cancelled(cancel) {
+        return Err(transfer_err(
+            TransferErrorCode::Cancelled,
+            "Move cancelled after download; downloaded output retained and cloud source not removed",
+        ));
+    }
+    let name = &before.name;
+    let options = RcloneReadOptions {
+        cancel,
+        ..Default::default()
+    };
+    let now = provider
+        .stat_path_with_read_options(source, options)
+        .map_err(|error| {
+            map_cloud_error_to_transfer(error).after_transfer(format!(
+                "'{name}' was downloaded, but the cloud original could not be checked and was kept"
+            ))
+        })?;
+    if now
+        .as_ref()
+        .is_some_and(|now| cloud_source_changed(before, now))
+    {
+        return Err(transfer_err(
+            TransferErrorCode::TaskFailed,
+            format!("'{name}' changed in the cloud while it was being moved, so the original was kept. Compare it with the downloaded copy before you delete either."),
+        ));
+    }
+    let complete = fs::symlink_metadata(copy)
+        .is_ok_and(|copy| copy.is_file() && before.size.is_none_or(|size| size == copy.len()));
+    if !complete {
+        return Err(transfer_err(
+            TransferErrorCode::TaskFailed,
+            format!("The downloaded copy of '{name}' is missing or incomplete, so the cloud original was kept. Delete what was downloaded and try again."),
+        ));
+    }
+    if now.is_none() {
+        // Somebody else removed it already.
+        return Ok(());
+    }
+    provider
+        .remove_moved_source(source, false, cancel)
+        .map_err(|error| {
+            map_cloud_error_to_transfer(error).after_transfer(format!(
+                "'{name}' was downloaded, but the cloud original could not be removed"
+            ))
+        })
 }
 
-fn is_rclone_not_found_text(stderr: &str, stdout: &str) -> bool {
-    let combined = if !stderr.trim().is_empty() {
-        stderr
-    } else {
-        stdout
-    };
-    let lower = combined.to_lowercase();
-    lower.contains("not found")
-        || lower.contains("object not found")
-        || lower.contains("directory not found")
-        || lower.contains("file not found")
-        || lower.contains("404")
+fn cloud_source_changed(before: &CloudEntry, now: &CloudEntry) -> bool {
+    before.kind != now.kind || before.size != now.size || before.modified != now.modified
+}
+
+fn mixed_cloud_provider_for_cli(cli: &RcloneCli) -> RcloneCloudProvider {
+    RcloneCloudProvider::from_cli(cli.clone())
 }
 
 #[cfg(test)]

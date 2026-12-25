@@ -1,5 +1,5 @@
 import { get, writable } from 'svelte/store'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useExplorerNavigation } from './useExplorerNavigation'
 import type { Entry } from '../model/types'
 
@@ -277,6 +277,47 @@ describe('useExplorerNavigation cloud goToPath', () => {
     expect(deps.loadRaw).toHaveBeenCalledWith('/demo/new-phone', {})
   })
 
+  describe('behind a folder that is slow to answer', () => {
+    beforeEach(() => { vi.useFakeTimers() })
+    afterEach(() => { vi.useRealTimers() })
+
+    it('waits for a moment and then goes ahead', async () => {
+      const deps = createDeps('/mnt/dead')
+      const nav = useExplorerNavigation(deps)
+      deps.loading.set(true)
+      await nav.loadDirIfIdle('/demo/first')
+      await vi.advanceTimersByTimeAsync(1_000)
+      await nav.loadDirIfIdle('/demo/last')
+      await vi.advanceTimersByTimeAsync(1_999)
+      expect(deps.loadRaw).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(deps.loadRaw).toHaveBeenCalledExactlyOnceWith('/demo/last', {})
+      deps.loading.set(false)
+      nav.flushPendingNavigation()
+      expect(deps.loadRaw).toHaveBeenCalledOnce()
+    })
+
+    it('does not start that folder over when it is clicked again, but tries again once it has failed', async () => {
+      const deps = createDeps('/demo')
+      const nav = useExplorerNavigation(deps)
+      let fail!: () => void
+      deps.loadRaw.mockImplementationOnce(() => {
+        deps.loading.set(true)
+        return new Promise<void>(resolve => { fail = resolve })
+      })
+      const opening = nav.loadDirIfIdle('/mnt/slow')
+      await nav.loadDirIfIdle('/mnt/slow')
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(deps.loadRaw).toHaveBeenCalledOnce()
+      fail()
+      await opening
+      // Now the folder that stayed open is being refreshed.
+      await nav.loadDirIfIdle('/mnt/slow')
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(deps.loadRaw).toHaveBeenCalledTimes(2)
+    })
+  })
+
   it.each(['local', 'cloud', 'cloud-unknown'])('queues an entered %s directory while another listing is busy', async kind => {
     const deps = createDeps('/demo')
     const nav = useExplorerNavigation(deps)
@@ -323,5 +364,85 @@ describe('useExplorerNavigation cloud goToPath', () => {
     await earlier
     expect(get(deps.selected)).toEqual(new Set([entry.path]))
     expect(get(deps.caretIndex)).toBe(0)
+  })
+
+  it.each(['loadRecent', 'loadStarred', 'loadNetwork', 'loadTrash'] as const)(
+    '%s as a refresh keeps a queued navigation', async action => {
+      const deps = createDeps('/demo')
+      const nav = useExplorerNavigation(deps)
+      deps.loading.set(true)
+      await nav.loadDirIfIdle('/demo/phone')
+      await nav[action](false)
+      deps.loading.set(false)
+      nav.flushPendingNavigation()
+      expect(deps.loadRaw).toHaveBeenCalledExactlyOnceWith('/demo/phone', {})
+    },
+  )
+
+  it('a refresh of the Network view does not discard a server that is being connected', async () => {
+    const deps = createDeps('Network')
+    const nav = useExplorerNavigation(deps)
+    let finish!: (result: { kind: string; mountedPath: string }) => void
+    connectNetworkUriMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const pending = nav.openPartition('mtp://DemoPhone/')
+    await nav.loadNetwork(false)
+    finish({ kind: 'mountable', mountedPath: '/demo/phone' })
+    await pending
+    expect(deps.loadRaw).toHaveBeenCalledExactlyOnceWith('/demo/phone', {})
+  })
+
+  it('opens a connected place without waiting for the drive list', async () => {
+    const deps = createDeps('Network')
+    deps.loadPartitions.mockImplementation(() => new Promise<void>(() => {}))
+    connectNetworkUriMock.mockResolvedValueOnce({ kind: 'mountable', mountedPath: '/demo/phone' })
+    await useExplorerNavigation(deps).openPartition('mtp://DemoPhone/')
+    expect(deps.loadRaw).toHaveBeenCalledExactlyOnceWith('/demo/phone', {})
+  })
+
+  describe('opening the location of an item', () => {
+    const items = Array.from({ length: 200 }, (_, i): Entry =>
+      ({ path: `/photos/${i}.jpg`, name: `${i}.jpg`, kind: 'file', iconId: 0 }))
+    const setupLocation = () => {
+      const scrollTo = vi.fn()
+      const rows = { clientHeight: 320, scrollHeight: 6_400, scrollTo } as unknown as HTMLDivElement
+      const deps = { ...createDeps('/demo'), getRowsEl: () => rows }
+      deps.loadRaw.mockImplementation(async () => {
+        deps.current.set('/photos')
+        deps.filteredEntries.set(items)
+      })
+      return { deps, scrollTo, nav: useExplorerNavigation(deps) }
+    }
+
+    it('selects the item and scrolls to it', async () => {
+      const { deps, scrollTo, nav } = setupLocation()
+      await nav.openItemLocation('/photos/150.jpg')
+      expect(deps.loadRaw).toHaveBeenCalledExactlyOnceWith('/photos')
+      expect(get(deps.selected)).toEqual(new Set(['/photos/150.jpg']))
+      expect(get(deps.caretIndex)).toBe(150)
+      expect(get(deps.anchorIndex)).toBe(150)
+      await vi.waitFor(() => expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 150 * 32 - 144, behavior: 'auto' }))
+    })
+
+    it('opens the folder without a selection when the item is gone', async () => {
+      const { deps, nav } = setupLocation()
+      deps.selected.set(new Set(['/demo/other.txt']))
+      deps.caretIndex.set(3)
+      await nav.openItemLocation('/photos/deleted.jpg')
+      expect(get(deps.current)).toBe('/photos')
+      expect(get(deps.selected)).toEqual(new Set())
+      expect(get(deps.caretIndex)).toBeNull()
+    })
+
+    it('leaves the selection alone when the user has gone elsewhere in the meantime', async () => {
+      const { deps, nav } = setupLocation()
+      let finish!: () => void
+      deps.loadRaw.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+      const pending = nav.openItemLocation('/photos/150.jpg')
+      await nav.loadDir('/photos')
+      deps.selected.set(new Set(['/photos/3.jpg']))
+      finish()
+      await pending
+      expect(get(deps.selected)).toEqual(new Set(['/photos/3.jpg']))
+    })
   })
 })

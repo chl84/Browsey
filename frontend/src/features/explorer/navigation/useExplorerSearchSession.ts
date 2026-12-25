@@ -26,7 +26,6 @@ type Deps = {
   getMode: () => Mode
   isSearchSessionEnabled: () => boolean
   canUseSearch: () => boolean
-  cancelSearch: () => void
   clearSearchResults: () => void
   setSearchMode: (value: boolean) => void
   setFilterValue: (value: string) => void
@@ -71,16 +70,20 @@ export const useExplorerSearchSession = (deps: Deps) => {
     patchSearchSession({ clearedDraftQuery: draftQuery })
   }
 
-  const exitSearchSession = async (options: ExitOptions = {}) => {
+  // The input and filter change at once. Only the returned promise waits for the
+  // folder to be listed again, so a late listing cannot overwrite newer input.
+  const exitSearchSession = (options: ExitOptions = {}): Promise<void> => {
     const { reloadOnDisable = true, skipToggle = false } = options
+    let relisted = Promise.resolve()
     if (skipToggle) {
-      deps.cancelSearch()
+      // The navigation that just finished has replaced any running search.
       deps.setSearchMode(false)
     } else if (deps.isSearchSessionEnabled()) {
-      await deps.toggleMode(false, { reloadOnDisable })
+      relisted = deps.toggleMode(false, { reloadOnDisable })
     }
     deps.setFilterValue('')
     resetSearchSession()
+    return relisted
   }
 
   const transitionToAddressMode = async (options: AddressTransitionOptions = {}) => {
@@ -91,17 +94,19 @@ export const useExplorerSearchSession = (deps: Deps) => {
       skipToggle = false,
     } = options
     deps.setMode('address')
-    await exitSearchSession({ reloadOnDisable, skipToggle })
+    const relisted = exitSearchSession({ reloadOnDisable, skipToggle })
     deps.setPathInput(path)
     if (blur) {
       deps.blurPathInput()
     }
+    await relisted
   }
 
   const transitionToFilterMode = async (path = '') => {
     deps.setMode('filter')
-    await exitSearchSession({ reloadOnDisable: false })
+    const relisted = exitSearchSession({ reloadOnDisable: false })
     deps.setPathInput(path)
+    await relisted
   }
 
   const setSearchModeState = async (value: boolean) => {

@@ -4,6 +4,7 @@
   import { invoke } from '@/shared/lib/tauri'
   import { getErrorMessage } from '@/shared/lib/error'
   import TextField from '@/shared/ui/TextField.svelte'
+  import { visibleText } from '@/shared/ui/visibleText'
   import { parentPath } from '@/features/explorer'
 
   export let value = ''
@@ -45,12 +46,12 @@
       on:input={() => { ++request; value = '' }} on:keydown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void browse(path) } }} />
     <button type="button" class="secondary" disabled={disabled || busy || !path} on:click={() => void browse(path)}>Go</button>
   </div>
-  {#if error}<div class="pill error" role="alert">{error}</div>{/if}
+  {#if error}<div class="pill error" role="alert">{visibleText(error)}</div>{/if}
   <div class="folders modal-scroll" role="group" aria-label="Destination folders">
     {#if busy}<p class="muted" role="status">Loading folders…</p>
     {:else}
       {#each folders as folder (folder.path)}
-        <button type="button" class="folder secondary" disabled={disabled} on:click={() => void browse(folder.path)}>{folder.name}<span aria-hidden="true">›</span></button>
+        <button type="button" class="folder secondary" disabled={disabled} on:click={() => void browse(folder.path)}>{visibleText(folder.name)}<span aria-hidden="true">›</span></button>
       {/each}
       {#if !folders.length && current && !error}<p class="muted">No subfolders.</p>{/if}
     {/if}

@@ -4,6 +4,7 @@ pub(super) struct CloudToLocalBatchProgressPlan {
     pub(super) total_bytes: u64,
     pub(super) file_sizes: Vec<u64>,
     pub(super) resolved_sources: Vec<CloudPath>,
+    pub(super) entries: Vec<CloudEntry>,
 }
 
 pub(super) struct LocalToCloudBatchProgressPlan {
@@ -87,7 +88,9 @@ pub(super) fn try_execute_cloud_to_local_file_transfer_with_progress(
         emit_transfer_progress(progress, bytes, total, false);
     };
     let result = match op {
-        MixedTransferOp::Copy => download_file(&mut on_progress).map_err(map_cloud_error_to_transfer),
+        MixedTransferOp::Copy => {
+            download_file(&mut on_progress).map_err(map_cloud_error_to_transfer)
+        }
         MixedTransferOp::Move => {
             download_file(&mut on_progress).map_err(map_cloud_error_to_transfer)?;
             #[cfg(feature = "native-test")]
@@ -98,13 +101,7 @@ pub(super) fn try_execute_cloud_to_local_file_transfer_with_progress(
                 total,
                 || transfer_cancelled(cancel),
             );
-            if transfer_cancelled(cancel) {
-                return Err(transfer_err(TransferErrorCode::Cancelled,
-                    "Move cancelled after download; downloaded output retained and cloud source not removed"));
-            }
-            provider
-                .delete_file(effective_src, cancel)
-                .map_err(map_cloud_error_to_transfer)
+            remove_downloaded_source(&provider, effective_src, &entry, dst_path, cancel)
         }
     }
     .map(|_| {
@@ -213,6 +210,7 @@ pub(super) fn build_cloud_to_local_batch_progress_plan(
     let provider = mixed_cloud_provider_for_cli(cli);
     let mut file_sizes = Vec::with_capacity(sources.len());
     let mut resolved_sources = Vec::with_capacity(sources.len());
+    let mut entries = Vec::with_capacity(sources.len());
     let mut total_bytes = 0_u64;
     for src in sources {
         let Some(entry) = provider
@@ -235,6 +233,7 @@ pub(super) fn build_cloud_to_local_batch_progress_plan(
             .filter(|path| path.is_drive_address())
             .unwrap_or_else(|| src.clone());
         resolved_sources.push(resolved);
+        entries.push(entry);
         file_sizes.push(size);
         total_bytes = total_bytes.saturating_add(size);
     }
@@ -245,6 +244,7 @@ pub(super) fn build_cloud_to_local_batch_progress_plan(
         total_bytes,
         file_sizes,
         resolved_sources,
+        entries,
     }))
 }
 
@@ -279,7 +279,7 @@ pub(super) fn build_local_to_cloud_batch_progress_plan(
 pub(super) fn execute_cloud_to_local_file_transfer_with_aggregate_progress(
     cli: &RcloneCli,
     op: MixedTransferOp,
-    src: &CloudPath,
+    (src, entry): (&CloudPath, &CloudEntry),
     dst: &std::path::Path,
     aggregate: AggregateTransferProgress<'_>,
     options: MixedTransferWriteOptions,
@@ -334,13 +334,7 @@ pub(super) fn execute_cloud_to_local_file_transfer_with_aggregate_progress(
             file_size,
             || transfer_cancelled(cancel),
         );
-        if transfer_cancelled(cancel) {
-            return Err(transfer_err(TransferErrorCode::Cancelled,
-                "Move cancelled after download; downloaded output retained and cloud source not removed"));
-        }
-        provider
-            .delete_file(src, cancel)
-            .map_err(map_cloud_error_to_transfer)?;
+        remove_downloaded_source(&provider, src, entry, dst, cancel)?;
     }
     emit_transfer_progress(
         progress,

@@ -11,6 +11,8 @@ const {
   listMountsMock,
   listNetworkEntriesMock,
   loadCloudSetupStatusMock,
+  searchStreamMock,
+  listenMock,
 } = vi.hoisted(() => ({
   listDirMock: vi.fn(),
   listRecentMock: vi.fn(),
@@ -20,7 +22,11 @@ const {
   listMountsMock: vi.fn(),
   listNetworkEntriesMock: vi.fn(),
   loadCloudSetupStatusMock: vi.fn(),
+  searchStreamMock: vi.fn(),
+  listenMock: vi.fn(),
 }))
+
+vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }))
 
 vi.mock('./services/listing.service', () => ({
   listDir: listDirMock,
@@ -29,6 +35,7 @@ vi.mock('./services/listing.service', () => ({
   listTrash: listTrashMock,
   watchDir: watchDirMock,
   listMounts: listMountsMock,
+  searchStream: searchStreamMock,
 }))
 
 vi.mock('../network', () => ({
@@ -612,4 +619,356 @@ describe('createExplorerState sort refresh behavior', () => {
     unsubscribe()
   })
 
+  it('does not reset the address field when a background refresh returns the same folder', async () => {
+    const onCurrentChange = vi.fn()
+    const state = createExplorerState({ onCurrentChange })
+    listDirMock.mockResolvedValue({ current: '/downloads', entries: [] })
+    await state.load('/downloads')
+    await state.load('/downloads', { recordHistory: false, silent: true })
+    expect(onCurrentChange).toHaveBeenCalledExactlyOnceWith('/downloads')
+  })
+
+  it('keeps a refreshed listing successful when the folder cannot be watched', async () => {
+    const state = createExplorerState()
+    const entry = makeEntry('a.txt', '/tmp/a.txt')
+    listDirMock.mockResolvedValue({ current: '/tmp', entries: [entry] })
+    watchDirMock.mockRejectedValue({ code: 'watch_not_allowed', message: 'Watching this path is not allowed' })
+    await state.load('/tmp')
+    expect(await state.loadDetailed('/tmp', { recordHistory: false, forceRefresh: true })).toEqual({ ok: true })
+    expect(get(state.error)).toBe('')
+    expect(get(state.entries)).toEqual([expect.objectContaining(entry)])
+  })
+
+  it.each(['watcher', 'finished paste'])('a %s refresh of the folder being left does not cancel opening Network', async source => {
+    vi.useFakeTimers()
+    const state = createExplorerState()
+    listDirMock.mockResolvedValue({ current: '/downloads', entries: [] })
+    await state.load('/downloads')
+    const reply = deferred<Entry[]>()
+    listNetworkEntriesMock.mockReturnValueOnce(reply.promise)
+    const navigation = state.loadNetwork()
+    await state.load('/downloads', source === 'watcher'
+      ? { recordHistory: false, silent: true } : { recordHistory: false, forceRefresh: true })
+    reply.resolve([makeEntry('NAS', 'smb://nas', 'dir')])
+    await navigation
+    await vi.advanceTimersByTimeAsync(500)
+    expect(get(state.current)).toBe('Network')
+    expect(get(state.loading)).toBe(false)
+  })
+
+  it('keeps a successful listing free of errors when the folder cannot be watched', async () => {
+    const state = createExplorerState()
+    listDirMock.mockResolvedValue({ current: '/tmp', entries: [makeEntry('a.txt', '/tmp/a.txt')] })
+    watchDirMock.mockRejectedValue({ code: 'watch_not_allowed', message: 'Watching this path is not allowed' })
+    expect(await state.loadDetailed('/tmp')).toEqual({ ok: true })
+    expect(get(state.entries).map(entry => entry.name)).toEqual(['a.txt'])
+    expect(get(state.error)).toBe('')
+  })
+
+  it('does not let a watcher that never answers hold up a listed folder', async () => {
+    const state = createExplorerState()
+    listDirMock.mockResolvedValue({ current: '/mnt/nas', entries: [] })
+    watchDirMock.mockReturnValue(new Promise(() => {}))
+    await expect(state.loadDetailed('/mnt/nas')).resolves.toEqual({ ok: true })
+  })
+
+  it.each(specialViews)('a refresh of %s waits while a folder opens and runs when it does not open', async (method, view, service) => {
+    vi.useFakeTimers()
+    const state = createExplorerState()
+    listDirMock.mockResolvedValueOnce({ current: '/before', entries: [] })
+    await state.load('/before')
+    await state[method]()
+    const reply = deferred<Listing>()
+    listDirMock.mockReturnValueOnce(reply.promise)
+    const navigation = state.load('/slow')
+    service.mockClear()
+    await state[method](false)
+    expect(service).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(get(state.loading)).toBe(true)
+    reply.reject(new Error('Permission denied'))
+    await navigation
+    await vi.advanceTimersByTimeAsync(500)
+    expect(service).toHaveBeenCalledOnce()
+    expect(get(state.current)).toBe(view)
+    expect(get(state.loading)).toBe(false)
+    // The late refresh must not take the reason for the failure off the screen.
+    expect(get(state.error)).toBe('Permission denied')
+  })
+
+  it('forgets a refresh that waited once the folder it was for has been left', async () => {
+    const state = createExplorerState()
+    listDirMock.mockResolvedValueOnce({ current: '/old', entries: [] })
+    await state.load('/old')
+    const reply = deferred<Listing>()
+    listDirMock.mockReturnValueOnce(reply.promise)
+    const navigation = state.load('/new')
+    await state.load('/old', { recordHistory: false, forceRefresh: true })
+    reply.resolve({ current: '/new', entries: [] })
+    await navigation
+    expect(listDirMock.mock.calls.map(([path]) => path)).toEqual(['/old', '/new'])
+    expect(get(state.current)).toBe('/new')
+  })
+
+  it.each([
+    ['folder', (state: ReturnType<typeof createExplorerState>) => state.load('/next'), listDirMock],
+    ['Starred', (state: ReturnType<typeof createExplorerState>) => state.loadStarred(), listStarredMock],
+    ['Trash', (state: ReturnType<typeof createExplorerState>) => state.loadTrash(), listTrashMock],
+  ] as const)('sorts the %s that arrives after a header click made while it was opening', async (where, open, service) => {
+    const state = createExplorerState()
+    listDirMock.mockResolvedValueOnce({ current: '/before', entries: [] })
+    await state.load('/before')
+    const reply = deferred<Listing>()
+    service.mockReturnValueOnce(reply.promise)
+    const navigation = open(state)
+    await state.changeSort('name')
+    reply.resolve({ current: where === 'folder' ? '/next' : where, entries: [makeEntry('a.txt', '/a.txt'), makeEntry('b.txt', '/b.txt')] })
+    await navigation
+    expect(get(state.current)).not.toBe('/before')
+    expect(get(state.entries).map(entry => entry.name)).toEqual(['b.txt', 'a.txt'])
+  })
+
+  it('does not take a column filter along to another folder, but keeps it when the folder is refreshed', async () => {
+    const state = createExplorerState()
+    listDirMock.mockImplementation(async path => ({ current: path, entries: [makeEntry('a.txt', `${path}/a.txt`)] }))
+    await state.load('/one')
+    state.toggleColumnFilter('name', 'name:a-f', true)
+    await state.load('/one', { recordHistory: false })
+    expect(get(state.columnFilters).name).toEqual(new Set(['name:a-f']))
+    await state.load('/two')
+    expect(get(state.columnFilters).name).toEqual(new Set())
+    state.toggleColumnFilter('type', 'type:txt', true)
+    await state.loadRecent()
+    expect(get(state.columnFilters).type).toEqual(new Set())
+  })
+
+  it('keeps explaining why Home is shown after the volume disappeared', async () => {
+    const state = createExplorerState()
+    listMountsMock.mockResolvedValueOnce([{ path: '/media/stick', label: 'Stick' }]).mockResolvedValue([])
+    listDirMock.mockImplementation(async path => ({ current: path ?? '/home', entries: [] }))
+    await state.loadPartitions()
+    await state.load('/media/stick/photos')
+    await state.loadPartitions()
+    expect(get(state.current)).toBe('/home')
+    expect(get(state.error)).toContain('Volume disconnected')
+    await state.load('/home', { recordHistory: false, silent: true })
+    expect(get(state.error)).toContain('Volume disconnected')
+  })
+
+  it('does not send the user Home who is already leaving the volume that disappeared', async () => {
+    const state = createExplorerState()
+    listMountsMock.mockResolvedValueOnce([{ path: '/media/stick', label: 'Stick' }]).mockResolvedValue([])
+    listDirMock.mockResolvedValueOnce({ current: '/media/stick', entries: [] })
+    await state.loadPartitions()
+    await state.load('/media/stick')
+    const reply = deferred<Listing>()
+    listDirMock.mockReturnValueOnce(reply.promise)
+    const navigation = state.load('/projects')
+    await state.loadPartitions()
+    reply.reject(new Error('Permission denied'))
+    await navigation
+    // Still on the removed volume, so the next drive list has to notice it again.
+    listDirMock.mockResolvedValue({ current: '/home', entries: [] })
+    await state.loadPartitions()
+    expect(get(state.current)).toBe('/home')
+  })
+
+  it('leaves messages alone in a background refresh, except the one an earlier refresh left', async () => {
+    const state = createExplorerState()
+    listDirMock.mockResolvedValue({ current: '/downloads', entries: [] })
+    await state.load('/downloads')
+    const refresh = () => state.load('/downloads', { recordHistory: false, silent: true })
+    state.error.set('Failed to open: executable missing')
+    await refresh()
+    expect(get(state.error)).toBe('Failed to open: executable missing')
+    listDirMock.mockRejectedValueOnce(new Error('Input/output error'))
+    await refresh()
+    expect(get(state.error)).toBe('Input/output error')
+    await refresh()
+    expect(get(state.error)).toBe('')
+  })
+
+  it('tells about names it cannot show when a folder opens, and again only when there are more', async () => {
+    const onNamesSkipped = vi.fn()
+    const state = createExplorerState({ onNamesSkipped })
+    const listed = (unrepresentableNames?: number) =>
+      listDirMock.mockResolvedValueOnce({ current: '/downloads', entries: [], unrepresentableNames })
+    const refresh = () => state.load('/downloads', { recordHistory: false, silent: true })
+    listed(2); await state.load('/downloads')
+    listed(2); await refresh()
+    listed(3); await refresh()
+    listed(); await refresh()
+    listed(1); await state.load('/downloads')
+    expect(onNamesSkipped.mock.calls).toEqual([[2], [3], [1]])
+  })
+
+  it('finds a name stored with a separate accent character when filtering', async () => {
+    vi.useFakeTimers()
+    const state = createExplorerState()
+    listDirMock.mockResolvedValue({ current: '/docs', entries: [
+      makeEntry('A\u030arsrapport.pdf', '/docs/A\u030arsrapport.pdf'), makeEntry('other.pdf', '/docs/other.pdf'),
+    ] })
+    const unsubscribe = state.filteredEntries.subscribe(() => {})
+    await state.load('/docs')
+    state.filter.set('\u00e5rsrapport')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(get(state.filteredEntries).map(entry => entry.name)).toEqual(['A\u030arsrapport.pdf'])
+    unsubscribe()
+  })
+
+  it('keeps cloud folders out of Network while cloud is disabled, also when the drive list is polled', async () => {
+    listNetworkEntriesMock.mockResolvedValue([
+      makeEntry('browsey-gdrive', 'rclone://browsey-gdrive', 'dir'), makeEntry('NAS', 'smb://nas', 'dir'),
+    ])
+    const state = createExplorerState()
+    await state.loadNetwork()
+    await state.loadPartitions()
+    expect(get(state.entries).map(entry => entry.path)).toEqual(['smb://nas'])
+  })
+})
+
+describe('createExplorerState search results', () => {
+  type Progress = { entries: Entry[]; done: boolean; error?: string; unrepresentableNames?: number }
+  let report!: (payload: Progress) => void
+  const found = (...names: string[]) => names.map(name => makeEntry(name, `/docs/${name}`))
+  const names = (state: ReturnType<typeof createExplorerState>) => get(state.entries).map(entry => entry.name)
+  const refresh = (state: ReturnType<typeof createExplorerState>, silent = false) =>
+    state.loadDetailed('/docs', { recordHistory: false, forceRefresh: true, silent })
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    listDirMock.mockReset().mockResolvedValue({ current: '/docs', entries: found('unrelated.txt') })
+    watchDirMock.mockReset().mockResolvedValue(undefined)
+    searchStreamMock.mockReset().mockResolvedValue(undefined)
+    listenMock.mockReset().mockImplementation(async (_event: string, handler: (event: { payload: Progress }) => void) => {
+      report = payload => handler({ payload })
+      return () => {}
+    })
+  })
+  afterEach(() => vi.useRealTimers())
+
+  const searched = async (...results: string[]) => {
+    const callbacks = { onCurrentChange: vi.fn(), onNamesSkipped: vi.fn() }
+    const state = createExplorerState(callbacks)
+    await state.load('/docs')
+    await state.toggleMode(true)
+    await state.runSearch('report')
+    report({ entries: found(...results), done: true })
+    listDirMock.mockClear()
+    callbacks.onCurrentChange.mockClear()
+    return { state, callbacks }
+  }
+
+  it('repeats the search on refresh and keeps the results until the new ones are complete', async () => {
+    const { state, callbacks } = await searched('report-1', 'report-2', 'report-3')
+    expect(await refresh(state)).toEqual({ ok: true })
+    expect(searchStreamMock).toHaveBeenCalledTimes(2)
+    expect(searchStreamMock).toHaveBeenLastCalledWith(expect.objectContaining({ path: '/docs', query: 'report' }))
+    expect(names(state)).toEqual(['report-1', 'report-2', 'report-3'])
+    expect(get(state.searchRunning)).toBe(true)
+    // New finds show up as they arrive; what is gone leaves when the search is done.
+    report({ entries: found('report-3', 'report-4'), done: false })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(names(state)).toEqual(['report-1', 'report-2', 'report-3', 'report-4'])
+    report({ entries: found('report-1'), done: false })
+    report({ entries: [], done: true })
+    expect(names(state)).toEqual(['report-1', 'report-3', 'report-4'])
+    await vi.advanceTimersByTimeAsync(500)
+    expect(get(state.loading)).toBe(false)
+    expect(get(state.searchMode)).toBe(true)
+    expect(get(state.filter)).toBe('report')
+    expect(listDirMock).not.toHaveBeenCalled()
+    expect(callbacks.onCurrentChange).not.toHaveBeenCalled()
+  })
+
+  it('keeps the results when the repeated search fails', async () => {
+    const { state } = await searched('report-1')
+    await refresh(state)
+    report({ entries: [], done: true, error: 'Search start directory no longer exists' })
+    expect(names(state)).toEqual(['report-1'])
+    expect(get(state.error)).toBe('Search start directory no longer exists')
+    expect(get(state.searchRunning)).toBe(false)
+  })
+
+  it('keeps the results and their filter choices when the repeated search cannot start', async () => {
+    const { state } = await searched('report-1')
+    const facets = { name: [{ id: 'name:q-z', label: 'Q-Z' }], type: [], modified: [], size: [] }
+    state.columnFacets.set(facets)
+    searchStreamMock.mockRejectedValueOnce(new Error('Too many searches'))
+    await refresh(state)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(names(state)).toEqual(['report-1'])
+    expect(get(state.columnFacets)).toEqual(facets)
+    expect(get(state.error)).toBe('Too many searches')
+    expect(get(state.loading)).toBe(false)
+  })
+
+  it('keeps an order the user chose for the results', async () => {
+    const { state } = await searched('report-1', 'report-3')
+    await state.changeSort('name')
+    expect(names(state)).toEqual(['report-3', 'report-1'])
+    await refresh(state)
+    report({ entries: found('report-1', 'report-2', 'report-3'), done: true })
+    expect(names(state)).toEqual(['report-3', 'report-2', 'report-1'])
+  })
+
+  it('does not let a background refresh touch the results', async () => {
+    const { state } = await searched('report-1')
+    await refresh(state, true)
+    expect(searchStreamMock).toHaveBeenCalledOnce()
+    expect(listDirMock).not.toHaveBeenCalled()
+    expect(names(state)).toEqual(['report-1'])
+  })
+
+  it('keeps the list empty on refresh while a changed query has not been submitted', async () => {
+    const { state } = await searched('report-1')
+    state.clearSearchResults()
+    await refresh(state)
+    expect(names(state)).toEqual([])
+    expect(searchStreamMock).toHaveBeenCalledOnce()
+    expect(listDirMock).not.toHaveBeenCalled()
+  })
+
+  it('lists the folder on refresh before anything has been searched for', async () => {
+    const state = createExplorerState()
+    await state.load('/docs')
+    await state.toggleMode(true)
+    await refresh(state)
+    expect(searchStreamMock).not.toHaveBeenCalled()
+    expect(names(state)).toEqual(['unrelated.txt'])
+  })
+
+  it('leaves the results when the searched folder itself is opened', async () => {
+    const { state, callbacks } = await searched('report-1')
+    await state.load('/docs')
+    expect(names(state)).toEqual(['unrelated.txt'])
+    expect(callbacks.onCurrentChange).toHaveBeenCalledExactlyOnceWith('/docs')
+  })
+
+  it('keeps the results when a folder found by the search cannot be opened', async () => {
+    const { state, callbacks } = await searched('report-1')
+    const reply = deferred<Listing>()
+    listDirMock.mockReturnValueOnce(reply.promise)
+    const navigation = state.load('/docs/report-1')
+    await refresh(state)
+    expect(searchStreamMock).toHaveBeenCalledOnce()
+    reply.reject(new Error('Permission denied'))
+    await navigation
+    await vi.advanceTimersByTimeAsync(0)
+    // The refresh that had to wait repeats the search now.
+    expect(searchStreamMock).toHaveBeenCalledTimes(2)
+    report({ entries: found('report-1', 'report-2'), done: true })
+    expect(names(state)).toEqual(['report-1', 'report-2'])
+    expect(get(state.error)).toBe('Permission denied')
+    expect(callbacks.onCurrentChange).not.toHaveBeenCalled()
+  })
+
+  it('tells about names it cannot show once for a search', async () => {
+    const { state, callbacks } = await searched('report-1')
+    await state.runSearch('invoice')
+    report({ entries: [], done: true, unrepresentableNames: 2 })
+    await refresh(state)
+    report({ entries: [], done: true, unrepresentableNames: 2 })
+    expect(callbacks.onNamesSkipped.mock.calls).toEqual([[2]])
+  })
 })

@@ -138,6 +138,7 @@ export type CloudWorkingCopyCleanupResult = {
 export const cloudWorkingCopyOverview = () => invoke<CloudWorkingCopyOverview>('cloud_working_copy_overview')
 export const removeCloudWorkingCopies = (ids: string[], editorsClosed: boolean) =>
   invoke<CloudWorkingCopyCleanupResult>('remove_cloud_working_copies', { ids, editorsClosed })
+export const discardCloudWorkingCopy = (id: string) => invoke<void>('discard_cloud_working_copy', { id })
 export type CloudWritebackStatus = {
   id: string
   name: string

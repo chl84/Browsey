@@ -604,7 +604,7 @@ fn symlink_inputs_locks_and_destinations_are_not_followed_and_dangling_conflicts
     let row = fixture.list().entries.remove(0);
     let link = fixture.source.join("external");
     symlink(&fixture.destination, &link).unwrap();
-    assert!(fixture.list().entries[0].blocked_reason.is_some());
+    // The row from before the link is out of date, and nothing is written through the link.
     assert!(fixture.restore(&row, None).is_err());
     assert_eq!(fs::read_dir(&fixture.destination).unwrap().count(), 0);
     fs::remove_file(link).unwrap();
@@ -1022,4 +1022,40 @@ fn recovery_read_lease_delays_undo_move_until_the_copy_has_finished() {
         fs::read(fixture.destination.join("undo-target.jpg")).unwrap(),
         [9; 32 * 1024]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_with_links_is_recovered_with_its_links() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let fixture = BackupFixture::new(true);
+    let outside = fixture._root.0.join("outside.txt");
+    fs::write(&outside, b"not part of the backup").unwrap();
+    let links = [
+        ("absolute", outside.as_path()),
+        ("empty/relative", Path::new("../file.bin")),
+        ("dangling", Path::new("nowhere")),
+    ];
+    for (name, target) in links {
+        symlink(target, fixture.source.join(name)).unwrap();
+    }
+    let row = fixture.list().entries.remove(0);
+    assert_eq!(row.blocked_reason, None);
+    assert_eq!(row.bytes, Some(19));
+    let recovered = PathBuf::from(fixture.restore(&row, None).unwrap());
+    for (name, target) in links {
+        assert_eq!(fs::read_link(recovered.join(name)).unwrap(), target);
+    }
+    assert_eq!(fs::read(recovered.join("file.bin")).unwrap(), [7; 19]);
+    let listing = fixture.list();
+    assert_eq!((listing.entries.len(), listing.recovered_backups), (0, 1));
+
+    // What a link leads to counts as a change, and pipes are still left to the user.
+    fs::remove_file(fixture.source.join("dangling")).unwrap();
+    symlink("elsewhere", fixture.source.join("dangling")).unwrap();
+    assert_eq!(fixture.list().entries.len(), 1);
+    let pipe = std::ffi::CString::new(fixture.source.join("pipe").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let row = fixture.list().entries.remove(0);
+    assert!(row.blocked_reason.unwrap().contains("pipes"));
 }

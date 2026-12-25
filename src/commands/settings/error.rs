@@ -1,7 +1,4 @@
-use crate::errors::{
-    api_error::ApiResult,
-    domain::{self, DomainError, ErrorCode},
-};
+use crate::errors::domain::{DomainError, ErrorCode};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +68,3 @@ impl DomainError for SettingsError {
 }
 
 pub(super) type SettingsResult<T> = Result<T, SettingsError>;
-
-pub(super) fn map_api_result<T>(result: SettingsResult<T>) -> ApiResult<T> {
-    domain::map_api_result(result)
-}

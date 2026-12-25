@@ -2,7 +2,7 @@ use super::{
     cache::{list_cloud_dir_cached_interactive_with_refresh_event, list_cloud_remotes_cached},
     configured_rclone_provider, ensure_cloud_enabled,
     error::{CloudCommandError, CloudCommandErrorCode, CloudCommandResult},
-    limits::with_cloud_remote_permits,
+    limits::with_cloud_browse_permit,
     map_spawn_result, parse_cloud_path_arg,
     provider::CloudProvider,
     providers::rclone::RcloneReadOptions,
@@ -166,7 +166,7 @@ pub(super) async fn stat_cloud_entry_impl(path: String) -> CloudCommandResult<Op
     let path = parse_cloud_path_arg(path)?;
     let remote = path.remote().to_string();
     let task = tauri::async_runtime::spawn_blocking(move || {
-        with_cloud_remote_permits(vec![remote], || {
+        with_cloud_browse_permit(&remote, None, || {
             let provider = configured_rclone_provider().map_err(CloudCommandError::from)?;
             provider.stat_path_with_read_options(
                 &path,

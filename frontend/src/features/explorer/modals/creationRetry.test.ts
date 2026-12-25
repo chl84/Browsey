@@ -81,6 +81,28 @@ describe('correcting a rejected creation draft', () => {
     expect(loadPath).not.toHaveBeenCalled()
   })
 
+  it.each(['file', 'folder'] as const)('creates the %s in the folder where the dialog was opened', async kind => {
+    const create = kind === 'file' ? services.createFile : services.createFolder
+    create.mockReset().mockResolvedValueOnce('/generated/owned/created')
+    let current = '/generated/owned'
+    const loadPath = vi.fn(async () => {})
+    const showToast = vi.fn()
+    const modal = (kind === 'file' ? createNewFileModal : createNewFolderModal)({
+      getCurrentPath: () => current, loadPath, showToast,
+    })
+    modal.open()
+    current = '/generated/elsewhere'
+    expect(await modal.confirm('created')).toBe('/generated/owned/created')
+    expect(create).toHaveBeenCalledExactlyOnceWith('/generated/owned', 'created')
+    expect(loadPath).not.toHaveBeenCalled()
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(`${kind === 'file' ? 'File' : 'Folder'} created in /generated/owned`)
+
+    create.mockResolvedValueOnce('/generated/elsewhere/next')
+    modal.open()
+    await modal.confirm('next')
+    expect(create).toHaveBeenLastCalledWith('/generated/elsewhere', 'next')
+  })
+
   it.each(['file', 'folder'] as const)('preserves significant whitespace in a new %s name', async kind => {
     const create = kind === 'file' ? services.createFile : services.createFolder
     create.mockReset().mockResolvedValueOnce('/generated/owned/ name ')

@@ -1,9 +1,10 @@
 use super::{
-    error::{is_rclone_not_found_text, map_rclone_error_for_remote},
+    error::{is_missing_item, map_rclone_error_for_remote},
     logging::{classify_rc_fallback_reason, log_backend_selected},
     parse::{
         parse_drive_lsjson_items, parse_drive_lsjson_items_value, parse_lsjson_items,
-        parse_lsjson_items_value, parse_lsjson_stat_item, parse_lsjson_stat_item_value, LsJsonItem,
+        parse_lsjson_items_value, parse_lsjson_stat_id, parse_lsjson_stat_item,
+        parse_lsjson_stat_item_value, LsJsonItem,
     },
     CloudCapabilities, CloudCommandError, CloudCommandErrorCode, CloudCommandResult, CloudEntry,
     CloudEntryKind, CloudPath, CloudProviderKind, RcloneCliError, RcloneCloudProvider,
@@ -282,6 +283,23 @@ impl RcloneCloudProvider {
         }
     }
 
+    /// The provider's own ID of an item, empty when it has none. `None` when there is
+    /// no such item.
+    pub(super) fn item_id_via_cli(
+        &self,
+        path: &CloudPath,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> CloudCommandResult<Option<String>> {
+        let spec = RcloneCommandSpec::new(RcloneSubcommand::LsJson)
+            .arg("--stat")
+            .arg(path.to_rclone_remote_spec());
+        match self.cli.run_capture_text_with_cancel(spec, cancel) {
+            Ok(output) => Ok(Some(parse_lsjson_stat_id(&output.stdout)?)),
+            Err(error) if is_missing_item(&error) => Ok(None),
+            Err(error) => Err(map_rclone_error_for_remote(path.remote(), error)),
+        }
+    }
+
     fn stat_path_via_cli(
         &self,
         path: &CloudPath,
@@ -301,11 +319,7 @@ impl RcloneCloudProvider {
                 let item = parse_lsjson_stat_item(&output.stdout)?;
                 Ok(Some(cloud_entry_from_item(path, item)))
             }
-            Err(RcloneCliError::NonZero { stderr, stdout, .. })
-                if is_rclone_not_found_text(&stderr, &stdout) =>
-            {
-                Ok(None)
-            }
+            Err(error) if is_missing_item(&error) => Ok(None),
             Err(error) => {
                 if fell_back_from_rc {
                     warn!(
@@ -352,7 +366,7 @@ fn drive_listing(path: &CloudPath) -> bool {
             == Some(CloudProviderKind::Gdrive)
 }
 
-fn cloud_entries_from_lsjson_items(
+pub(super) fn cloud_entries_from_lsjson_items(
     path: &CloudPath,
     items: impl ExactSizeIterator<Item = (LsJsonItem, Option<String>)>,
     source: &str,
@@ -360,20 +374,21 @@ fn cloud_entries_from_lsjson_items(
 ) -> CloudCommandResult<Vec<CloudEntry>> {
     let mut entries = Vec::with_capacity(items.len());
     for (item, id) in items {
-        let mut child_path = path.child_path(&item.name).map_err(|error| {
-            CloudCommandError::new(
-                CloudCommandErrorCode::InvalidPath,
-                format!("Invalid entry name from {source}: {error}"),
-            )
-        })?;
-        if drive {
-            if let Some(id) = id.as_deref() {
-                child_path = child_path
-                    .with_drive_id(id)
-                    .map_err(crate::commands::cloud::map_cloud_path_error)?;
-            }
+        let child_path = path.child_path(&item.name).and_then(|child| match &id {
+            Some(id) if drive => child.with_drive_id(id),
+            _ => Ok(child),
+        });
+        match child_path {
+            Ok(child_path) => entries.push(cloud_entry_from_item(&child_path, item)),
+            // One item that cannot be addressed must not hide the rest of its folder.
+            Err(error) => warn!(
+                path = %path,
+                name = ?item.name,
+                source,
+                error = %error,
+                "cloud entry left out of the listing"
+            ),
         }
-        entries.push(cloud_entry_from_item(&child_path, item));
     }
     if drive {
         let mut addresses = std::collections::HashSet::with_capacity(entries.len());

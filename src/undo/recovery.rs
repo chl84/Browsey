@@ -218,6 +218,15 @@ fn measure(source: &Path, budget: &mut ScanBudget) -> UndoResult<Option<Measurem
         }
         let entry =
             entry.map_err(|error| UndoError::invalid_input(format!("Inspect backup: {error}")))?;
+        // A link inside the item belongs to it and is recovered as a link.
+        #[cfg(unix)]
+        if entry.path_is_symlink() && entry.depth() > 0 {
+            let relative = entry.path().strip_prefix(source).unwrap().to_path_buf();
+            fs::read_link(entry.path())
+                .and_then(|target| snapshot.record_link(relative, entry.path(), &target))
+                .map_err(|error| UndoError::from_io_error("Inspect link in backup", error))?;
+            continue;
+        }
         crate::fs_utils::check_no_symlink_components(entry.path())?;
         let meta = fs::symlink_metadata(entry.path())
             .map_err(|error| UndoError::from_io_error("Inspect backup size", error))?;
@@ -378,8 +387,15 @@ fn list_at(base: &Path, mut budget: ScanBudget) -> UndoResult<RecoveryBackups> {
                     Some("In use by another Browsey instance.".into())
                 } else if busy {
                     Some("File operation in progress. Refresh when it finishes.".into())
-                } else if size.is_err() {
-                    Some("This backup could not be fully inspected. Refresh to try again.".into())
+                } else if let Err(error) = &size {
+                    Some(
+                        if error.code() == super::UndoErrorCode::SymlinkUnsupported {
+                            "Contains pipes, sockets or devices. Copy it from the storage folder yourself."
+                            .into()
+                        } else {
+                            "This backup could not be fully inspected. Refresh to try again.".into()
+                        },
+                    )
                 } else {
                     None
                 };
@@ -661,6 +677,7 @@ pub async fn restore_recovery_backup(
         .register(progress_event.clone())
         .map_err(|error| ApiError::new("task_failed", error.to_string()))?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = crate::tasks::mutations::begin("Recovering files");
         let base = base_undo_dir();
         map_api_result(validate_undo_dir(&base))?;
         let token = guard.token();

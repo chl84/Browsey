@@ -3,6 +3,7 @@
   import FileRow from './FileRow.svelte'
   import SelectionBox from '../../../shared/ui/SelectionBox.svelte'
   import FileListColumnFilters from './FileListColumnFilters.svelte'
+  import { entryFolder } from './entryLabels'
   import type { Column, Entry, SortDirection, SortField, ListingFacets } from '../model/types'
 
   export let cols: Column[] = []
@@ -10,6 +11,8 @@
   export let rowsEl: HTMLDivElement | null = null
   export let headerEl: HTMLDivElement | null = null
   export let loading = false
+  export let currentPath = ''
+  export let emptyMessage = 'No items here.'
   export let searchMode = false
   export let filterSourceEntries: Entry[] = []
   export let filteredEntries: Entry[] = []
@@ -32,7 +35,6 @@
   export let sortField: SortField = 'name'
   export let sortDirection: SortDirection = 'asc'
   export let isHidden: (entry: Entry) => boolean = () => false
-  export let displayName: (entry: Entry) => string = (e) => e.name
   export let formatSize: (size?: number | null) => string = () => ''
   export let formatItems: (count?: number | null) => string = () => ''
   export let clipboardMode: 'copy' | 'cut' = 'copy'
@@ -47,7 +49,7 @@
   export let onChangeSort: (field: SortField) => void = () => {}
   export let onToggleFilter: (field: SortField, id: string, checked: boolean) => void = () => {}
   export let onResetFilter: (field: SortField) => void = () => {}
-  export let onStartResize: (index: number, event: PointerEvent) => void = () => {}
+  export let onStartResize: (index: number, event: PointerEvent | KeyboardEvent) => void = () => {}
   export let ariaSort: (field: SortField) => 'ascending' | 'descending' | 'none' = () => 'none'
   export let onRowClick: (entry: Entry, absoluteIndex: number, event: MouseEvent) => void = () => {}
   export let onOpen: (entry: Entry) => void = () => {}
@@ -88,10 +90,27 @@
   const handleFilterContextMenu = (field: SortField, event: MouseEvent) => {
     filterControls?.handleFilterContextMenu(field, event)
   }
+
+  $: folderContext = { currentPath, searchMode, query: filterValue }
+
+  let headerWrapEl: HTMLDivElement | null = null
+  // A click in the empty area focuses the list, but only keyboard focus is worth a ring around it.
+  let pointerFocus = false
+
+  // The header scrolls sideways with the columns, also when focus moves to a hidden header button.
+  const alignColumns = (from: HTMLElement | null, to: HTMLElement | null) => {
+    if (from && to && Math.abs(from.scrollLeft - to.scrollLeft) > 1) to.scrollLeft = from.scrollLeft
+  }
+
+  const handleWheel = (event: WheelEvent) => {
+    // The vertical wheel assist would swallow a sideways swipe.
+    if (!event.ctrlKey && Math.abs(event.deltaX) > Math.abs(event.deltaY)) return
+    onWheel(event)
+  }
 </script>
 
 <section class="list" class:wide={wide}>
-  <div class="header-wrap">
+  <div class="header-wrap" bind:this={headerWrapEl} on:scroll={() => alignColumns(headerWrapEl, rowsEl)}>
     <FileListHeader
       {cols}
       {gridTemplate}
@@ -110,13 +129,24 @@
   <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions -->
   <div
     class="rows"
+    class:pointer-focus={pointerFocus}
     data-drop-background
     data-drop-scroll
     bind:this={rowsEl}
-    on:scroll={onRowsScroll}
-    on:wheel|nonpassive={onWheel}
-    on:keydown={onRowsKeydown}
-    on:mousedown={onRowsMousedown}
+    on:scroll={(event) => {
+      alignColumns(rowsEl, headerWrapEl)
+      onRowsScroll(event)
+    }}
+    on:wheel|nonpassive={handleWheel}
+    on:keydown={(event) => {
+      pointerFocus = false
+      onRowsKeydown(event)
+    }}
+    on:focusout={() => { pointerFocus = false }}
+    on:mousedown={(event) => {
+      onRowsMousedown(event)
+      pointerFocus = true
+    }}
     on:click={onRowsClick}
     on:contextmenu={onRowsContextMenu}
     tabindex="0"
@@ -124,7 +154,7 @@
     aria-label="File list"
   >
     {#if !loading && filteredEntries.length === 0}
-      <div class="muted">No items here.</div>
+      <div class="muted">{emptyMessage}</div>
     {:else}
       <div class="spacer" style={`height:${totalHeight}px`}>
         <div class="row-viewport" style={`top:${offsetY}px`}>
@@ -139,7 +169,7 @@
               dropActive={dragTargetPath === entry.path}
               dropAllowed={dragAllowed && dragTargetPath === entry.path}
               dragging={dragging}
-              displayName={displayName}
+              folder={entryFolder(entry, folderContext)}
               {formatSize}
               {formatItems}
               onOpen={onOpen}
@@ -193,9 +223,9 @@
   .rows {
     flex: 1;
     min-height: 0;
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior-y: contain;
+    /* Sideways too: in a narrow window the columns do not fit. */
+    overflow: auto;
+    overscroll-behavior: contain;
     width: 100%;
     direction: ltr;
     padding-left: var(--list-rows-padding-left, 15px);
@@ -208,15 +238,25 @@
     scrollbar-gutter: stable;
   }
 
-  .rows:focus,
   .rows:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: calc(-1 * var(--focus-ring-width));
+  }
+
+  .rows.pointer-focus {
     outline: none;
-    box-shadow: none;
   }
 
   .header-wrap {
+    display: flex;
     padding-left: var(--list-rows-padding-left, 15px);
-    padding-right: 20px;
+    overflow: hidden;
+  }
+
+  /* Lets the header scroll as far as the rows, which lose the width of a scrollbar. */
+  .header-wrap::after {
+    content: '';
+    flex: 0 0 40px;
   }
 
   .rows::-webkit-scrollbar-corner {

@@ -14,9 +14,10 @@
   <div class="group-heading">Interaction</div><div class="group-spacer"></div>
 
   {#if showDoubleClickRow}
-    <div class="form-label">Double-click speed</div>
+    <label class="form-label" for="settings-double-click">Double-click speed</label>
     <div class="form-control">
       <Slider
+        id="settings-double-click"
         min="150"
         max="600"
         step="10"

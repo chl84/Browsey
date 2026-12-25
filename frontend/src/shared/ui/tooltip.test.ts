@@ -86,6 +86,64 @@ describe('tooltip', () => {
     }
   })
 
+  it('explains a label when the control around it gets the keyboard focus, not when it is clicked', () => {
+    vi.useFakeTimers()
+    const control = document.createElement('button')
+    const label = document.createElement('span')
+    control.append(label)
+    document.body.append(control)
+    const action = tooltip(label, { content: 'Full name', focusOwner: 'button' })
+    const focus = (visible: boolean) => {
+      control.matches = (selector: string) => selector === ':focus-visible' && visible
+      control.dispatchEvent(new FocusEvent('focus'))
+      vi.advanceTimersByTime(750)
+    }
+    focus(false)
+    expect(document.querySelector('.browsey-tooltip')).toBeNull()
+    focus(true)
+    expect(document.querySelector('.browsey-tooltip')?.textContent).toBe('Full name')
+    control.dispatchEvent(new FocusEvent('blur'))
+    expect(document.querySelector('.browsey-tooltip')).toBeNull()
+    action.destroy()
+  })
+
+  it('marks hidden characters', () => {
+    vi.useFakeTimers()
+    const node = document.createElement('span')
+    document.body.append(node)
+    const action = tooltip(node, 'photo\u202Egpj.jar')
+    node.dispatchEvent(new MouseEvent('mouseenter'))
+    vi.advanceTimersByTime(750)
+    expect(document.querySelector('.browsey-tooltip')?.textContent).toBe('photo‹U+202E›gpj.jar')
+    action.destroy()
+  })
+
+  it('appears below when there is no room above', () => {
+    vi.useFakeTimers()
+    const node = document.createElement('span')
+    document.body.append(node)
+    node.getBoundingClientRect = () => new DOMRect(50, 10, 20, 20)
+    const action = tooltip(node, 'Copy path')
+    node.dispatchEvent(new MouseEvent('mouseenter'))
+    vi.advanceTimersByTime(750)
+    expect(document.querySelector<HTMLElement>('.browsey-tooltip')!.style.top).toBe('38px')
+    action.destroy()
+  })
+
+  it('waits through a scroll but disappears with the next one once shown', () => {
+    vi.useFakeTimers()
+    const node = document.createElement('span')
+    document.body.append(node)
+    const action = tooltip(node, 'Copy path')
+    node.dispatchEvent(new MouseEvent('mouseenter'))
+    window.dispatchEvent(new Event('scroll'))
+    vi.advanceTimersByTime(750)
+    expect(document.querySelector('.browsey-tooltip')).not.toBeNull()
+    window.dispatchEvent(new Event('scroll'))
+    expect(document.querySelector('.browsey-tooltip')).toBeNull()
+    action.destroy()
+  })
+
   it('removes tooltip on destroy', () => {
     vi.useFakeTimers()
     const node = document.createElement('button')

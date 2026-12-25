@@ -26,8 +26,9 @@ a conflict. Versions are checked before uploading, and the upload itself include
 
 Open **Cloud saves**, or **Settings > Cloud > Working copies**, to inspect status,
 open your local copy, pause/resume automatic saving, retry **Save to original**, or
-choose **Save as new file**. Pausing takes effect after any current upload
-finishes. Pause automatic saving before editing if you want to upload only a new
+choose **Save as new file**. Pausing waits up to 15 seconds for a
+current upload and otherwise asks you to try again. Any open Browsey window saves
+edits, also of files opened in another one. Pause automatic saving before editing if you want to upload only a new
 cloud file. Saving under a different local filename in your
 editor does not upload that new file automatically. A conflict preserves the local
 file and upload snapshot.
@@ -50,7 +51,9 @@ when you open or refresh this dialog. Staging and unreadable recovery entries ar
 included in the total and retained; linked targets are not followed.
 
 Use a copy's **Actions…** menu to open it, show its folder, save, pause/resume
-automatic saving or choose **Remove local copy…**. Unavailable actions stay visible
+automatic saving or choose **Remove local copy…**. **Discard local copy…** also
+works for a copy with unsaved edits, a conflict or an error: it moves the local
+files to the system trash and leaves the cloud original alone. Unavailable actions stay visible
 but disabled. The shared ComboBox keeps the action placeholder after a choice and
 supports keyboard navigation; Escape closes the list before the dialog.
 

@@ -3,7 +3,7 @@ import type { Entry, SortField } from '../model/types'
 import { listFacets, type FacetScope } from '../services/listing.service'
 import { modifiedBucket, sizeBucket, typeLabel } from '../filters/columnBuckets'
 import { nameBucket } from '../filters/nameFilters'
-import { FILTER_DEBOUNCE_MS, emptyListingFacets } from './helpers'
+import { FILTER_DEBOUNCE_MS, comparableName, emptyListingFacets } from './helpers'
 import type { ColumnFilters } from './helpers'
 import type { ExplorerStores } from './stores'
 
@@ -30,7 +30,7 @@ const applyColumnFilters = (list: Entry[], filters: ColumnFilters) => {
 
   return list.filter((e) => {
     if (hasName) {
-      const bucket = nameBucket(e.nameLower ?? e.name.toLowerCase())
+      const bucket = nameBucket(e.nameLower ?? comparableName(e.name))
       if (!filters.name.has(bucket)) return false
     }
 
@@ -105,12 +105,13 @@ export const createFilteringSlice = (stores: Pick<
     },
   )
 
-  const columnFilters = writable<ColumnFilters>({
+  const noColumnFilters = (): ColumnFilters => ({
     name: new Set(),
     type: new Set(),
     modified: new Set(),
     size: new Set(),
   })
+  const columnFilters = writable(noColumnFilters())
   const columnFacets = writable(emptyListingFacets())
   const columnFacetsLoading = writable(false)
   const facetCache = new Map<string, ReturnType<typeof emptyListingFacets>>()
@@ -178,14 +179,14 @@ export const createFilteringSlice = (stores: Pick<
     [visibleEntries, filter, columnFilters, searchMode],
     ([$visible, $filter, $filters, $searchMode], set) => {
       let timer: ReturnType<typeof setTimeout> | undefined
-      const needle = $filter.trim().toLowerCase()
+      const needle = comparableName($filter.trim())
 
       const compute = () => {
         const applyTextFilter = needle.length > 0 && !$searchMode
         let base =
           !applyTextFilter
             ? $visible
-            : $visible.filter((e) => (e.nameLower ?? e.name.toLowerCase()).includes(needle))
+            : $visible.filter((e) => (e.nameLower ?? comparableName(e.name)).includes(needle))
         base = applyColumnFilters(base, $filters)
         set(base)
       }
@@ -214,6 +215,12 @@ export const createFilteringSlice = (stores: Pick<
     }))
   }
 
+  const resetAllColumnFilters = () => {
+    if (Object.values(get(columnFilters)).some((ids) => ids.size > 0)) {
+      columnFilters.set(noColumnFilters())
+    }
+  }
+
   const toggleColumnFilter = (field: SortField, id: string, checked: boolean) => {
     if (field !== 'name' && field !== 'type' && field !== 'modified' && field !== 'size') return
     columnFilters.update((f) => {
@@ -240,6 +247,7 @@ export const createFilteringSlice = (stores: Pick<
     clearFacetCache,
     ensureColumnFacets,
     resetColumnFilter,
+    resetAllColumnFilters,
     toggleColumnFilter,
   }
 }

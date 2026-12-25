@@ -18,27 +18,42 @@ static WORKSPACE_LOCK: Mutex<()> = Mutex::new(());
 type StatusCallback = std::sync::Arc<dyn Fn(&CloudWorkingCopy, u64, u64, bool) + Send + Sync>;
 mod cleanup;
 mod monitor;
+mod owner;
 mod sync;
-pub use cleanup::{cloud_working_copy_overview, remove_cloud_working_copies};
+pub(super) use cleanup::remove_unopened;
+pub use cleanup::{
+    cloud_working_copy_overview, discard_cloud_working_copy, remove_cloud_working_copies,
+};
 pub use monitor::cloud_writeback_statuses;
 pub(crate) use monitor::{start_cloud_writeback, stop_cloud_writeback};
-pub(super) use sync::enable_for_open;
+use sync::enable_for_open;
 pub use sync::{save_cloud_working_copy, set_cloud_working_copy_auto_save};
-pub(super) struct TempDirGuard(PathBuf);
+
+/// Removes a folder of ours when the work that needed it ends, unless it is kept.
+pub(super) struct TempDirGuard {
+    path: PathBuf,
+    keep: bool,
+}
 
 impl TempDirGuard {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self(path)
+        Self { path, keep: false }
     }
 
     pub(super) fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    pub(super) fn keep(mut self) {
+        self.keep = true;
     }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -47,17 +62,14 @@ pub(super) fn register_open_copy(
     copy: &mut CloudWorkingCopy,
 ) -> CloudCommandResult<()> {
     if let Err(error) = monitor::register(app, copy) {
-        let message = error.message().to_owned();
         let base = root()?;
-        let updated = sync::with_copy_lock(&copy.id, || {
-            let mut latest = load_manifest_at(&base, &copy.id, false)?;
-            latest.auto_save = false;
-            latest.save_status = CloudSaveStatus::Error;
-            latest.save_message = Some(message.clone());
-            sync::persist(&base, &latest)?;
-            Ok(latest)
-        })?;
-        *copy = updated;
+        let _owner = owner::acquire(&base, &copy.id, None)?;
+        let mut latest = load_manifest_at(&base, &copy.id, false)?;
+        latest.auto_save = false;
+        latest.save_status = CloudSaveStatus::Error;
+        latest.save_message = Some(error.message().to_owned());
+        sync::persist(&base, &latest)?;
+        *copy = latest;
         monitor::callback(app)(copy, 0, 0, false);
     }
     Ok(())
@@ -77,7 +89,7 @@ pub enum CloudSaveStatus {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingSave {
     relative_path: String,
@@ -85,7 +97,7 @@ pub struct PendingSave {
     version: super::providers::rclone::CloudWriteVersion,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudWorkingCopy {
     pub id: String,
@@ -193,6 +205,29 @@ pub(super) fn hash_file(path: &Path) -> CloudCommandResult<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Copies `from` to the new private file `to` and returns the hash of both, or `None` when
+/// `from` changed meanwhile. An incomplete or outdated copy is removed.
+fn copy_stable(from: &Path, to: &Path) -> CloudCommandResult<Option<String>> {
+    let before = hash_file(from)?;
+    let mut input = crate::fs_utils::open_regular_file_nofollow(from).map_err(io_error)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(io_error)?;
+    let copied = (|| {
+        private_permissions(to, false)?;
+        io::copy(&mut input, &mut output).map_err(io_error)?;
+        output.sync_all().map_err(io_error)?;
+        let hash = hash_file(to)?;
+        Ok((hash == before && hash_file(from)? == hash).then_some(hash))
+    })();
+    if !matches!(copied, Ok(Some(_))) {
+        let _ = fs::remove_file(to);
+    }
+    copied
+}
+
 pub(super) fn create_at(
     base: &Path,
     source: &CloudPath,
@@ -216,6 +251,7 @@ pub(super) fn create_at(
             Err(error) => return Err(io_error(error)),
         }
     };
+    let session = TempDirGuard::new(dir.clone());
     private_permissions(&dir, true)?;
     let name = source.leaf_name().map_err(super::map_cloud_path_error)?;
     // child_path validates separators and relative names before creating local paths.
@@ -225,21 +261,12 @@ pub(super) fn create_at(
     let files = dir.join("files");
     private_dir(&files)?;
     let local = files.join(name);
-    let source_hash = hash_file(cached)?;
-    let mut input = crate::fs_utils::open_regular_file_nofollow(cached).map_err(io_error)?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&local)
-        .map_err(io_error)?;
-    private_permissions(&local, false)?;
-    io::copy(&mut input, &mut output).map_err(io_error)?;
-    output.sync_all().map_err(io_error)?;
-    let copied_hash = hash_file(&local)?;
-    if copied_hash != source_hash || hash_file(cached)? != source_hash {
-        return Err(CloudCommandError::new(CloudCommandErrorCode::TaskFailed,
-            format!("The local source changed while preparing a working copy. Close other writers and retry. Output retained at {}", local.display())));
-    }
+    let copied_hash = copy_stable(cached, &local)?.ok_or_else(|| {
+        CloudCommandError::new(
+            CloudCommandErrorCode::TaskFailed,
+            "The downloaded file changed while preparing a working copy. Open it again.",
+        )
+    })?;
     let copy = CloudWorkingCopy {
         id,
         source_path: source.to_string(),
@@ -257,6 +284,25 @@ pub(super) fn create_at(
         pending_save: None,
     };
     save_at(base, &copy)?;
+    session.keep();
+    Ok(copy)
+}
+
+/// Creates a copy for an editor. If its saving mode cannot be stored nothing is left behind,
+/// since nobody has seen the copy yet.
+pub(super) fn create_for_open(
+    base: &Path,
+    source: &CloudPath,
+    cached: &Path,
+    size: Option<u64>,
+    modified: Option<String>,
+    version: Option<super::providers::rclone::CloudWriteVersion>,
+    message: Option<String>,
+) -> CloudCommandResult<CloudWorkingCopy> {
+    let mut copy = create_at(base, source, cached, size, modified)?;
+    let session = TempDirGuard::new(session_dir(base, &copy.id)?);
+    enable_for_open(base, &mut copy, version, message)?;
+    session.keep();
     Ok(copy)
 }
 
@@ -272,15 +318,21 @@ pub(super) fn save_at(base: &Path, copy: &CloudWorkingCopy) -> CloudCommandResul
         .create_new(true)
         .open(&temporary)
         .map_err(io_error)?;
-    private_permissions(&temporary, false)?;
-    serde_json::to_writer(&mut file, copy).map_err(|error| {
-        CloudCommandError::new(
-            CloudCommandErrorCode::TaskFailed,
-            format!("Cannot save working-copy manifest: {error}"),
-        )
-    })?;
-    file.sync_all().map_err(io_error)?;
-    fs::rename(temporary, dir.join("manifest.json")).map_err(io_error)?;
+    let written = (|| {
+        private_permissions(&temporary, false)?;
+        serde_json::to_writer(&mut file, copy).map_err(|error| {
+            CloudCommandError::new(
+                CloudCommandErrorCode::TaskFailed,
+                format!("Cannot save working-copy manifest: {error}"),
+            )
+        })?;
+        file.sync_all().map_err(io_error)?;
+        fs::rename(&temporary, dir.join("manifest.json")).map_err(io_error)
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
     #[cfg(unix)]
     fs::File::open(&dir)
         .and_then(|dir| dir.sync_all())
@@ -432,14 +484,19 @@ async fn upload_working_copy_impl(
     let guard = super::register_cloud_cancel(&cancel, &progress_event)?;
     let token = guard.as_ref().map(|guard| guard.token());
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = crate::tasks::mutations::begin("Uploading files");
         let base = root()?;
+        let _owner = owner::acquire(&base, &id, token.as_deref())?;
         let copy = load_manifest_at(&base, &id, false)?;
         let source = CloudPath::parse(&copy.source_path).map_err(super::map_cloud_path_error)?;
-        super::limits::with_cloud_remote_permits(vec![source.remote().to_owned()], || {
-            let provider = super::configured_rclone_provider().map_err(CloudCommandError::from)?;
-            let provider = provider.with_progress(&app, progress_event.as_deref());
-            super::progress::phase(&app, progress_event.as_deref(), "Checking cloud original…");
-            sync::with_copy_lock(&id, || {
+        super::limits::with_cancellable_cloud_permits(
+            vec![source.remote().to_owned()],
+            token.as_deref(),
+            || {
+                let provider =
+                    super::configured_rclone_provider().map_err(CloudCommandError::from)?;
+                let provider = provider.with_progress(&app, progress_event.as_deref());
+                super::progress::phase(&app, progress_event.as_deref(), "Checking cloud original…");
                 upload_at_with_phase(&base, &id, &provider, token.as_deref(), || {
                     super::progress::phase(
                         &app,
@@ -447,8 +504,8 @@ async fn upload_working_copy_impl(
                         "Uploading new cloud file…",
                     );
                 })
-            })
-        })
+            },
+        )
     })
     .await;
     super::map_spawn_result(result, "Working-copy upload task failed")
@@ -466,6 +523,43 @@ pub(super) fn upload_at(
     upload_at_with_phase(base, id, provider, token, || {})
 }
 
+/// Whether the original is no longer what this copy was made from or last saved as.
+fn original_changed(
+    base: &Path,
+    copy: &CloudWorkingCopy,
+    source: &CloudPath,
+    provider: &super::providers::rclone::RcloneCloudProvider,
+    token: Option<&std::sync::atomic::AtomicBool>,
+) -> CloudCommandResult<bool> {
+    use super::provider::CloudProvider;
+    if let Some(known) = &copy.write_version {
+        match provider.cloud_write_version(source, Some(known), token) {
+            Ok(current) => return Ok(current != *known),
+            Err(error) => match error.code() {
+                CloudCommandErrorCode::Conflict | CloudCommandErrorCode::NotFound => {
+                    return Ok(true)
+                }
+                // Versions are no longer available for this remote. Compare the contents.
+                CloudCommandErrorCode::Unsupported => {}
+                _ => return Err(error),
+            },
+        }
+    }
+    let Some(entry) = provider.stat_path(source)? else {
+        return Ok(true);
+    };
+    // A save leaves no date behind: only the provider knows when it stored the file.
+    let other_date = copy.original_modified.is_some() && entry.modified != copy.original_modified;
+    if entry.size != copy.original_size || other_date {
+        return Ok(true);
+    }
+    let check_dir = TempDirGuard::new(operation_dir_at(base, "source-check")?);
+    let check_file = check_dir.path().join("source");
+    provider.download_file(source, &check_file, token)?;
+    private_permissions(&check_file, false)?;
+    Ok(hash_file(&check_file)? != copy.original_hash)
+}
+
 fn upload_at_with_phase(
     base: &Path,
     id: &str,
@@ -473,20 +567,9 @@ fn upload_at_with_phase(
     token: Option<&std::sync::atomic::AtomicBool>,
     uploading: impl FnOnce(),
 ) -> CloudCommandResult<CloudUploadResult> {
-    use super::provider::CloudProvider;
     let mut copy = load_at(base, id)?;
     let source = CloudPath::parse(&copy.source_path).map_err(super::map_cloud_path_error)?;
-    let current = provider.stat_path(&source)?;
-    let mut source_changed = current.as_ref().is_none_or(|entry| {
-        entry.size != copy.original_size || entry.modified != copy.original_modified
-    });
-    if !source_changed {
-        let check_dir = TempDirGuard::new(operation_dir_at(base, "source-check")?);
-        let check_file = check_dir.path().join("source");
-        provider.download_file(&source, &check_file, token)?;
-        private_permissions(&check_file, false)?;
-        source_changed = hash_file(&check_file)? != copy.original_hash;
-    }
+    let source_changed = original_changed(base, &copy, &source, provider, token)?;
     // Stop other writers before invoking: upload a frozen private snapshot,
     // never the live file held open by an editor. Stage in a temporary
     // operation dir instead of creating a duplicate working-copy session.
@@ -499,19 +582,7 @@ fn upload_at_with_phase(
     let upload_id = format!("{:x}-{stamp:x}-{seq:x}", std::process::id());
     let snapshot_dir = TempDirGuard::new(operation_dir_at(base, "upload-snapshot")?);
     let snapshot_file = snapshot_dir.path().join("payload");
-    let source_path = Path::new(&copy.local_path);
-    let source_hash = hash_file(source_path)?;
-    let mut input = crate::fs_utils::open_regular_file_nofollow(source_path).map_err(io_error)?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&snapshot_file)
-        .map_err(io_error)?;
-    private_permissions(&snapshot_file, false)?;
-    io::copy(&mut input, &mut output).map_err(io_error)?;
-    output.sync_all().map_err(io_error)?;
-    let copied_hash = hash_file(&snapshot_file)?;
-    if copied_hash != source_hash || hash_file(source_path)? != source_hash {
+    if copy_stable(Path::new(&copy.local_path), &snapshot_file)?.is_none() {
         return Err(CloudCommandError::new(
             CloudCommandErrorCode::TaskFailed,
             "The local source changed while preparing an upload snapshot. Close other writers and retry.",
@@ -535,10 +606,16 @@ fn upload_at_with_phase(
 
 #[tauri::command]
 pub async fn cloud_working_copy_storage_path() -> ApiResult<String> {
-    map_api_result(root().and_then(|path| {
+    let result = tauri::async_runtime::spawn_blocking(|| {
+        let path = root()?;
         private_dir(&path)?;
         Ok(path.to_string_lossy().into_owned())
-    }))
+    })
+    .await;
+    map_api_result(super::map_spawn_result(
+        result,
+        "Working-copy storage task failed",
+    ))
 }
 
 #[tauri::command]
@@ -560,22 +637,28 @@ async fn create_cloud_file_impl(
     let guard = super::register_cloud_cancel(&cancel, &progress_event)?;
     let token = guard.as_ref().map(|guard| guard.token());
     let result = tauri::async_runtime::spawn_blocking(move || {
-        super::limits::with_cloud_remote_permits(vec![path.remote().to_owned()], || {
-            let stage = TempDirGuard::new(operation_dir("new-file")?);
-            let local = stage.path().join("empty");
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&local)
-                .map_err(io_error)?;
-            private_permissions(&local, false)?;
-            file.sync_all().map_err(io_error)?;
-            let provider = super::configured_rclone_provider().map_err(CloudCommandError::from)?;
-            let result = provider.upload_new_file(&local, &path, token.as_deref());
-            super::invalidate_cloud_write_paths(std::slice::from_ref(&path));
-            result?;
-            Ok(path.to_string())
-        })
+        let _mutation = crate::tasks::mutations::begin("Creating file");
+        super::limits::with_cancellable_cloud_permits(
+            vec![path.remote().to_owned()],
+            token.as_deref(),
+            || {
+                let stage = TempDirGuard::new(operation_dir("new-file")?);
+                let local = stage.path().join("empty");
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&local)
+                    .map_err(io_error)?;
+                private_permissions(&local, false)?;
+                file.sync_all().map_err(io_error)?;
+                let provider =
+                    super::configured_rclone_provider().map_err(CloudCommandError::from)?;
+                let result = provider.upload_new_file(&local, &path, token.as_deref());
+                super::invalidate_cloud_write_paths(std::slice::from_ref(&path));
+                result?;
+                Ok(path.to_string())
+            },
+        )
     })
     .await;
     super::map_spawn_result(result, "Cloud new-file task failed")

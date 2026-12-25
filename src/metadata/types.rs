@@ -1,6 +1,6 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtraMetadataField {
     pub key: String,
     pub label: String,
@@ -17,7 +17,7 @@ impl ExtraMetadataField {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtraMetadataSection {
     pub id: String,
     pub title: String,

@@ -133,6 +133,7 @@ fn authorize(roots: &[String], command: &str, body: &Value) -> Result<Vec<String
     let private_settings = matches!(
         command,
         "about_info"
+            | "confirm_close"
             | "get_window_control_policy"
             | "load_shortcuts"
             | "cancel_task"

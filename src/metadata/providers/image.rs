@@ -1,8 +1,12 @@
 use crate::metadata::types::{ExtraMetadataField, ExtraMetadataSection};
-use image::{ColorType, ImageDecoder, ImageReader};
+use crate::render_helper::Job;
+use image::{ColorType, ImageDecoder, ImageFormat, ImageReader};
 use resvg::usvg::Tree;
-use std::io::BufReader;
+use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
+
+/// The JPEG decoder loads its whole input. The headers are at the start of the file.
+const JPEG_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn collect(path: &Path) -> Vec<ExtraMetadataSection> {
     let ext = path
@@ -11,7 +15,7 @@ pub fn collect(path: &Path) -> Vec<ExtraMetadataSection> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     if ext == "svg" {
-        return collect_svg(path);
+        return super::read_in_helper(Job::SvgMetadata(path.into()));
     }
     collect_raster(path)
 }
@@ -20,11 +24,35 @@ fn collect_raster(path: &Path) -> Vec<ExtraMetadataSection> {
     let Ok(file) = crate::fs_utils::open_regular_file_nofollow(path) else {
         return Vec::new();
     };
-    let Ok(reader) = ImageReader::new(BufReader::new(file)).with_guessed_format() else {
+    let mut reader = ImageReader::new(BufReader::new(file));
+    // Some formats, such as TGA, have no signature and are only known by their extension.
+    if let Ok(format) = ImageFormat::from_path(path) {
+        reader.set_format(format);
+    }
+    let Ok(reader) = reader.with_guessed_format() else {
         return Vec::new();
     };
     let format = reader.format();
-    let Ok(mut decoder) = reader.into_decoder() else {
+    let decoder: Option<Box<dyn ImageDecoder>> = if format == Some(ImageFormat::Jpeg) {
+        let mut headers = Vec::new();
+        let read = reader
+            .into_inner()
+            .take(JPEG_HEADER_BYTES)
+            .read_to_end(&mut headers);
+        read.ok()
+            .and_then(|_| {
+                ImageReader::with_format(Cursor::new(headers), ImageFormat::Jpeg)
+                    .into_decoder()
+                    .ok()
+            })
+            .map(|decoder| Box::new(decoder) as _)
+    } else {
+        reader
+            .into_decoder()
+            .ok()
+            .map(|decoder| Box::new(decoder) as _)
+    };
+    let Some(mut decoder) = decoder else {
         return Vec::new();
     };
 
@@ -69,12 +97,13 @@ fn collect_raster(path: &Path) -> Vec<ExtraMetadataSection> {
     vec![ExtraMetadataSection::new("image", "Image").with_fields(fields)]
 }
 
-fn collect_svg(path: &Path) -> Vec<ExtraMetadataSection> {
+/// Runs in the helper process.
+pub(crate) fn read_svg(path: &Path) -> Vec<ExtraMetadataSection> {
     let Ok(data) = crate::svg_options::read_svg_bytes(path, crate::svg_options::MAX_SVG_BYTES)
     else {
         return Vec::new();
     };
-    let options = crate::svg_options::usvg_options_for_path(path);
+    let options = crate::svg_options::usvg_options_for_data(&data);
     let Ok(tree) = Tree::from_data(&data, &options) else {
         return Vec::new();
     };

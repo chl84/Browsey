@@ -67,10 +67,7 @@ fn real_onedrive_post_preflight_destination_acceptance() -> Result<(), Box<dyn s
     // Exercise the production progress/RC payload against the same competing
     // object too. Its per-call protection must not disappear when progress is on.
     let rc = crate::commands::cloud::rclone_rc::RcloneRcClient::with_binary(real.as_os_str());
-    let before = rc.core_stats(Some("owned-race-acceptance"), true)?["transfers"]
-        .as_u64()
-        .ok_or("Missing RC transfer baseline")?;
-    rc.operations_copyfile_from_local_with_progress(
+    let report = rc.operations_copyfile_from_local_with_progress(
         crate::commands::cloud::rclone_rc::RcCopyFileFromLocalProgressSpec {
             src_dir: scope.local.to_str().ok_or("Non-UTF8 test directory")?,
             src_remote: "source.txt",
@@ -82,8 +79,7 @@ fn real_onedrive_post_preflight_destination_acceptance() -> Result<(), Box<dyn s
         },
         |_| {},
     )?;
-    let stats = rc.core_stats(Some("owned-race-acceptance"), true)?;
-    let error = crate::commands::cloud::providers::rclone::verify_new_rc_transfer(before, &stats)
+    let error = crate::commands::cloud::providers::rclone::verify_new_rc_transfer(&report)
         .expect_err("RC skip must not be reported as a successful upload");
     assert_eq!(error.code_str(), "task_failed");
     let returned = scope.local.join("after-rc.txt");

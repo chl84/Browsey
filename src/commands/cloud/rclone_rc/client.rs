@@ -16,8 +16,11 @@ use tracing::{debug, warn};
 const RC_SOCKET_IO_POLL_SLICE: Duration = Duration::from_millis(150);
 
 impl RcloneRcClient {
+    /// Stops the daemon that failed. Another one may have replaced it since, and
+    /// may be running somebody else's transfer.
     pub(super) fn recycle_daemon_after_error(
         &self,
+        socket_path: &Path,
         method: RcloneRcMethod,
         error: &RcloneCliError,
     ) {
@@ -25,7 +28,10 @@ impl RcloneRcClient {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(mut daemon) = state.daemon.take() {
+        let failed = state
+            .daemon
+            .take_if(|daemon| daemon.socket_path == socket_path);
+        if let Some(mut daemon) = failed {
             let socket = daemon.socket_path.display().to_string();
             let _ = kill_daemon(&mut daemon);
             warn!(
@@ -327,7 +333,7 @@ pub(super) fn uncertain_write_response(
     method: RcloneRcMethod,
     error: RcloneCliError,
 ) -> RcloneCliError {
-    if super::method_is_retry_safe(method)
+    if !super::method_writes(method)
         || matches!(
             &error,
             RcloneCliError::Shutdown { .. } | RcloneCliError::WriteStateUnknown { .. }

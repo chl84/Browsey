@@ -5,7 +5,7 @@ import {
   storeThemeMode,
 } from '../services/settings.service'
 import type { SystemTheme, ThemeMode } from './types'
-import { applyIconPalette } from './iconPalette'
+import { applyIconPalette, composite, readable } from './iconPalette'
 
 const POLL_INTERVAL_MS = 2_000
 
@@ -146,7 +146,11 @@ const setPalette = (theme: SystemTheme) => {
   set('--tooltip-bg', theme.background)
   set('--tooltip-fg', theme.foreground)
   set('--tooltip-border', theme.muted)
-  set('--focus-ring-color', colorWithAlpha(theme.accent, 0.58))
+  // A palette can have an accent close to its backgrounds, and focus must be seen on all of them.
+  set('--focus-ring-color', readable(theme.accent, [
+    theme.darkerBackground, theme.darkBackground, theme.background, theme.lighterBackground,
+    composite(selectionFill, theme.darkerBackground),
+  ]))
   root.dataset.systemTheme = theme.name
 }
 

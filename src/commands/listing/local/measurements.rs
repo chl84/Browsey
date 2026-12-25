@@ -38,14 +38,14 @@ fn metadata_scans_coalesce_per_directory_and_release_after_completion() {
     let fixture = Fixture::new("metadata-refresh-lock");
     let first = fixture.entries(1, false);
     let second = first.join("another-directory");
-    let guard = MetadataRefreshGuard::acquire(&first).unwrap();
-    assert!(MetadataRefreshGuard::acquire(&first).is_none());
-    let independent = MetadataRefreshGuard::acquire(&second).unwrap();
+    let guard = ReaderSlot::acquire(&first).unwrap();
+    assert!(ReaderSlot::acquire(&first).is_none());
+    let independent = ReaderSlot::acquire(&second).unwrap();
     drop(guard);
-    assert!(MetadataRefreshGuard::acquire(&first).is_some());
-    assert!(MetadataRefreshGuard::acquire(&second).is_none());
+    assert!(ReaderSlot::acquire(&first).is_some());
+    assert!(ReaderSlot::acquire(&second).is_none());
     drop(independent);
-    assert!(MetadataRefreshGuard::acquire(&second).is_some());
+    assert!(ReaderSlot::acquire(&second).is_some());
 }
 
 #[test]
@@ -103,20 +103,99 @@ fn large_directory_workloads() {
 }
 
 #[test]
-fn directory_rejects_unsupported_filename_encoding_without_lossy_aliases() {
+fn one_unrepresentable_name_does_not_hide_the_rest_of_the_folder() {
     use std::os::unix::ffi::OsStrExt;
     let fixture = Fixture::new("invalid-filename");
-    let root = fixture.entries(1, false);
+    let root = fixture.entries(3, false);
     let raw = root.join(std::ffi::OsStr::from_bytes(b"invalid-\xff"));
     fs::write(&raw, b"invalid-name bytes").unwrap();
-    fs::write(root.join("invalid-\u{fffd}"), b"different valid filename").unwrap();
-    let error = collect_directory(&root, &HashSet::new(), None)
+    // The name a lossy conversion would produce belongs to another file.
+    let alias = root.join("invalid-\u{fffd}");
+    fs::write(&alias, b"different valid filename").unwrap();
+
+    let (listing, _) =
+        collect_directory(&root, &HashSet::new(), None).expect("readable names stay listed");
+    assert_eq!(listing.entries.len(), 4);
+    let aliases: Vec<_> = listing
+        .entries
+        .iter()
+        .filter(|entry| entry.path.contains('\u{fffd}'))
+        .collect();
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases[0].size, Some(24));
+    let payload = serde_json::to_value(&listing).unwrap();
+    assert_eq!(payload["unrepresentableNames"], 1);
+    assert_eq!(fs::read(&raw).unwrap(), b"invalid-name bytes");
+
+    fs::remove_file(raw).unwrap();
+    let (listing, _) = collect_directory(&root, &HashSet::new(), None).unwrap();
+    let payload = serde_json::to_value(&listing).unwrap();
+    assert!(payload.get("unrepresentableNames").is_none());
+}
+
+#[test]
+fn a_folder_with_an_unrepresentable_path_is_refused_instead_of_looking_empty() {
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = Fixture::new("invalid-folder");
+    let folder = fixture
+        .entries(1, false)
+        .join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("readable.txt"), b"x").unwrap();
+    let error = collect_directory(&folder, &HashSet::new(), None)
         .err()
-        .expect("No lossy listing");
-    assert!(error.to_string().contains("filename is not valid UTF-8"));
-    assert_eq!(fs::read(raw).unwrap(), b"invalid-name bytes");
+        .expect("no lossy folder path");
+    assert!(error.to_string().contains("not valid UTF-8"));
+}
+
+#[test]
+fn a_link_row_is_built_without_touching_its_target() {
+    let fixture = Fixture::new("link-target");
+    let link = fixture.entries(1, false).join("offline-share");
+    std::os::unix::fs::symlink("/nonexistent/offline-share", &link).unwrap();
+    let meta = fs::symlink_metadata(&link).unwrap();
+    assert!(!build_entry(&link, &meta, true, false).read_denied);
+}
+
+#[test]
+fn a_file_removed_while_the_folder_is_read_leaves_no_row() {
+    let fixture = Fixture::new("vanishing-file");
+    let root = fixture.entries(2, false);
+    // The check runs after the name was read and before the details are.
+    let (listing, pending) = collect_directory_with(&root, &HashSet::new(), None, |path| {
+        if path.ends_with("item-000001-ordinary.txt") {
+            fs::remove_file(path).unwrap();
+        }
+        false
+    })
+    .unwrap();
+    let names: Vec<_> = listing.entries.iter().map(|entry| &entry.name).collect();
+    assert_eq!(names, ["item-000000-needle.txt"]);
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn a_mount_that_may_block_is_listed_before_it_answers() {
+    let fixture = Fixture::new("slow-mount");
+    let root = fixture.entries(1, false);
+    let mount_point = root.join("nas");
+    fs::create_dir(&mount_point).unwrap();
+    fs::write(mount_point.join("remote.txt"), b"x").unwrap();
+    let (listing, pending) =
+        collect_directory_with(&root, &HashSet::new(), None, |path| path == mount_point).unwrap();
+
+    let row = listing
+        .entries
+        .iter()
+        .find(|entry| entry.name == "nas")
+        .unwrap();
+    assert_eq!((row.kind.as_str(), row.network), ("dir", true));
+    assert_eq!((row.items, row.modified.as_ref()), (None, None));
+    assert_eq!(pending, [(mount_point.clone(), false)]);
     assert_eq!(
-        fs::read(root.join("invalid-\u{fffd}")).unwrap(),
-        b"different valid filename"
+        listing.pending_metadata_paths,
+        [mount_point.to_str().unwrap()]
     );
+    let file = listing.entries.iter().find(|entry| entry.kind == "file");
+    assert_eq!(file.unwrap().size, Some(8));
 }

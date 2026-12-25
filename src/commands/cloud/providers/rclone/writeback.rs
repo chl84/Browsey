@@ -11,8 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     io::{self, Read},
-    sync::{Arc, OnceLock},
-    time::Duration,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex, OnceLock, PoisonError,
+    },
+    time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -28,6 +31,11 @@ pub(crate) struct CloudWriteVersion {
 
 static HTTP: OnceLock<Result<Client, String>> = OnceLock::new();
 static DOWNLOAD_HTTP: OnceLock<Result<Client, String>> = OnceLock::new();
+static UPLOAD_HTTP: OnceLock<Result<Client, String>> = OnceLock::new();
+/// How long a save may stand still: no byte accepted by the connection, or no answer
+/// after the last one. It is no limit for the save as a whole.
+const UPLOAD_STALL_LIMIT: Duration = Duration::from_secs(300);
+const UPLOAD_WATCH_SLICE: Duration = Duration::from_millis(100);
 #[cfg(test)]
 thread_local! { pub(super) static API_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
 
@@ -41,7 +49,7 @@ fn conflict() -> CloudCommandError {
     fail(CloudCommandErrorCode::Conflict, "The cloud file changed, moved or was deleted. Automatic saving stopped; your local edits are kept. Review both versions or save as a new file.")
 }
 fn cancelled(cancel: Option<&AtomicBool>) -> CloudCommandResult<()> {
-    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         Err(fail(
             CloudCommandErrorCode::Cancelled,
             "Cloud saving stopped; local edits are kept",
@@ -68,17 +76,32 @@ fn download_http() -> CloudCommandResult<&'static Client> {
             Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(600))
+                // Applies to each read, not to the whole download. Cancel is
+                // noticed between reads, so a silent server must not hold it up.
+                .timeout(Duration::from_secs(60))
                 .build()
                 .map_err(|_| "Cannot initialize cloud download client".into())
         })
         .as_ref()
         .map_err(|s| fail(CloudCommandErrorCode::TaskFailed, s))
 }
-fn evict_drive_auth_on_unauthorized(
+fn upload_http() -> CloudCommandResult<&'static Client> {
+    UPLOAD_HTTP
+        .get_or_init(|| {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(None::<Duration>)
+                .build()
+                .map_err(|_| "Cannot initialize cloud saving client".into())
+        })
+        .as_ref()
+        .map_err(|s| fail(CloudCommandErrorCode::TaskFailed, s))
+}
+fn evict_drive_auth_on_unauthorized<T>(
     kind: CloudProviderKind,
-    result: CloudCommandResult<Response>,
-) -> CloudCommandResult<Response> {
+    result: CloudCommandResult<T>,
+) -> CloudCommandResult<T> {
     if kind == CloudProviderKind::Gdrive
         && result
             .as_ref()
@@ -89,15 +112,102 @@ fn evict_drive_auth_on_unauthorized(
     }
     result
 }
+fn unconfirmed(code: CloudCommandErrorCode) -> CloudCommandError {
+    fail(code, "Cloud saving could not be confirmed. Your local edits are kept; check the connection and retry.")
+}
+fn unanswered(error: reqwest::Error, cancel: Option<&AtomicBool>) -> CloudCommandError {
+    unconfirmed(if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        CloudCommandErrorCode::Cancelled
+    } else if error.is_timeout() {
+        CloudCommandErrorCode::Timeout
+    } else {
+        CloudCommandErrorCode::NetworkError
+    })
+}
 fn response(request: RequestBuilder, cancel: Option<&AtomicBool>) -> CloudCommandResult<Response> {
     cancelled(cancel)?;
-    let response = request.send().map_err(|e| fail(if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) { CloudCommandErrorCode::Cancelled } else if e.is_timeout() { CloudCommandErrorCode::Timeout } else { CloudCommandErrorCode::NetworkError },
-        "Cloud saving could not be confirmed. Your local edits are kept; check the connection and retry."))?;
-    let status = response.status();
-    if status.is_success() {
+    let response = request.send().map_err(|error| unanswered(error, cancel))?;
+    if response.status().is_success() {
         return Ok(response);
     }
-    Err(http_status_error(status))
+    Err(refused_response(response))
+}
+fn refused_response(response: Response) -> CloudCommandError {
+    let status = response.status();
+    // Only a 403 needs its reason.
+    let body = if status == StatusCode::FORBIDDEN {
+        read_body(response).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    refusal(status, &body)
+}
+fn refusal(status: StatusCode, body: &[u8]) -> CloudCommandError {
+    if super::drive::is_rate_limit_refusal(status, body) {
+        return http_status_error(StatusCode::TOO_MANY_REQUESTS);
+    }
+    http_status_error(status)
+}
+
+/// An answer that has been read to its end.
+struct Answer {
+    status: StatusCode,
+    etag: Option<String>,
+    body: io::Result<Vec<u8>>,
+}
+
+/// Sends an upload on a thread of its own and watches it from this one. The blocking
+/// client only knows a deadline for the whole request, and cannot be interrupted while
+/// the connection accepts nothing.
+fn send_watched(
+    request: RequestBuilder,
+    activity: &UploadActivity,
+    stop: &AtomicBool,
+    stall_limit: Duration,
+) -> CloudCommandResult<Answer> {
+    cancelled(Some(stop))?;
+    // Ends a request that was given up on but is still open. Nothing that slow, below
+    // 1 KiB/s on average, is an upload in progress.
+    let request = request.timeout(stall_limit * 2 + Duration::from_secs(activity.total / 1024));
+    let (sender, result) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("cloud-save-upload".into())
+        .spawn(move || {
+            let _ = sender.send(request.send().map(|response| Answer {
+                status: response.status(),
+                etag: response_etag(&response),
+                body: read_body(response),
+            }));
+        })
+        .map_err(|_| {
+            fail(
+                CloudCommandErrorCode::TaskFailed,
+                "Cannot start cloud saving; your local edits are kept",
+            )
+        })?;
+    loop {
+        match result.recv_timeout(UPLOAD_WATCH_SLICE) {
+            Ok(Ok(answer)) if answer.status.is_success() => return Ok(answer),
+            Ok(Ok(answer)) => return Err(refusal(answer.status, &answer.body.unwrap_or_default())),
+            Ok(Err(error)) => return Err(unanswered(error, Some(stop))),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(unconfirmed(CloudCommandErrorCode::TaskFailed))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        // With every byte sent the provider may already have saved the file, so wait
+        // for its answer instead of leaving the outcome open.
+        if activity.sent.load(Ordering::Relaxed) < activity.total {
+            if let Err(error) = cancelled(Some(stop)) {
+                activity.give_up();
+                return Err(error);
+            }
+        }
+        if activity.idle() >= stall_limit {
+            activity.give_up();
+            return Err(unconfirmed(CloudCommandErrorCode::Timeout));
+        }
+    }
 }
 fn http_status_error(status: StatusCode) -> CloudCommandError {
     match status {
@@ -195,7 +305,7 @@ fn follow_download_redirects(
                 http_status = status.as_u16(),
                 "cloud download request failed"
             );
-            return Err(http_status_error(status));
+            return Err(refused_response(response));
         }
         if redirects == MAX_DOWNLOAD_REDIRECTS {
             return Err(download_redirect_error(
@@ -220,18 +330,28 @@ fn follow_download_redirects(
         response = fetch(download_http()?.get(next))?;
     }
 }
-fn json(response: Response) -> CloudCommandResult<Value> {
+const MAX_ANSWER: u64 = 1024 * 1024;
+
+fn read_body(response: Response) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
+    response.take(MAX_ANSWER + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+fn response_etag(response: &Response) -> Option<String> {
     response
-        .take(1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| {
-            fail(
-                CloudCommandErrorCode::NetworkError,
-                "Cloud response was interrupted; local edits are kept",
-            )
-        })?;
-    if bytes.len() > 1024 * 1024 {
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+fn json(body: io::Result<Vec<u8>>) -> CloudCommandResult<Value> {
+    let bytes = body.map_err(|_| {
+        fail(
+            CloudCommandErrorCode::NetworkError,
+            "Cloud response was interrupted; local edits are kept",
+        )
+    })?;
+    if bytes.len() as u64 > MAX_ANSWER {
         return Err(unsupported());
     }
     serde_json::from_slice(&bytes).map_err(|_| {
@@ -542,12 +662,7 @@ impl RcloneCloudProvider {
         ));
         let result = evict_drive_auth_on_unauthorized(kind, response(request, cancel))?;
         let (tag, mime, identity) = if kind == CloudProviderKind::Nextcloud {
-            let tag = result
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(unsupported)?
-                .to_owned();
+            let tag = response_etag(&result).ok_or_else(unsupported)?;
             let identity = result
                 .headers()
                 .get("oc-fileid")
@@ -556,7 +671,7 @@ impl RcloneCloudProvider {
                 .unwrap_or(id);
             (tag, "application/octet-stream".into(), identity)
         } else {
-            let data = json(result)?;
+            let data = json(read_body(result))?;
             if kind == CloudProviderKind::Gdrive {
                 let mime = string(&data, "mimeType")?;
                 if mime.starts_with("application/vnd.google-apps.") {
@@ -658,7 +773,7 @@ impl RcloneCloudProvider {
         let mut buffer = [0u8; 64 * 1024];
         let total = download.content_length().unwrap_or(0);
         let mut received = 0;
-        let mut tick = std::time::Instant::now();
+        let mut tick = Instant::now();
         loop {
             cancelled(cancel)?;
             let count = download.read(&mut buffer).map_err(|_| {
@@ -673,7 +788,7 @@ impl RcloneCloudProvider {
             received += count as u64;
             if tick.elapsed() >= Duration::from_millis(200) || received == total {
                 progress(received, total);
-                tick = std::time::Instant::now();
+                tick = Instant::now();
             }
             std::io::Write::write_all(&mut file, &buffer[..count])
                 .map_err(crate::commands::cloud::workspace::io_error)?;
@@ -721,38 +836,34 @@ impl RcloneCloudProvider {
                 ("fields", "id,etag,mimeType"),
             ]);
         }
+        let activity = Arc::new(UploadActivity::new(size));
         let body = Body::sized(
             UploadReader {
                 file,
                 stop: stop.clone(),
-                sent: 0,
-                total: size,
+                activity: activity.clone(),
                 progress,
             },
             size,
         );
         let request = credentials
-            .apply(http()?.put(url))
-            .timeout(Duration::from_secs(300))
+            .apply(upload_http()?.put(url))
             .header(reqwest::header::IF_MATCH, &expected.etag)
             .header(reqwest::header::CONTENT_TYPE, &expected.mime_type)
             .body(body);
-        let result =
-            evict_drive_auth_on_unauthorized(current.provider, response(request, Some(&stop)))?;
+        let result = evict_drive_auth_on_unauthorized(
+            current.provider,
+            send_watched(request, &activity, &stop, UPLOAD_STALL_LIMIT),
+        )?;
         let next = if current.provider == CloudProviderKind::Nextcloud {
-            let next = result
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
             let mut version = current;
             // Do not infer a successful revision from a separate GET after PUT:
             // another writer may have already changed it. The workspace journal
             // verifies bytes when a provider omits its committed validator.
-            version.etag = next.map(etag).transpose()?.unwrap_or_default();
+            version.etag = result.etag.map(etag).transpose()?.unwrap_or_default();
             version
         } else {
-            let value = json(result)?;
+            let value = json(result.body)?;
             let expected_id = if current.provider == CloudProviderKind::Onedrive {
                 current.object_id.split('#').next_back().unwrap_or("")
             } else {
@@ -775,24 +886,57 @@ impl RcloneCloudProvider {
         Ok(next)
     }
 }
+struct UploadActivity {
+    total: u64,
+    sent: AtomicU64,
+    last_progress: Mutex<Instant>,
+    given_up: AtomicBool,
+}
+impl UploadActivity {
+    fn new(total: u64) -> Self {
+        Self {
+            total,
+            sent: AtomicU64::new(0),
+            last_progress: Mutex::new(Instant::now()),
+            given_up: AtomicBool::new(false),
+        }
+    }
+    /// The client reads on only when the connection has taken what it read before.
+    fn record(&self, bytes: u64) -> u64 {
+        *self
+            .last_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        self.sent.fetch_add(bytes, Ordering::Relaxed) + bytes
+    }
+    fn idle(&self) -> Duration {
+        self.last_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed()
+    }
+    /// Breaks off the request at its next read, so that it cannot complete later.
+    fn give_up(&self) {
+        self.given_up.store(true, Ordering::Relaxed);
+    }
+}
 struct UploadReader {
     file: std::fs::File,
     stop: Arc<AtomicBool>,
-    sent: u64,
-    total: u64,
+    activity: Arc<UploadActivity>,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
 }
 impl Read for UploadReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.stop.load(Ordering::Relaxed) || self.activity.given_up.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Cloud saving cancelled",
             ));
         }
         let n = self.file.read(buf)?;
-        self.sent += n as u64;
-        (self.progress)(self.sent, self.total);
+        let sent = self.activity.record(n as u64);
+        (self.progress)(sent, self.activity.total);
         Ok(n)
     }
 }

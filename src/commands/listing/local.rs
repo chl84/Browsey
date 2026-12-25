@@ -2,56 +2,19 @@ use super::{DirListing, ListingError, ListingErrorCode, ListingResult, META_CACH
 use crate::{
     db,
     entry::{
-        build_entry, get_cached_meta, is_network_location, normalize_key_for_db, store_cached_meta,
-        FsEntry,
+        build_entry, build_stub_entry, build_unopened_entry, get_cached_meta, is_network_location,
+        normalize_key_for_db,
+        slow_mounts::{ReaderSlot, SlowMounts},
+        store_cached_meta, FsEntry,
     },
     fs_utils::{debug_log, sanitize_path_follow},
-    icons::icon_ids::{FILE, GENERIC_FOLDER, SHORTCUT},
     sorting::{sort_entries, SortSpec},
 };
 use std::collections::HashSet;
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
 };
-
-static ACTIVE_METADATA_REFRESHES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-
-struct MetadataRefreshGuard(PathBuf);
-
-impl MetadataRefreshGuard {
-    fn acquire(directory: &Path) -> Option<Self> {
-        let mut active = ACTIVE_METADATA_REFRESHES
-            .get_or_init(Default::default)
-            .lock()
-            .ok()?;
-        active
-            .insert(directory.to_path_buf())
-            .then(|| Self(directory.to_path_buf()))
-    }
-}
-
-impl Drop for MetadataRefreshGuard {
-    fn drop(&mut self) {
-        if let Some(active) = ACTIVE_METADATA_REFRESHES.get() {
-            if let Ok(mut active) = active.lock() {
-                active.remove(&self.0);
-            }
-        }
-    }
-}
-
-fn map_db_error(error: crate::db::DbError) -> ListingError {
-    let code = match error.code() {
-        crate::db::DbErrorCode::PermissionDenied => ListingErrorCode::PermissionDenied,
-        crate::db::DbErrorCode::NotFound | crate::db::DbErrorCode::DataDirUnavailable => {
-            ListingErrorCode::NotFound
-        }
-        _ => ListingErrorCode::UnknownError,
-    };
-    ListingError::new(code, error.to_string())
-}
 
 fn display_path_unix(path: &Path) -> String {
     path.to_string_lossy().into_owned()
@@ -120,82 +83,25 @@ fn read_dir_resilient(target: &Path) -> Result<fs::ReadDir, std::io::Error> {
     fs::read_dir(target)
 }
 
-fn stub_entry_with(
-    path: &Path,
-    file_type: Option<fs::FileType>,
-    starred: bool,
-    network: bool,
-) -> FsEntry {
-    let is_link = file_type
-        .as_ref()
-        .map(|ft| ft.is_symlink())
-        .unwrap_or(false);
+fn stub_entry(path: &Path, file_type: Option<fs::FileType>, starred: bool) -> FsEntry {
     // An unknown file type must not turn every camera image into a temporary
     // folder: resolving it would reshuffle the folders-first grid repeatedly.
-    let is_dir = file_type.as_ref().map(|ft| ft.is_dir()).unwrap_or(false);
-    let kind = if is_link {
-        "link"
-    } else if is_dir {
-        "dir"
-    } else {
-        "file"
-    }
-    .to_string();
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_string());
-    let icon_id = if is_link {
-        SHORTCUT
-    } else if is_dir {
-        GENERIC_FOLDER
-    } else {
-        FILE
+    let kind = match file_type {
+        Some(file_type) if file_type.is_symlink() => "link",
+        Some(file_type) if file_type.is_dir() => "dir",
+        _ => "file",
     };
-
-    FsEntry {
-        name,
-        path: path.to_string_lossy().into_owned(),
-        kind,
-        ext,
-        size: None,
-        items: None,
-        modified: None,
-        original_path: None,
-        trash_id: None,
-        icon_id,
-        starred,
-        hidden: path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with('.'))
-            .unwrap_or(false),
-        network,
-        read_only: false,
-        read_denied: false,
-        capabilities: None,
-    }
+    build_stub_entry(path, kind, starred)
 }
 
-fn stub_entry(path: &Path, file_type: Option<fs::FileType>, starred: bool) -> FsEntry {
-    stub_entry_with(path, file_type, starred, is_network_location(path))
-}
-
-fn spawn_meta_refresh(
-    app: tauri::AppHandle,
-    directory: &Path,
-    jobs: Vec<(PathBuf, Option<fs::FileType>, bool)>,
-) {
+/// Reads the details of `jobs` in the background; the view fills them in as they arrive.
+fn spawn_meta_refresh(app: tauri::AppHandle, place: &Path, jobs: PendingMetadata) {
     if jobs.is_empty() {
         return;
     }
     // GVFS polling may return long before this worker has finished. Share the
     // ongoing worker instead of starting another competing MTP metadata scan.
-    let Some(refresh_guard) = MetadataRefreshGuard::acquire(directory) else {
+    let Some(reader_slot) = ReaderSlot::acquire(place) else {
         return;
     };
     let Some(activity_guard) = crate::runtime_lifecycle::try_enter_background_job_from_app(&app)
@@ -203,10 +109,10 @@ fn spawn_meta_refresh(
         return;
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let _refresh_guard = refresh_guard;
+        let _reader_slot = reader_slot;
         let _activity_guard = activity_guard;
         let mut batch: Vec<FsEntry> = Vec::with_capacity(128);
-        for (idx, (path, _file_type, starred)) in jobs.into_iter().enumerate() {
+        for (idx, (path, starred)) in jobs.into_iter().enumerate() {
             if crate::runtime_lifecycle::is_shutting_down(&app) {
                 break;
             }
@@ -223,7 +129,9 @@ fn spawn_meta_refresh(
             };
             let is_link = meta.file_type().is_symlink();
             store_cached_meta(&path, &meta, is_link);
-            batch.push(build_entry(&path, &meta, is_link, starred));
+            let mut entry = build_unopened_entry(&path, &meta, is_link, starred);
+            entry.network = true;
+            batch.push(entry);
             if batch.len() >= 128 {
                 crate::runtime_lifecycle::emit_if_running(&app, "entry-meta-batch", &batch);
                 batch.clear();
@@ -252,15 +160,25 @@ pub(super) fn list_dir_sync(
         target.display()
     ));
 
-    let star_conn = db::open().map_err(map_db_error)?;
-    let star_set: HashSet<String> = db::starred_set(&star_conn).map_err(map_db_error)?;
-
-    let (listing, pending_meta) = collect_directory(&target, &star_set, sort)?;
-    spawn_meta_refresh(app, &target, pending_meta);
+    let (listing, pending_meta) = collect_directory(&target, &db::stars_or_none(), sort)?;
+    if is_network_location(&target) {
+        spawn_meta_refresh(app, &target, pending_meta);
+    } else {
+        // Each of these is a mount of its own. One that does not answer must
+        // not hold up the details of the others.
+        for (mount_point, starred) in pending_meta {
+            spawn_meta_refresh(
+                app.clone(),
+                &mount_point.clone(),
+                vec![(mount_point, starred)],
+            );
+        }
+    }
     Ok(listing)
 }
 
-type PendingMetadata = Vec<(PathBuf, Option<fs::FileType>, bool)>;
+/// Listed paths, with their star, whose details still have to be read.
+type PendingMetadata = Vec<(PathBuf, bool)>;
 
 // Keep the production traversal measurable without opening a database or GUI.
 fn collect_directory(
@@ -268,21 +186,31 @@ fn collect_directory(
     star_set: &HashSet<String>,
     sort: Option<SortSpec>,
 ) -> ListingResult<(DirListing, PendingMetadata)> {
-    collect_directory_with(target, star_set, sort, is_network_location)
+    let slow_mounts = SlowMounts::read().inside(target);
+    collect_directory_with(target, star_set, sort, |path| {
+        is_network_location(path) || slow_mounts.iter().any(|mount| mount == path)
+    })
 }
 
 fn collect_directory_with<F>(
     target: &Path,
     star_set: &HashSet<String>,
     sort: Option<SortSpec>,
-    is_network: F,
+    may_block: F,
 ) -> ListingResult<(DirListing, PendingMetadata)>
 where
     F: Fn(&Path) -> bool,
 {
+    if target.to_str().is_none() {
+        return Err(ListingError::new(
+            ListingErrorCode::UnsupportedFilenameEncoding,
+            "This folder cannot be opened because its path is not valid UTF-8. Rename the folder with another program first.",
+        ));
+    }
     let mut entries = Vec::new();
     let mut pending_meta = Vec::new();
     let mut pending_seen: HashSet<PathBuf> = HashSet::new();
+    let mut unrepresentable_names = 0;
     let read_dir = read_dir_resilient(target).map_err(|e| {
         tracing::warn!(error = %e, path = %target.to_string_lossy(), "read_dir failed");
         debug_log(&format!(
@@ -311,15 +239,13 @@ where
         };
         let path = entry.path();
         if path.to_str().is_none() {
-            return Err(ListingError::new(
-                ListingErrorCode::UnsupportedFilenameEncoding,
-                "A filename is not valid UTF-8; Browsey cannot represent it safely",
-            ));
+            // An approximated name could address another file.
+            unrepresentable_names += 1;
+            continue;
         }
         let key = normalize_key_for_db(&path);
         let starred = star_set.contains(&key);
-        let file_type = entry.file_type().ok();
-        if is_network(&path) {
+        if may_block(&path) {
             if let Some(cached) = get_cached_meta(&path, META_CACHE_TTL) {
                 entries.push(crate::commands::fs::entry_from_cached(
                     &path, &cached, starred,
@@ -327,13 +253,23 @@ where
                 continue;
             }
             if pending_seen.insert(path.clone()) {
-                pending_meta.push((path.clone(), file_type, starred));
+                pending_meta.push((path.clone(), starred));
             }
-            entries.push(stub_entry_with(&path, file_type, starred, true));
+            let mut stub = if is_network_location(target) {
+                stub_entry(&path, entry.file_type().ok(), starred)
+            } else {
+                // A mount point is a folder; the type could have to come from its server.
+                build_stub_entry(&path, "dir", starred)
+            };
+            stub.network = true;
+            entries.push(stub);
             continue;
         }
+        let file_type = entry.file_type().ok();
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
+            // Removed since the folder was read.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 let raw = e.raw_os_error();
                 let perm = e.kind() == io::ErrorKind::PermissionDenied
@@ -376,8 +312,9 @@ where
             entries,
             pending_metadata_paths: pending_meta
                 .iter()
-                .map(|(path, _, _)| path.to_string_lossy().into_owned())
+                .map(|(path, _)| path.to_string_lossy().into_owned())
                 .collect(),
+            unrepresentable_names,
         },
         pending_meta,
     ))

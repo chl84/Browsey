@@ -1,5 +1,5 @@
 import type { Entry, Listing } from '../model/types'
-import { withNameLower } from './helpers'
+import { comparableName, withNameLower } from './helpers'
 
 const sameFields = (a: object, b: object) => {
   const left = a as Record<string, unknown>
@@ -30,7 +30,7 @@ export const reconcileDirectorySnapshot = (
     const next = early
       ? { ...entry, ...early, metadataPending: false }
       : pending.has(entry.path)
-        ? { ...(old ?? entry), name: entry.name, nameLower: entry.name.toLowerCase(), starred: entry.starred, metadataPending: true }
+        ? { ...(old ?? entry), name: entry.name, nameLower: comparableName(entry.name), starred: entry.starred, metadataPending: true }
         : { ...entry, metadataPending: false }
     incoming.set(entry.path, reuseEntry(old, withNameLower(next)))
   }

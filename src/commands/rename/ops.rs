@@ -20,9 +20,7 @@ fn build_rename_target(from: &Path, new_name: &str) -> RenameResult<PathBuf> {
         return Err(RenameError::invalid_input("New name cannot be empty"));
     }
     if !crate::fs_utils::is_single_normal_filename(new_name) {
-        return Err(RenameError::invalid_input(
-            "New name must be a single filename without path separators or relative segments",
-        ));
+        return Err(RenameError::invalid_input(crate::fs_utils::NAME_RULE));
     }
     let parent = from
         .parent()

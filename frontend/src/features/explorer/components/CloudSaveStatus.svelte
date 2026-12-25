@@ -5,6 +5,7 @@
   import { cloudSaveSummary, mergeCloudSaveStatus } from '@/features/network'
   import { CloudWorkingCopies } from '@/features/settings'
   import ProgressBar from '@/shared/ui/ProgressBar.svelte'
+  import { visibleText } from '@/shared/ui/visibleText'
   import { progressPresentation } from '../hooks/progress'
   import type { ActivityApi } from '../hooks/createActivity'
   export let activityApi: ActivityApi | null = null
@@ -74,8 +75,8 @@
         {#each savingRows as row (row.id)}
           {@const progress = progressPresentation({ bytes: row.bytes, total: row.total })}
           <div class="save-progress">
-            <span>{row.name} · {row.total > 0 && row.bytes >= row.total ? 'Confirming save…' : row.status === 'pending' ? 'Preparing…' : 'Uploading…'}</span>
-            <ProgressBar percent={progress.percent} label={`Uploading ${row.name}`} width="140px" />
+            <span>{visibleText(row.name)} · {row.total > 0 && row.bytes >= row.total ? 'Confirming save…' : row.status === 'pending' ? 'Preparing…' : 'Uploading…'}</span>
+            <ProgressBar percent={progress.percent} label={`Uploading ${visibleText(row.name)}`} width="140px" />
             {#if progress.detail}<span>{progress.detail}</span>{/if}
             {#if progress.percent !== null}<span>{progress.percent}%</span>{/if}
           </div>

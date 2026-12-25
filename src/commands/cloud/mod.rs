@@ -9,7 +9,7 @@ pub use drag::{prepare_cloud_drag, release_cloud_drag, resolve_cloud_drag};
 mod error;
 mod events;
 mod limits;
-pub(crate) use limits::with_cloud_remote_permits;
+pub(crate) use limits::with_cloud_browse_permit;
 mod list;
 mod open;
 pub mod path;
@@ -32,9 +32,9 @@ mod workspace;
 mod write;
 pub use workspace::{
     cloud_working_copy_overview, cloud_working_copy_storage_path, cloud_writeback_statuses,
-    create_cloud_file, list_cloud_working_copies, remove_cloud_working_copies,
-    save_cloud_working_copy, set_cloud_working_copy_auto_save, upload_cloud_working_copy,
-    CloudWorkingCopy,
+    create_cloud_file, discard_cloud_working_copy, list_cloud_working_copies,
+    remove_cloud_working_copies, save_cloud_working_copy, set_cloud_working_copy_auto_save,
+    upload_cloud_working_copy, CloudWorkingCopy,
 };
 pub(crate) use workspace::{start_cloud_writeback, stop_cloud_writeback};
 
@@ -54,7 +54,7 @@ use std::cell::RefCell;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 use types::{
     CloudConflictInfo, CloudEntry, CloudEntryKind, CloudProviderKind, CloudRemote,
@@ -173,6 +173,16 @@ pub(crate) fn invalidate_cloud_write_paths(paths: &[CloudPath]) {
     cache::invalidate_cloud_dir_listing_cache_for_write_paths(paths);
 }
 
+/// Flags that make rclone move what it removes to the provider's trash, whatever the user's
+/// own rclone configuration says. A flag for another provider has no effect.
+pub(crate) fn rclone_trash_flags() -> impl Iterator<Item = &'static str> {
+    [CloudProviderKind::Onedrive, CloudProviderKind::Gdrive]
+        .into_iter()
+        .filter_map(policy::cloud_trash_policy_args)
+        .flatten()
+        .copied()
+}
+
 pub(crate) fn limits_for_staging(remotes: Vec<String>) -> limits::CloudRemotePermitGuard {
     limits::acquire_cloud_remote_permits(remotes)
 }
@@ -243,8 +253,9 @@ pub async fn list_cloud_remotes() -> ApiResult<Vec<CloudRemote>> {
 }
 
 #[tauri::command]
-pub fn cloud_rc_health() -> ApiResult<rclone_rc::RcloneRcHealth> {
-    map_api_result(Ok(rclone_rc::health_snapshot()))
+pub async fn cloud_rc_health() -> ApiResult<rclone_rc::RcloneRcHealth> {
+    let result = tauri::async_runtime::spawn_blocking(|| Ok(rclone_rc::health_snapshot())).await;
+    map_api_result(map_spawn_result(result, "Rclone health check failed"))
 }
 
 #[tauri::command]
@@ -375,17 +386,20 @@ async fn trash_cloud_entries_impl(
     let guard = register_cloud_cancel(&cancel, &progress_event)?;
     let token = guard.as_ref().map(|guard| guard.token());
     let result = tauri::async_runtime::spawn_blocking(move || {
-        limits::with_cloud_remote_permits(
+        let _mutation = crate::tasks::mutations::begin("Deleting files");
+        limits::with_cancellable_cloud_permits(
             paths.iter().map(|path| path.remote().to_owned()).collect(),
+            token.as_deref(),
             || {
                 let provider = configured_rclone_provider().map_err(CloudCommandError::from)?;
                 let total = paths.len() as u64;
                 progress::items(&app, progress_event.as_deref(), 0, total);
-                let result = paths.iter().enumerate().try_for_each(|(index, path)| {
-                    provider.trash_entry(path, token.as_deref())?;
-                    progress::items(&app, progress_event.as_deref(), index as u64 + 1, total);
-                    Ok(())
-                });
+                let result = trash_one_by_one(
+                    &paths,
+                    token.as_deref(),
+                    |path| provider.trash_entry(path, token.as_deref()),
+                    |done| progress::items(&app, progress_event.as_deref(), done, total),
+                );
                 // Also invalidate partial outcomes; never retry destructive commands automatically.
                 invalidate_cloud_write_paths(&paths);
                 result
@@ -394,6 +408,26 @@ async fn trash_cloud_entries_impl(
     })
     .await;
     map_spawn_result(result, "Cloud trash task failed")
+}
+
+fn trash_one_by_one(
+    paths: &[CloudPath],
+    cancel: Option<&AtomicBool>,
+    trash: impl Fn(&CloudPath) -> CloudCommandResult<()>,
+    report: impl Fn(u64),
+) -> CloudCommandResult<()> {
+    for (index, path) in paths.iter().enumerate() {
+        // rclone only learns of a cancel once it runs, and may trash the entry before it stops.
+        if cancel.is_some_and(|token| token.load(Ordering::Relaxed)) {
+            return Err(CloudCommandError::new(
+                CloudCommandErrorCode::Cancelled,
+                "Move to cloud trash cancelled",
+            ));
+        }
+        trash(path)?;
+        report(index as u64 + 1);
+    }
+    Ok(())
 }
 
 async fn delete_cloud_file_impl(
@@ -546,8 +580,12 @@ pub async fn open_cloud_entry(
 }
 
 #[tauri::command]
-pub fn clear_cloud_open_cache() -> ApiResult<open::CloudOpenCacheClearResult> {
-    map_api_result(open::clear_cloud_open_cache_impl())
+pub async fn clear_cloud_open_cache() -> ApiResult<open::CloudOpenCacheClearResult> {
+    let result = tauri::async_runtime::spawn_blocking(open::clear_cloud_open_cache_impl).await;
+    map_api_result(map_spawn_result(
+        result,
+        "Clearing the cloud file cache failed",
+    ))
 }
 
 #[tauri::command]
@@ -575,17 +613,25 @@ async fn prepare_cloud_working_copy_impl(
     let guard = register_cloud_cancel(&cancel, &progress_event)?;
     let token = guard.as_ref().map(|guard| guard.token());
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let mut copy = limits::with_cloud_remote_permits(vec![path.remote().to_owned()], || {
-            open::prepare_working_copy_unregistered(
-                &path,
-                &app,
-                progress_event.as_deref(),
-                token.as_deref(),
-            )
-        })?;
+        let _mutation = crate::tasks::mutations::begin("Downloading files");
+        let mut copy = limits::with_cancellable_cloud_permits(
+            vec![path.remote().to_owned()],
+            token.as_deref(),
+            || {
+                open::prepare_working_copy_unregistered(
+                    &path,
+                    &app,
+                    progress_event.as_deref(),
+                    token.as_deref(),
+                )
+            },
+        )?;
         // Register after releasing remote permits to prevent AB-BA deadlock with
         // the writeback monitor thread acquiring remote permits.
-        workspace::register_open_copy(&app, &mut copy)?;
+        if let Err(error) = workspace::register_open_copy(&app, &mut copy) {
+            workspace::remove_unopened(&app, &copy);
+            return Err(error);
+        }
         Ok(copy)
     })
     .await;
@@ -695,14 +741,19 @@ fn register_cloud_cancel(
 mod tests {
     use super::{
         list_cloud_remotes_impl, list_cloud_remotes_sync_best_effort, normalize_cloud_path,
-        normalize_cloud_path_impl, validate_cloud_root_impl, CloudCommandErrorCode,
+        normalize_cloud_path_impl, trash_one_by_one, validate_cloud_root_impl,
+        CloudCommandErrorCode, CloudPath,
     };
     use crate::commands::cloud::{
         set_cloud_enabled_override_for_tests, store_cloud_remote_discovery_cache_entry_for_tests,
         types::{CloudCapabilities, CloudProviderKind, CloudRemote},
     };
     use once_cell::sync::Lazy;
-    use std::sync::Mutex;
+    use std::cell::RefCell;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    };
 
     static TEST_ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -746,6 +797,34 @@ mod tests {
             err.to_string(),
             "Invalid cloud path: Path must start with rclone://"
         );
+    }
+
+    #[test]
+    fn a_cancel_between_two_entries_leaves_the_next_one_out_of_the_cloud_trash() {
+        let paths = ["one", "two", "three"]
+            .map(|name| CloudPath::parse(&format!("rclone://work/{name}")).unwrap());
+        let cancel = AtomicBool::new(false);
+        let trashed = RefCell::new(Vec::new());
+        let reported = RefCell::new(Vec::new());
+
+        let error = trash_one_by_one(
+            &paths,
+            Some(&cancel),
+            |path| {
+                trashed.borrow_mut().push(path.to_string());
+                cancel.store(trashed.borrow().len() == 2, Ordering::Relaxed);
+                Ok(())
+            },
+            |done| reported.borrow_mut().push(done),
+        )
+        .expect_err("a cancelled batch must not look finished");
+
+        assert_eq!(error.code(), CloudCommandErrorCode::Cancelled);
+        assert_eq!(
+            *trashed.borrow(),
+            ["rclone://work/one", "rclone://work/two"]
+        );
+        assert_eq!(*reported.borrow(), [1, 2]);
     }
 
     #[test]

@@ -16,9 +16,10 @@
   <div class="group-divider" aria-hidden="true"></div>
   <div class="group-heading">Appearance</div><div class="group-spacer"></div>
   {#if showThemeModeRow}
-    <div class="form-label">Style</div>
+    <div class="form-label" id="settings-style">Style</div>
     <div class="form-control">
       <ComboBox
+        ariaLabelledby="settings-style"
         value={settings.themeMode}
         on:change={(e) => {
           const next = e.detail as Settings['themeMode']
@@ -37,9 +38,10 @@
     </div>
   {/if}
   {#if showDensityRow}
-    <div class="form-label">Density</div>
+    <div class="form-label" id="settings-density">Density</div>
     <div class="form-control">
       <ComboBox
+        ariaLabelledby="settings-density"
         value={settings.density}
         on:change={(e) => {
           const next = e.detail as Settings['density']

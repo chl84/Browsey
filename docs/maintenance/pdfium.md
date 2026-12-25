@@ -61,8 +61,10 @@ continue to fail thumbnail generation cleanly and return no PDF metadata.
 
 ## Runtime ownership
 
-`src/pdfium_runtime.rs` owns one process-lifetime PDFium instance initialized
-through a fallible `OnceCell`. Thumbnails and metadata share it. Failed
+`src/pdfium_runtime.rs` owns one PDFium instance per process, initialized through a
+fallible `OnceCell`. Thumbnails are rendered in helper processes
+(`src/render_helper/`) with memory and CPU limits, each with an instance of its own;
+metadata uses the one in the main process. Failed
 initialization may be retried; successful initialization is never repeated.
 The wrapper's native-call mutex remains enabled. An explicit `PDFIUM_LIB_PATH`
 override is applied only before first successful initialization, followed by

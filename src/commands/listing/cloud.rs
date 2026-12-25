@@ -4,12 +4,14 @@ use super::{
 };
 use crate::{
     commands::cloud::types::{CloudEntry as BrowseyCloudEntry, CloudEntryKind},
+    db,
     entry::{EntryCapabilities, FsEntry},
     errors::domain::ErrorCode,
     icons::icon_id_for_virtual_entry,
     sorting::{sort_entries, SortSpec},
     tasks::CancelState,
 };
+use std::{collections::HashSet, path::Path};
 
 pub(super) fn is_cloud_path(path: &str) -> bool {
     path.starts_with("rclone://")
@@ -58,10 +60,18 @@ pub(crate) fn fs_entry_from_cloud_entry(entry: BrowseyCloudEntry) -> FsEntry {
 }
 
 pub(super) fn listing_error_from_api(error: crate::errors::api_error::ApiError) -> ListingError {
+    // The page explains what to do for these, so they must reach it.
     let code = match error.code.as_str() {
-        "cloud_disabled" => ListingErrorCode::UnsupportedScope,
+        "cloud_disabled" => ListingErrorCode::CloudDisabled,
         "invalid_path" => ListingErrorCode::InvalidPath,
         "not_found" => ListingErrorCode::NotFound,
+        "timeout" => ListingErrorCode::Timeout,
+        "network_error" => ListingErrorCode::NetworkError,
+        "tls_certificate_error" => ListingErrorCode::TlsCertificateError,
+        "rate_limited" => ListingErrorCode::RateLimited,
+        "auth_required" => ListingErrorCode::AuthRequired,
+        "binary_missing" => ListingErrorCode::BinaryMissing,
+        "invalid_config" => ListingErrorCode::InvalidConfig,
         "cancelled" => ListingErrorCode::Cancelled,
         "permission_denied" => ListingErrorCode::PermissionDenied,
         "task_failed" => ListingErrorCode::TaskFailed,
@@ -91,7 +101,10 @@ pub(super) async fn list_cloud_dir(
             crate::errors::api_error::ApiError::new(error.code().as_code_str(), error.message());
         listing_error_from_api(api_error)
     })?;
-    let mut mapped: Vec<FsEntry> = entries.into_iter().map(fs_entry_from_cloud_entry).collect();
+    let stars = tauri::async_runtime::spawn_blocking(db::stars_or_none)
+        .await
+        .unwrap_or_default();
+    let mut mapped = decorated_entries(entries, &stars);
     sort_entries(&mut mapped, sort);
     let current = mapped
         .first()
@@ -110,7 +123,19 @@ pub(super) async fn list_cloud_dir(
         current,
         entries: mapped,
         pending_metadata_paths: Vec::new(),
+        unrepresentable_names: 0,
     })
+}
+
+fn decorated_entries(entries: Vec<BrowseyCloudEntry>, stars: &HashSet<String>) -> Vec<FsEntry> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            let mut entry = fs_entry_from_cloud_entry(entry);
+            entry.starred = stars.contains(&crate::db::star_key(Path::new(&entry.path)));
+            entry
+        })
+        .collect()
 }
 
 pub(super) async fn list_cloud_facets(
@@ -136,4 +161,55 @@ pub(super) async fn list_cloud_facets(
         .map(fs_entry_from_cloud_entry)
         .collect();
     Ok(build_listing_facets_with_hidden(&entries, include_hidden))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        commands::cloud::types::CloudCapabilities,
+        errors::{api_error::ApiError, domain::DomainError},
+    };
+
+    #[test]
+    fn a_refreshed_cloud_folder_keeps_its_stars() {
+        let entry = |name: &str| BrowseyCloudEntry {
+            name: name.to_string(),
+            path: format!("rclone://work/docs/{name}"),
+            kind: CloudEntryKind::File,
+            size: Some(1),
+            modified: None,
+            capabilities: CloudCapabilities::v1_core_rw(),
+        };
+        let stars = HashSet::from(["rclone://work/docs/report.pdf".to_string()]);
+        let rows = decorated_entries(vec![entry("report.pdf"), entry("other.pdf")], &stars);
+        assert_eq!(
+            rows.iter().map(|row| row.starred).collect::<Vec<_>>(),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn cloud_failures_the_page_can_explain_keep_their_code() {
+        for code in [
+            "cloud_disabled",
+            "timeout",
+            "network_error",
+            "binary_missing",
+            "invalid_config",
+            "auth_required",
+            "rate_limited",
+            "tls_certificate_error",
+            "cancelled",
+        ] {
+            assert_eq!(
+                listing_error_from_api(ApiError::new(code, "failure")).code_str(),
+                code
+            );
+        }
+        assert_eq!(
+            listing_error_from_api(ApiError::new("something_new", "failure")).code_str(),
+            "unknown_error"
+        );
+    }
 }

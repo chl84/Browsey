@@ -2,8 +2,8 @@ use crate::{
     errors::api_error::ApiResult,
     fs_utils::sanitize_path_follow,
     runtime_lifecycle,
-    tasks::CancelState,
-    undo::{run_rollback_actions, Action, UndoState},
+    tasks::{mutations, CancelState},
+    undo::{Action, UndoState},
 };
 mod clipboard_size;
 mod drop_mode;
@@ -12,33 +12,39 @@ mod error;
 mod gio_copy;
 mod ops;
 mod owned_copy_paths;
+mod paste_record;
 mod progress;
 mod recovery;
 #[cfg(test)]
 mod tests;
+mod trashed_item;
 
 use clipboard_size::estimate_total_size;
 use error::{map_api_result, ClipboardError, ClipboardErrorCode, ClipboardResult};
-use once_cell::sync::Lazy;
+use paste_record::PasteRecord;
 use progress::CopyProgress;
 use serde::Serialize;
 #[cfg(test)]
 use std::cell::RefCell;
 use std::{
+    ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
 };
+use trashed_item::TrashedItem;
 
 #[cfg(test)]
 use drop_mode::resolve_drop_clipboard_mode_impl;
 #[cfg(test)]
 use ops::copy_file_best_effort;
+use ops::{backup_existing_target, transfer_cancelled, transfer_numbered, transfer_overwriting};
 #[cfg(test)]
-use ops::set_after_merge_item_test_hook;
 use ops::{
-    backup_existing_target, copy_entry, is_destination_exists_error, merge_dir,
-    metadata_if_exists_nofollow, move_entry, transfer_cancelled,
+    copy_entry, is_destination_exists_error, merge_dir, move_entry, set_after_merge_item_test_hook,
 };
 
 pub use drop_mode::resolve_drop_clipboard_mode;
@@ -92,21 +98,6 @@ pub(crate) struct CopyProgressPayload {
     finished: bool,
 }
 
-fn rollback_performed_actions(performed: &[Action], error: ClipboardError) -> ClipboardError {
-    if performed.is_empty() {
-        return error;
-    }
-
-    let mut rollback = performed.to_vec();
-    match run_rollback_actions(&mut rollback) {
-        Ok(_) => error,
-        Err(rollback_error) => ClipboardError::new(
-            ClipboardErrorCode::RollbackFailed,
-            format!("{error}; rollback also failed: {rollback_error}"),
-        ),
-    }
-}
-
 #[derive(serde::Serialize)]
 pub struct ConflictInfo {
     pub src: String,
@@ -115,7 +106,17 @@ pub struct ConflictInfo {
     pub is_dir: bool,
 }
 
-static CLIPBOARD: Lazy<Mutex<Option<ClipboardState>>> = Lazy::new(|| Mutex::new(None));
+struct SharedClipboard {
+    /// Number of the selection held here, counted as they were made.
+    selection: u64,
+    state: Option<ClipboardState>,
+}
+
+static CLIPBOARD: Mutex<SharedClipboard> = Mutex::new(SharedClipboard {
+    selection: 0,
+    state: None,
+});
+static SELECTIONS_MADE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -170,41 +171,107 @@ fn policy_from_str(policy: &str) -> ClipboardResult<ConflictPolicy> {
     }
 }
 
+/// Longest file name in bytes on common Linux filesystems.
+const MAX_NAME_BYTES: usize = 255;
+
 fn rename_candidate(base: &Path, idx: usize) -> PathBuf {
     if idx == 0 {
         return base.to_path_buf();
     }
     let parent = base.parent().unwrap_or_else(|| Path::new("."));
-    let original = base
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("item")
-        .to_string();
-    let (stem, ext) = crate::fs_utils::split_filename_extension(&original);
-    let candidate_name = format!("{stem}-{idx}{ext}");
-    parent.join(candidate_name)
+    let original = base.file_name().unwrap_or(OsStr::new("item"));
+    parent.join(numbered_name(original, idx))
+}
+
+/// Puts the number before the extension, and shortens the part before it when
+/// the name would become too long.
+fn numbered_name(original: &OsStr, number: usize) -> OsString {
+    let number = format!("-{number}");
+    let name = original.as_encoded_bytes();
+    let text = original.to_string_lossy();
+    let (_, extension) = crate::fs_utils::split_filename_extension(&text);
+    // An extension that fills the whole name is just a part of it.
+    let (stem, extension) = name
+        .strip_suffix(extension.as_bytes())
+        .filter(|_| number.len() + extension.len() < MAX_NAME_BYTES)
+        .map_or((name, ""), |stem| (stem, extension));
+    let room = MAX_NAME_BYTES - number.len() - extension.len();
+    let mut kept = stem.len().min(room);
+    // Do not cut a character in half.
+    while kept < stem.len() && kept > 1 && stem[kept] & 0b1100_0000 == 0b1000_0000 {
+        kept -= 1;
+    }
+    let mut numbered = stem[..kept].to_vec();
+    numbered.extend_from_slice(number.as_bytes());
+    numbered.extend_from_slice(extension.as_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(numbered)
+    }
+    #[cfg(not(unix))]
+    String::from_utf8_lossy(&numbered).into_owned().into()
+}
+
+/// The name `src` gets at the destination.
+fn pasted_name(src: &Path, trashed: Option<&TrashedItem>) -> ClipboardResult<OsString> {
+    trashed
+        .map(|item| item.name.as_os_str())
+        .or(src.file_name())
+        .map(OsStr::to_os_string)
+        .ok_or_else(|| ClipboardError::invalid_input("Invalid source path"))
 }
 
 fn current_clipboard() -> Option<ClipboardState> {
     let guard = CLIPBOARD.lock().unwrap();
-    guard.clone()
+    guard.state.clone()
+}
+
+/// Keeps file access off the window's main thread.
+async fn run_blocking<T: Send + 'static>(
+    task: &'static str,
+    work: impl FnOnce() -> ClipboardResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    let result = match tauri::async_runtime::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(error) => Err(ClipboardError::new(
+            ClipboardErrorCode::TaskFailed,
+            format!("{task} task failed: {error}"),
+        )),
+    };
+    map_api_result(result)
 }
 
 #[tauri::command]
-pub fn set_clipboard_cmd(paths: Vec<String>, mode: String) -> ApiResult<()> {
-    map_api_result(set_clipboard_impl(paths, mode))
+pub async fn set_clipboard_cmd(paths: Vec<String>, mode: String) -> ApiResult<()> {
+    let selection = next_selection();
+    run_blocking("Clipboard", move || store_selection(selection, paths, mode)).await
 }
 
-fn set_clipboard_impl(paths: Vec<String>, mode: String) -> ClipboardResult<()> {
-    if paths.is_empty() {
-        let mut guard = CLIPBOARD.lock().unwrap();
-        *guard = None;
-        return Ok(());
-    }
+fn next_selection() -> u64 {
+    SELECTIONS_MADE.fetch_add(1, Ordering::Relaxed) + 1
+}
 
-    let state = validate_clipboard_input(paths, mode)?;
+#[cfg(test)]
+fn set_clipboard_impl(paths: Vec<String>, mode: String) -> ClipboardResult<()> {
+    store_selection(next_selection(), paths, mode)
+}
+
+fn store_selection(selection: u64, paths: Vec<String>, mode: String) -> ClipboardResult<()> {
+    let state = if paths.is_empty() {
+        None
+    } else {
+        Some(validate_clipboard_input(paths, mode)?)
+    };
     let mut guard = CLIPBOARD.lock().unwrap();
-    *guard = Some(state);
+    // Checking an earlier selection can take longer, for example on a server.
+    if guard.selection > selection {
+        return Err(ClipboardError::new(
+            ClipboardErrorCode::Cancelled,
+            "A newer selection has replaced this one",
+        ));
+    }
+    *guard = SharedClipboard { selection, state };
     Ok(())
 }
 
@@ -224,9 +291,10 @@ fn validate_clipboard_input(paths: Vec<String>, mode: String) -> ClipboardResult
     for p in paths {
         reject_cloud_clipboard_path(&p, "set")?;
         // Strip trailing path separators before lstat so POSIX does not dereference
-        // a symlinked directory (e.g. "/path/to/dir_symlink/").
+        // a symlinked directory (e.g. "/path/to/dir_symlink/"). On Unix a
+        // backslash belongs to the name.
         let raw_trimmed = {
-            let trimmed = p.trim_end_matches(['/', '\\']);
+            let trimmed = p.trim_end_matches(std::path::is_separator);
             if trimmed.is_empty() {
                 p.as_str()
             } else {
@@ -257,11 +325,11 @@ fn validate_clipboard_input(paths: Vec<String>, mode: String) -> ClipboardResult
 }
 
 #[tauri::command]
-pub fn paste_clipboard_preview(
+pub async fn paste_clipboard_preview(
     dest: String,
     input: Option<ClipboardInput>,
 ) -> ApiResult<Vec<ConflictInfo>> {
-    map_api_result(preview_entries(dest, input))
+    run_blocking("Paste preview", move || preview_entries(dest, input)).await
 }
 
 #[cfg(test)]
@@ -285,10 +353,7 @@ fn preview_entries(
                 format!("Source does not exist: {:?}", src),
             ));
         }
-        let name = src
-            .file_name()
-            .ok_or_else(|| ClipboardError::invalid_input("Invalid source path"))?;
-        let target = dest.join(name);
+        let target = dest.join(pasted_name(src, TrashedItem::find(src).as_ref())?);
         let exists = target.exists();
         let is_dir = target.is_dir();
         conflicts.push(ConflictInfo {
@@ -313,10 +378,9 @@ pub async fn paste_clipboard_cmd(
 ) -> ApiResult<Vec<String>> {
     let undo_inner = undo.clone_inner();
     let cancel_state = cancel.inner().clone();
-    let app_handle = app.clone();
-    let join_result = tauri::async_runtime::spawn_blocking(move || {
+    run_blocking("Paste", move || {
         paste_clipboard_impl(
-            app_handle,
+            app,
             dest,
             policy,
             undo_inner,
@@ -325,14 +389,7 @@ pub async fn paste_clipboard_cmd(
             input,
         )
     })
-    .await;
-    match join_result {
-        Ok(result) => map_api_result(result),
-        Err(e) => map_api_result(Err(ClipboardError::new(
-            ClipboardErrorCode::TaskFailed,
-            format!("Paste task failed: {e}"),
-        ))),
-    }
+    .await
 }
 
 fn paste_clipboard_impl(
@@ -403,6 +460,10 @@ fn paste_entries_core(
         .map(|p| policy_from_str(&p))
         .transpose()?
         .unwrap_or(ConflictPolicy::Rename);
+    let _mutation = mutations::begin(match state.mode {
+        ClipboardMode::Copy => "Copying files",
+        ClipboardMode::Cut => "Moving files",
+    });
 
     let total_bytes = if progress_event.is_some() {
         estimate_total_size(&state.entries, || {
@@ -416,148 +477,67 @@ fn paste_entries_core(
         .map(|event| CopyProgress::new(app, event, total_bytes));
 
     let mut created = Vec::new();
-    let mut performed: Vec<Action> = Vec::with_capacity(state.entries.len() * 4);
+    let mut paste = PasteRecord::new(state.mode);
     let mut attempted = 0;
     let execution: ClipboardResult<()> = (|| {
         for src in state.entries.iter() {
             attempted += 1;
             if transfer_cancelled(cancel_flag.as_deref(), app) {
-                return Err(rollback_performed_actions(
-                    &performed,
-                    ClipboardError::cancelled(),
-                ));
+                return Err(ClipboardError::cancelled());
             }
-            let src_meta = match fs::symlink_metadata(src) {
-                Ok(meta) => meta,
-                Err(e) => {
-                    return Err(rollback_performed_actions(
-                        &performed,
-                        ClipboardError::from_io_error(
-                            ClipboardErrorCode::IoError,
-                            &format!("Failed to read metadata for {}", src.display()),
-                            e,
-                        ),
-                    ))
-                }
-            };
-            if src_meta.file_type().is_symlink() {
-                return Err(rollback_performed_actions(
-                    &performed,
-                    ClipboardError::new(
-                        ClipboardErrorCode::SymlinkUnsupported,
-                        "Symlinks are not supported in clipboard",
-                    ),
-                ));
-            }
-
-            let name = src.file_name().ok_or_else(|| {
-                rollback_performed_actions(
-                    &performed,
-                    ClipboardError::invalid_input("Invalid source path"),
+            let src_meta = fs::symlink_metadata(src).map_err(|e| {
+                ClipboardError::from_io_error(
+                    ClipboardErrorCode::IoError,
+                    &format!("Failed to read metadata for {}", src.display()),
+                    e,
                 )
             })?;
-            let target_base = dest.join(name);
-            let mut rename_attempt = if matches!(policy, ConflictPolicy::Rename)
-                && matches!(state.mode, ClipboardMode::Copy)
-                && target_base == *src
-            {
-                1usize
-            } else {
-                0usize
-            };
-            let mut target = match policy {
-                ConflictPolicy::Rename => rename_candidate(&target_base, rename_attempt),
-                ConflictPolicy::Overwrite => target_base.clone(),
-            };
-
-            if matches!(policy, ConflictPolicy::Overwrite) {
-                if let Some(target_meta) = metadata_if_exists_nofollow(&target)
-                    .map_err(|error| rollback_performed_actions(&performed, error))?
-                {
-                    if target_meta.file_type().is_symlink() {
-                        return Err(rollback_performed_actions(
-                            &performed,
-                            ClipboardError::new(
-                                ClipboardErrorCode::SymlinkUnsupported,
-                                "Refusing to overwrite symlinks",
-                            ),
-                        ));
-                    }
-                    // Prevent deleting parent/ancestor of the source.
-                    if src.starts_with(&target) {
-                        return Err(rollback_performed_actions(
-                            &performed,
-                            ClipboardError::invalid_input(
-                                "Cannot overwrite a parent directory of the source item",
-                            ),
-                        ));
-                    }
-                    // If both are dirs, merge instead of deleting target (Windows Explorer behavior).
-                    if src_meta.is_dir() && target_meta.is_dir() {
-                        if let Err(err) = merge_dir(
-                            src,
-                            &target,
-                            state.mode,
-                            &mut performed,
-                            app,
-                            progress.as_ref(),
-                            cancel_flag.as_deref(),
-                        ) {
-                            return Err(rollback_performed_actions(&performed, err));
-                        }
-                        created.push(target.to_string_lossy().to_string());
-                        continue;
-                    }
-                    if let Err(err) = backup_existing_target(&target, &mut performed) {
-                        return Err(rollback_performed_actions(&performed, err));
-                    }
-                }
+            if src_meta.file_type().is_symlink() {
+                return Err(ClipboardError::new(
+                    ClipboardErrorCode::SymlinkUnsupported,
+                    "Symlinks are not supported in clipboard",
+                ));
+            }
+            if paste.created_at(src) {
+                return Err(ClipboardError::invalid_input(format!(
+                    "{} is selected, but another selected item replaces it. Paste them separately",
+                    src.display()
+                )));
             }
 
-            let receipt = loop {
-                let result = match state.mode {
-                    ClipboardMode::Copy => {
-                        copy_entry(src, &target, app, progress.as_ref(), cancel_flag.as_deref())
-                    }
-                    ClipboardMode::Cut => {
-                        move_entry(src, &target, app, progress.as_ref(), cancel_flag.as_deref())
-                            .map(|()| crate::undo::CopyReceipt::default())
-                    }
-                };
-
-                match result {
-                    Ok(receipt) => {
-                        break receipt;
-                    }
-                    Err(err) => {
-                        if matches!(policy, ConflictPolicy::Rename)
-                            && is_destination_exists_error(&err)
-                            && rename_attempt < 50
-                        {
-                            rename_attempt += 1;
-                            target = rename_candidate(&target_base, rename_attempt);
-                            continue;
-                        }
-                        return Err(rollback_performed_actions(
-                            &performed,
-                            err.with_context(format!("Paste failed for {}", src.display())),
-                        ));
-                    }
+            let trashed = TrashedItem::find(src);
+            let target_base = dest.join(pasted_name(src, trashed.as_ref())?);
+            let target = match policy {
+                ConflictPolicy::Rename => {
+                    let copied_in_place = state.mode == ClipboardMode::Copy && target_base == *src;
+                    transfer_numbered(
+                        src,
+                        &target_base,
+                        usize::from(copied_in_place),
+                        &mut paste,
+                        app,
+                        progress.as_ref(),
+                        cancel_flag.as_deref(),
+                    )
                 }
-            };
-
-            let action = match state.mode {
-                ClipboardMode::Copy => Action::Copy {
-                    from: src.clone(),
-                    to: target.clone(),
-                    receipt,
-                },
-                ClipboardMode::Cut => Action::Move {
-                    from: src.clone(),
-                    to: target.clone(),
-                },
-            };
-            performed.push(action);
+                ConflictPolicy::Overwrite => transfer_overwriting(
+                    src,
+                    &src_meta,
+                    &target_base,
+                    &mut paste,
+                    app,
+                    progress.as_ref(),
+                    cancel_flag.as_deref(),
+                ),
+            }
+            .map_err(|err| err.with_context(format!("Paste failed for {}", src.display())))?;
+            if let (ClipboardMode::Cut, Some(item)) = (state.mode, &trashed) {
+                // Undo returns the item to the trash, where only this record
+                // makes it visible, so the record is stored rather than deleted.
+                if let Err(error) = backup_existing_target(&item.info, &mut paste.actions) {
+                    tracing::warn!(%error, "Trash record left behind after moving its item out");
+                }
+            }
             created.push(target.to_string_lossy().to_string());
             #[cfg(test)]
             run_after_paste_item_test_hook();
@@ -566,6 +546,7 @@ fn paste_entries_core(
         Ok(())
     })();
     if let Err(error) = execution {
+        let error = paste.roll_back(error);
         let uncertain = error.code() == ClipboardErrorCode::RollbackFailed;
         return Err(error.with_batch(error::ClipboardBatchOutcome {
             completed: (!uncertain).then_some(0),
@@ -576,6 +557,7 @@ fn paste_entries_core(
         }));
     }
 
+    let mut performed = paste.actions;
     if !performed.is_empty() {
         let mut recorded = if performed.len() == 1 {
             performed.pop().unwrap()
@@ -591,8 +573,8 @@ fn paste_entries_core(
 
     if !explicit_input && state.mode == ClipboardMode::Cut {
         let mut guard = CLIPBOARD.lock().unwrap();
-        if guard.as_ref() == Some(&state) {
-            *guard = None;
+        if guard.state.as_ref() == Some(&state) {
+            guard.state = None;
         }
     }
 

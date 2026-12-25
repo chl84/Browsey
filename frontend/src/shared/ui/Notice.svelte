@@ -1,6 +1,7 @@
 <script lang="ts">
   import { slide } from 'svelte/transition'
   import { onDestroy } from 'svelte'
+  import { visibleText } from './visibleText'
 
   export let message = ''
   export let tone: 'error' | 'info' = 'error'
@@ -36,10 +37,11 @@
   <div
     class:notice-error={tone === 'error'}
     class="notice"
+    role={tone === 'error' ? 'alert' : 'status'}
     in:slide={{ duration: 360 }}
     out:slide={{ duration: 360 }}
   >
-    {tone === 'error' ? 'Error: ' : ''}{message}
+    {tone === 'error' ? 'Error: ' : ''}{visibleText(message, { keepLineBreaks: true })}
   </div>
 {/if}
 

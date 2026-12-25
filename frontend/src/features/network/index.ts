@@ -23,6 +23,7 @@ export {
   listCloudWorkingCopies,
   cloudWorkingCopyOverview,
   removeCloudWorkingCopies,
+  discardCloudWorkingCopy,
   prepareCloudWorkingCopy,
   uploadCloudWorkingCopy,
   saveCloudWorkingCopy,

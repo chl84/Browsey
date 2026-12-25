@@ -41,7 +41,9 @@ pub(super) async fn preview_mixed_transfer_conflicts(
 
     let result = match (source_cloud_count == sources.len(), dest_is_cloud) {
         (false, true) => preview_local_to_cloud_conflicts(sources, dest_dir, app).await,
-        (true, false) => preview_cloud_to_local_conflicts(sources, dest_dir),
+        (true, false) => {
+            in_background(move || preview_cloud_to_local_conflicts(sources, dest_dir)).await
+        }
         (false, false) => Err(api_err(
             "unsupported",
             "Use local clipboard preview for local-to-local transfers",
@@ -53,6 +55,20 @@ pub(super) async fn preview_mixed_transfer_conflicts(
     };
     log_mixed_preview_result(&result, route_hint, source_count, started);
     result
+}
+
+/// Local folders can be on a mount that stopped answering.
+async fn in_background<T: Send + 'static>(
+    work: impl FnOnce() -> TransferResult<T> + Send + 'static,
+) -> TransferResult<T> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| {
+            Err(api_err(
+                "task_failed",
+                format!("Transfer preview failed: {error}"),
+            ))
+        })
 }
 
 async fn preview_local_to_cloud_conflicts(
@@ -67,12 +83,17 @@ async fn preview_local_to_cloud_conflicts(
         )
     })?;
 
-    let local_sources = sources
-        .into_iter()
-        .map(|raw| sanitize_path_follow(&raw, true).map_err(TransferError::from))
-        .collect::<TransferResult<Vec<PathBuf>>>()?;
+    let local_sources = in_background(move || {
+        sources
+            .into_iter()
+            .map(|raw| sanitize_path_follow(&raw, true).map_err(TransferError::from))
+            .collect::<TransferResult<Vec<PathBuf>>>()
+    })
+    .await?;
 
-    let provider = cloud::cloud_provider_kind_for_remote(dest.remote());
+    let remote = dest.remote().to_owned();
+    let provider =
+        in_background(move || Ok(cloud::cloud_provider_kind_for_remote(&remote))).await?;
     let dest_entries = cloud::list_cloud_entries_impl(
         dest.to_string(),
         app,

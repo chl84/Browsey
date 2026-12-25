@@ -17,9 +17,10 @@
   <div class="group-heading">Sorting</div><div class="group-spacer"></div>
 
   {#if showSortFieldRow}
-    <div class="form-label">Default sort field</div>
+    <div class="form-label" id="settings-sort-field">Default sort field</div>
     <div class="form-control">
       <ComboBox
+        ariaLabelledby="settings-sort-field"
         value={settings.sortField}
         on:change={(e) => {
           const next = e.detail as Settings['sortField']
@@ -37,8 +38,8 @@
   {/if}
 
   {#if showSortDirectionRow}
-    <div class="form-label">Sort direction</div>
-    <div class="form-control radios">
+    <div class="form-label" id="settings-sort-direction">Sort direction</div>
+    <div class="form-control radios" role="radiogroup" aria-labelledby="settings-sort-direction">
       <Radio
         name="sort-direction"
         value="asc"

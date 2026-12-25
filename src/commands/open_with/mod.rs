@@ -5,19 +5,21 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
-use tracing::debug;
 #[cfg(debug_assertions)]
 use tracing::info;
 
+#[cfg(target_os = "linux")]
+mod environment;
 mod error;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
 
-fn map_db_open_error(error: crate::db::DbError) -> OpenWithError {
-    OpenWithError::new(OpenWithErrorCode::DatabaseOpenFailed, error.to_string())
-}
+#[cfg(target_os = "linux")]
+use environment::restore_user_environment;
+#[cfg(target_os = "linux")]
+pub(crate) use environment::{disable_dmabuf_renderer, launch_context};
 
 fn map_open_entry_api_error(error: crate::errors::api_error::ApiError) -> OpenWithError {
     let code = match error.code.as_str() {
@@ -134,10 +136,7 @@ fn open_with_impl(path: String, choice: OpenWithChoice) -> OpenWithResult<()> {
     let target = sanitize_path_follow(&path, false).map_err(OpenWithError::from)?;
     let OpenWithChoice { app_id } = choice;
 
-    let conn = db::open().map_err(map_db_open_error)?;
-    if let Err(e) = db::touch_recent(&conn, &target.to_string_lossy()) {
-        debug!(path = %target.display(), error = %e, "failed to record recent entry");
-    }
+    db::record_recent(&target);
 
     if matches!(app_id.as_deref(), Some("__default__")) || app_id.is_none() {
         return crate::errors::domain::map_api_result(
@@ -165,6 +164,8 @@ fn open_with_impl(path: String, choice: OpenWithChoice) -> OpenWithResult<()> {
 }
 
 pub(crate) fn spawn_detached(mut cmd: Command) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    restore_user_environment(&mut cmd);
     let mut child = cmd.spawn()?;
     thread::spawn(move || {
         let _ = child.wait();
@@ -172,10 +173,58 @@ pub(crate) fn spawn_detached(mut cmd: Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Starts a desktop launcher, which hands over to another program or turns into it. It fails
+/// when the launcher itself reports a failure within `window`.
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_launcher(mut cmd: Command, window: std::time::Duration) -> std::io::Result<()> {
+    use std::{os::unix::process::CommandExt, process::Stdio};
+    use wait_timeout::ChildExt;
+
+    restore_user_environment(&mut cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Stopping Browsey from a terminal must not stop what it started.
+        .process_group(0)
+        .spawn()?;
+    match child.wait_timeout(window) {
+        Ok(Some(status)) if !status.success() => Err(std::io::Error::other(format!(
+            "{} ended with {status}",
+            cmd.get_program().to_string_lossy()
+        ))),
+        Ok(Some(_)) => Ok(()),
+        _ => {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::errors::domain::DomainError;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launcher_fails_only_when_it_reports_a_failure_early() {
+        use std::time::Duration;
+        let launch = |script: &str, window| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            spawn_launcher(command, window)
+        };
+        let long = Duration::from_secs(20);
+        assert!(launch("exit 0", long).is_ok());
+        assert!(launch("sleep 3; exit 1", Duration::from_millis(100)).is_ok());
+        let error = launch("exit 3", long).unwrap_err();
+        assert!(error.to_string().contains('3'), "{error}");
+        let missing = spawn_launcher(Command::new("browsey-no-such-launcher"), long);
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn list_open_with_apps_rejects_relative_paths_before_fs_sanitization() {

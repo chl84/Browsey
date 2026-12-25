@@ -88,6 +88,8 @@ const rowMatches = (needle: string, texts: string[]) => {
   return texts.some((t) => t.includes(needle))
 }
 
+const MODIFIER_KEYS = ['Control', 'Shift', 'Alt', 'AltGraph', 'Meta']
+
 export const createSettingsModalViewModel = (deps: ViewModelDeps) => {
   const filter = writable('')
   const needle = derived(filter, ($filter) => $filter.trim().toLowerCase())
@@ -213,6 +215,11 @@ export const createSettingsModalViewModel = (deps: ViewModelDeps) => {
     if (!open) return
     const captureId = get(shortcutCaptureId)
     if (captureId) {
+      // Tab moves on to the next control, as from any other field, and changes nothing.
+      if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        cancelShortcutCapture()
+        return
+      }
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
@@ -227,7 +234,16 @@ export const createSettingsModalViewModel = (deps: ViewModelDeps) => {
       const accelerator = keyboardEventToAccelerator(e)
       e.preventDefault()
       e.stopPropagation()
-      if (!accelerator) return
+      if (!accelerator) {
+        if (!MODIFIER_KEYS.includes(e.key)) {
+          shortcutCaptureError.set(
+            e.ctrlKey || e.metaKey || e.altKey
+              ? 'This key cannot be used in a shortcut. Press another one.'
+              : 'Press this key together with Ctrl or Alt.',
+          )
+        }
+        return
+      }
       void applyShortcutCapture(accelerator)
       return
     }

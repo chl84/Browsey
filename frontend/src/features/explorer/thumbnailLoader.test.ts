@@ -182,6 +182,34 @@ describe('createThumbnailLoader cloud eligibility', () => {
     loader.destroy()
   })
 
+  it('renews the preview of a file that keeps growing only when it has settled', async () => {
+    vi.useFakeTimers()
+    const { createThumbnailLoader } = await import('./thumbnailLoader')
+    const loader = createThumbnailLoader()
+    const node = createNode()
+    const path = '/mock/recording.mp4'
+    const binding = loader.observe(node, path, 'size-0')
+    observers[0].trigger(node)
+    await vi.advanceTimersByTimeAsync(0)
+    for (let step = 1; step <= 10; step += 1) {
+      binding.update(path, `size-${step}`)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(get(loader).get(path)).toBe('/tmp/thumb.png')
+    }
+    // One for the file as it was found and one for its first change.
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(['get_thumbnail', 'get_thumbnail'])
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(invokeMock).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(invokeMock).toHaveBeenCalledTimes(3)
+    // Work left over from the old folder must not reach into the next one.
+    binding.update(path, 'size-11')
+    binding.update(path, 'size-12')
+    loader.reset('/elsewhere')
+    expect(vi.getTimerCount()).toBe(0)
+    loader.destroy()
+  })
+
   it('defers resolution upgrades until zoom settles and skips intermediate sizes', async () => {
     vi.useFakeTimers()
     const { createThumbnailLoader } = await import('./thumbnailLoader')

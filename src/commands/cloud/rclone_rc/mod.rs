@@ -13,11 +13,13 @@ pub use daemon::{
 use daemon::{rc_read_enabled, rc_write_enabled, should_recycle_daemon_after_error};
 #[cfg(test)]
 use jobs::ForcedAsyncStatusErrorState;
+pub(crate) use jobs::RcJobReport;
 pub(crate) use methods::{RcCopyFileFromLocalProgressSpec, RcCopyFileToLocalProgressSpec};
 use serde_json::Value;
 use std::{
     ffi::OsString,
     io,
+    path::Path,
     time::{Duration, Instant},
 };
 use tracing::debug;
@@ -120,6 +122,20 @@ fn method_is_retry_safe(method: RcloneRcMethod) -> bool {
             | RcloneRcMethod::ConfigDump
             | RcloneRcMethod::JobStatus
             | RcloneRcMethod::JobStop
+    )
+}
+
+/// Whether a call that got no usable answer may have changed something.
+fn method_writes(method: RcloneRcMethod) -> bool {
+    matches!(
+        method,
+        RcloneRcMethod::OperationsMkdir
+            | RcloneRcMethod::OperationsDeleteFile
+            | RcloneRcMethod::OperationsPurge
+            | RcloneRcMethod::OperationsRmdir
+            | RcloneRcMethod::OperationsCopyFile
+            | RcloneRcMethod::OperationsBackendCopyId
+            | RcloneRcMethod::OperationsMoveFile
     )
 }
 
@@ -279,6 +295,28 @@ impl RcloneRcClient {
         timeout_override: Option<Duration>,
         cancel_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Value, RcloneCliError> {
+        self.dispatch(None, method, payload, timeout_override, cancel_token)
+    }
+
+    /// Asks one particular daemon and never starts or asks another. Job numbers and
+    /// statistics start over with every daemon, so a new one would answer for its own.
+    fn run_method_on_daemon(
+        &self,
+        daemon: &Path,
+        method: RcloneRcMethod,
+        payload: Value,
+    ) -> Result<Value, RcloneCliError> {
+        self.dispatch(Some(daemon), method, payload, None, None)
+    }
+
+    fn dispatch(
+        &self,
+        daemon: Option<&Path>,
+        method: RcloneRcMethod,
+        payload: Value,
+        timeout_override: Option<Duration>,
+        cancel_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Value, RcloneCliError> {
         #[cfg(test)]
         if let Some(forced) = self.run_method_forced_async_status_error_for_tests(method, &payload)
         {
@@ -325,7 +363,15 @@ impl RcloneRcClient {
         let mut attempt = 0usize;
         loop {
             attempt += 1;
-            let socket_path = self.ensure_daemon_ready()?;
+            let socket_path = match daemon {
+                Some(_) if daemon::is_shutting_down() => {
+                    return Err(RcloneCliError::Shutdown {
+                        subcommand: RcloneSubcommand::Rc,
+                    })
+                }
+                Some(socket_path) => socket_path.to_owned(),
+                None => self.ensure_daemon_ready()?,
+            };
             let started = Instant::now();
             let result = run_rc_command_via_socket(
                 &socket_path,
@@ -336,7 +382,7 @@ impl RcloneRcClient {
             );
             if let Err(error) = &result {
                 if should_recycle_daemon_after_error(method, error) {
-                    self.recycle_daemon_after_error(method, error);
+                    self.recycle_daemon_after_error(&socket_path, method, error);
                 }
             }
             let should_retry = result
@@ -368,7 +414,7 @@ impl RcloneRcClient {
 mod tests {
     use super::{
         allowlisted_method_from_name, is_retryable_rc_error, method_is_retry_safe, method_timeout,
-        RcloneRcMethod, RCLONE_RC_READ_TIMEOUT, RCLONE_RC_WRITE_TIMEOUT,
+        method_writes, RcloneRcMethod, RCLONE_RC_READ_TIMEOUT, RCLONE_RC_WRITE_TIMEOUT,
     };
     use std::io;
     use std::time::Duration;
@@ -467,6 +513,34 @@ mod tests {
         assert!(!method_is_retry_safe(RcloneRcMethod::OperationsMkdir));
         assert!(!method_is_retry_safe(RcloneRcMethod::OperationsDeleteFile));
         assert!(!method_is_retry_safe(RcloneRcMethod::OperationsMoveFile));
+    }
+
+    #[test]
+    fn only_calls_that_change_something_have_an_uncertain_outcome() {
+        for method in [
+            RcloneRcMethod::OperationsMkdir,
+            RcloneRcMethod::OperationsDeleteFile,
+            RcloneRcMethod::OperationsPurge,
+            RcloneRcMethod::OperationsRmdir,
+            RcloneRcMethod::OperationsCopyFile,
+            RcloneRcMethod::OperationsBackendCopyId,
+            RcloneRcMethod::OperationsMoveFile,
+        ] {
+            assert!(method_writes(method), "{method:?}");
+        }
+        for method in [
+            RcloneRcMethod::CoreNoop,
+            RcloneRcMethod::CoreStats,
+            RcloneRcMethod::CoreStatsDelete,
+            RcloneRcMethod::ConfigListRemotes,
+            RcloneRcMethod::ConfigDump,
+            RcloneRcMethod::OperationsList,
+            RcloneRcMethod::OperationsStat,
+            RcloneRcMethod::JobStatus,
+            RcloneRcMethod::JobStop,
+        ] {
+            assert!(!method_writes(method), "{method:?}");
+        }
     }
 
     #[test]

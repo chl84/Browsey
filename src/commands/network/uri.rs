@@ -72,6 +72,11 @@ pub(crate) fn canonicalize_uri(uri: &str) -> Option<(String, String)> {
     Some((scheme, normalized))
 }
 
+/// GVFS hands the host to programs such as `ssh`, where a leading hyphen starts an option.
+pub(crate) fn is_option_like_host(host: &str) -> bool {
+    safe_percent_decode(host).trim_start().starts_with('-')
+}
+
 pub(crate) fn normalize_uri_for_compare(uri: &str) -> Option<String> {
     let trimmed = uri.trim();
     let (raw_scheme, rest) = trimmed.split_once("://")?;
@@ -261,11 +266,8 @@ pub async fn resolve_mounted_path_for_uri(uri: String) -> ApiResult<Option<Strin
         if classify_uri(&uri).kind == NetworkUriKind::Mountable
             && classify_uri(&uri).scheme.as_deref() != Some("mtp")
         {
-            use gio::prelude::*;
             let address = super::saved::connection_uri(&uri, None)?;
-            return Ok(gio::File::for_uri(&address)
-                .path()
-                .map(|path| path.to_string_lossy().into_owned()));
+            return Ok(super::native_mount::mounted_path(&address));
         }
         let mounts = mounts::list_mounts_sync()?;
         Ok(resolve_mounted_path_for_uri_in_mounts(&uri, &mounts))
@@ -637,6 +639,7 @@ mod tests {
                 path: "/run/user/1000/gvfs/smb-share:server=nas-a.local,share=files".into(),
                 fs: "smb".into(),
                 removable: false,
+                formattable: false,
                 size_bytes: None,
             },
             MountInfo {
@@ -644,6 +647,7 @@ mod tests {
                 path: "/run/user/1000/gvfs/smb-share:server=nas-b.local,share=files".into(),
                 fs: "smb".into(),
                 removable: false,
+                formattable: false,
                 size_bytes: None,
             },
         ];

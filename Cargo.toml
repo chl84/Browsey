@@ -48,6 +48,8 @@ aes = { version = "0.9.3", features = ["zeroize"] }
 base64 = "0.22.1"
 tar = "0.4.46"
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
+# Compares file names whose accents are stored in different ways; already used by `url`.
+icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 bzip2 = "0.6.1"
 xz2 = "0.1.7"
 zstd = "0.14.0"

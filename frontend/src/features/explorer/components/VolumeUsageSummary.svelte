@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import ProgressBar from '../../../shared/ui/ProgressBar.svelte'
+  import { visibleText } from '../../../shared/ui/visibleText'
   import { partitionCapacity } from '../helpers/partitionCapacity'
   import { fullNameTooltip } from '../helpers/fullNameTooltip'
   import type { VolumeUsageState } from '../modals/propertiesModal'
@@ -45,7 +46,7 @@
       <p class="capacity">{partitionCapacity(capacity)} total</p>
     {/if}
     <p class="hint" role="status">
-      {usage.error || (unmounted ? 'Usage is available after mounting this volume.' : 'Storage usage is unavailable for this location.')}
+      {usage.error ? visibleText(usage.error) : unmounted ? 'Usage is available after mounting this volume.' : 'Storage usage is unavailable for this location.'}
     </p>
   {/if}
 </section>

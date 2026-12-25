@@ -4,7 +4,7 @@ use crate::{errors::api_error::ApiResult, undo::UndoState};
 mod error;
 mod ops;
 mod preview;
-use error::map_api_result;
+use error::{map_api_result, RenameError, RenameErrorCode, RenameResult};
 use ops::{rename_entries_impl, rename_entry_impl};
 use preview::compute_advanced_rename_preview;
 use serde::{Deserialize, Serialize};
@@ -74,24 +74,42 @@ pub struct RenameEntryRequest {
 }
 
 #[tauri::command]
-pub fn rename_entry(
+pub async fn rename_entry(
     path: String,
     new_name: String,
-    state: tauri::State<UndoState>,
+    state: tauri::State<'_, UndoState>,
 ) -> ApiResult<String> {
-    map_api_result(rename_entry_impl(
-        path.as_str(),
-        new_name.as_str(),
-        state.inner(),
-    ))
+    let undo = state.inner().clone();
+    let work = move || rename_entry_impl(path.as_str(), new_name.as_str(), &undo);
+    map_api_result(run_blocking(work).await)
 }
 
 #[tauri::command]
-pub fn rename_entries(
+pub async fn rename_entries(
     entries: Vec<RenameEntryRequest>,
-    undo: tauri::State<UndoState>,
+    undo: tauri::State<'_, UndoState>,
 ) -> ApiResult<Vec<String>> {
-    map_api_result(rename_entries_impl(entries, undo.inner()))
+    let undo = undo.inner().clone();
+    map_api_result(run_blocking(move || rename_entries_impl(entries, &undo)).await)
+}
+
+/// Runs file work outside the window's main thread, which would otherwise not
+/// repaint or react until it is done.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> RenameResult<T> + Send + 'static,
+) -> RenameResult<T> {
+    let guarded = move || {
+        let _mutation = crate::tasks::mutations::begin("Renaming files");
+        work()
+    };
+    tauri::async_runtime::spawn_blocking(guarded)
+        .await
+        .unwrap_or_else(|error| {
+            Err(RenameError::new(
+                RenameErrorCode::TaskFailed,
+                format!("Rename task failed: {error}"),
+            ))
+        })
 }
 
 #[tauri::command]
@@ -225,7 +243,7 @@ mod tests {
             assert!(rename_entry_impl(second.to_str().unwrap(), name, &state)
                 .unwrap_err()
                 .to_string()
-                .contains("single filename"));
+                .contains("slash or backslash"));
             assert!(rename_entries_impl(
                 vec![
                     RenameEntryRequest {
@@ -539,5 +557,121 @@ mod tests {
         assert_eq!(fs::read(a).unwrap(), b"a");
         assert_eq!(fs::read(b).unwrap(), b"b");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_without_noreplace_support_is_still_a_rename() {
+        use crate::fs_utils::copy_test_hooks::{Phase, Scope};
+        let dir = uniq_path("no-noreplace");
+        let photo = dir.join("album/photo.jpg");
+        write_file(&photo, b"photo");
+        let taken = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&photo)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(taken))
+            .unwrap();
+        let scope = Scope::new(|_, _, phase, _| match phase {
+            Phase::Rename => Err(std::io::ErrorKind::Unsupported.into()),
+            _ => Ok(()),
+        });
+        let result = rename_entry_impl(
+            dir.join("album").to_str().unwrap(),
+            "album 2001",
+            &UndoState::default(),
+        );
+        drop(scope);
+        let modified =
+            fs::metadata(dir.join("album 2001/photo.jpg")).and_then(|meta| meta.modified());
+        fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+        assert_eq!(modified.unwrap(), taken);
+    }
+
+    fn preview(names: &[&str], regex: &str, replacement: &str, mode: SequenceMode) -> Vec<String> {
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| RenamePreviewEntry {
+                path: format!("/tmp/{name}"),
+                name: name.to_string(),
+            })
+            .collect();
+        let payload = AdvancedRenamePayload {
+            regex: regex.into(),
+            replacement: replacement.into(),
+            prefix: String::new(),
+            suffix: String::new(),
+            case_sensitive: true,
+            keep_extension: true,
+            sequence_mode: mode,
+            sequence_placement: SequencePlacement::End,
+            sequence_start: 7,
+            sequence_step: 1,
+            sequence_pad: 2,
+        };
+        let result = compute_advanced_rename_preview(&entries, &payload);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        result.rows.into_iter().map(|row| row.next).collect()
+    }
+
+    #[test]
+    fn spaces_belong_to_the_pattern() {
+        let none = SequenceMode::None;
+        assert_eq!(preview(&["a b c.txt"], " ", "_", none), ["a_b_c.txt"]);
+        assert_eq!(preview(&["a - b-c.txt"], " - ", "-", none), ["a-b-c.txt"]);
+    }
+
+    #[test]
+    fn sequence_number_goes_where_the_replacement_asks_for_it() {
+        let numbers = SequenceMode::Numeric;
+        let names = ["img_1.jpg", "img_2.jpg", "notes.txt"];
+        for (regex, replacement, expected) in [
+            // `$1_` must not be read as a group called `1_`.
+            (
+                r"^(img)_\d$",
+                "$1_$n",
+                ["img_07.jpg", "img_08.jpg", "notes.txt"],
+            ),
+            (
+                r"^img_(\d)$",
+                "$n-$1",
+                ["07-1.jpg", "08-2.jpg", "notes.txt"],
+            ),
+            (
+                r"^img_\d$",
+                "$number",
+                ["07umber.jpg", "08umber.jpg", "notes.txt"],
+            ),
+            // A group of that name keeps its meaning; the number goes to the end.
+            (
+                r"^(?P<n>img)_\d$",
+                "$n",
+                ["img07.jpg", "img08.jpg", "notes09.txt"],
+            ),
+            (
+                r"^(?P<name>img)_\d$",
+                "$name$n",
+                ["img07.jpg", "img08.jpg", "notes.txt"],
+            ),
+            (r"^img_\d$", "$$n", ["$n07.jpg", "$n08.jpg", "notes09.txt"]),
+            ("", "scan $n", ["scan 07.jpg", "scan 08.jpg", "scan 09.txt"]),
+        ] {
+            assert_eq!(
+                preview(&names, regex, replacement, numbers),
+                expected,
+                "{regex} -> {replacement}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_that_look_like_windows_drives_are_ordinary_names() {
+        let allowed = cfg!(not(target_os = "windows"));
+        for name in ["Q: notes.txt", "A:"] {
+            assert_eq!(crate::fs_utils::is_single_normal_filename(name), allowed);
+        }
+        assert!(crate::fs_utils::is_single_normal_filename("10: notes.txt"));
     }
 }

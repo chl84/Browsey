@@ -1,10 +1,11 @@
 use super::{
-    cloud_dir_listing_refresh_inflight, store_cloud_dir_listing_cache_entry, CloudCommandError,
-    CloudCommandErrorCode, CloudCommandResult, CloudEntry, CloudPath,
+    cloud_dir_listing_generation, cloud_dir_listing_refresh_inflight,
+    store_cloud_dir_listing_cache_entry, CloudCommandError, CloudCommandErrorCode,
+    CloudCommandResult, CloudEntry, CloudPath,
 };
 use crate::commands::cloud::events::emit_cloud_dir_refreshed;
 use crate::commands::cloud::limits::{
-    acquire_cloud_remote_permits, note_remote_rate_limit_cooldown,
+    acquire_cloud_browse_permit, note_remote_rate_limit_cooldown,
 };
 use crate::commands::cloud::providers::rclone::RcloneReadOptions;
 use crate::errors::domain::ErrorCode;
@@ -68,19 +69,27 @@ pub(super) fn schedule_cloud_dir_listing_refresh(
             None
         };
         let started = Instant::now();
+        let generation = cloud_dir_listing_generation();
         let refresh_result = run_cloud_dir_listing_refresh(&path);
         match refresh_result {
             Ok(entries) => {
-                store_cloud_dir_listing_cache_entry(key.clone(), Instant::now(), entries.clone());
-                if let Some(app) = refresh_event_app.as_ref() {
-                    emit_cloud_dir_refreshed(app, &path, entries.len());
+                let entry_count = entries.len();
+                let stored = store_cloud_dir_listing_cache_entry(
+                    key.clone(),
+                    generation,
+                    Instant::now(),
+                    entries,
+                );
+                if let Some(app) = refresh_event_app.as_ref().filter(|_| stored) {
+                    emit_cloud_dir_refreshed(app, &path, entry_count);
                 }
                 debug!(
                     op = "cloud_list_entries",
                     phase = "background_refresh",
                     path = %path,
                     elapsed_ms = started.elapsed().as_millis() as u64,
-                    entry_count = entries.len(),
+                    entry_count,
+                    stored,
                     "cloud command phase timing"
                 );
             }
@@ -148,7 +157,8 @@ fn list_cloud_dir_with_request(
     request: CloudDirReadRequest<'_>,
 ) -> CloudCommandResult<Vec<CloudEntry>> {
     let permit_started = Instant::now();
-    let guard = acquire_cloud_remote_permits(vec![path.remote().to_string()]);
+    let guard = acquire_cloud_browse_permit(path.remote(), request.cancel)
+        .map_err(|_| cloud_listing_cancelled_error())?;
     let permit_wait_ms = permit_started.elapsed().as_millis() as u64;
     let provider =
         crate::commands::cloud::configured_rclone_provider().map_err(CloudCommandError::from)?;

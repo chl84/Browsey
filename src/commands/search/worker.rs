@@ -1,49 +1,49 @@
 use super::{
-    error::{SearchError, SearchErrorCode},
+    error::{SearchError, SearchErrorCode, SearchResult},
     SearchProgress,
 };
 use crate::{
     commands::fs::expand_path,
     commands::listing::{ListingFacetBuilder, ListingFacets},
-    commands::search::query::{matches_query, parse_query, simple_name_contains_needle_lc},
+    commands::search::query::{
+        comparable, matches_query, parse_query, simple_name_contains_needle,
+    },
     db,
-    entry::{normalize_key_for_db, FsEntry},
+    entry::{
+        build_entry, build_stub_entry, normalize_key_for_db,
+        slow_mounts::{answers_within, SlowMounts},
+        FsEntry,
+    },
     fs_utils::FileIdentity,
     runtime_lifecycle,
-    tasks::CancelState,
+    tasks::CancelGuard,
 };
-use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::{
+    collections::HashSet,
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tracing::{debug, warn};
 
 const SEARCH_BATCH_SIZE: usize = 256;
-
-fn map_db_error(error: db::DbError) -> SearchError {
-    let code = match error.code() {
-        db::DbErrorCode::OpenFailed
-        | db::DbErrorCode::DataDirUnavailable
-        | db::DbErrorCode::PermissionDenied
-        | db::DbErrorCode::ReadOnlyFilesystem => SearchErrorCode::DatabaseOpenFailed,
-        _ => SearchErrorCode::DatabaseReadFailed,
-    };
-    SearchError::new(code, error.to_string())
-}
+/// A server that needs longer than this to open its folder is left out.
+const MOUNT_ANSWER_LIMIT: Duration = Duration::from_secs(2);
 
 fn error_progress(error: SearchError) -> SearchProgress {
     SearchProgress {
-        entries: Vec::new(),
-        done: true,
         error_code: Some(error.code_str_value().to_string()),
         error: Some(error.to_string()),
-        facets: Some(ListingFacets::default()),
+        ..SearchProgress::finished(ListingFacets::default())
     }
 }
 
-fn invalid_query_progress(error: impl ToString) -> SearchProgress {
-    error_progress(SearchError::new(
+fn invalid_query(error: impl ToString) -> SearchError {
+    SearchError::new(
         SearchErrorCode::InvalidQuery,
         format!("Invalid search query: {}", error.to_string()),
-    ))
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,7 +52,7 @@ enum SearchRoot {
     Cloud(crate::commands::cloud::path::CloudPath),
 }
 
-fn resolve_search_root(path: Option<String>) -> super::error::SearchResult<SearchRoot> {
+fn resolve_search_root(path: Option<String>) -> SearchResult<SearchRoot> {
     let raw = path
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
@@ -94,126 +94,81 @@ fn resolve_search_root(path: Option<String>) -> super::error::SearchResult<Searc
 
 pub(super) fn run_search_stream(
     app: tauri::AppHandle,
-    cancel_state: CancelState,
+    cancel_guard: CancelGuard,
     path: Option<String>,
     query: String,
     progress_event: String,
 ) {
-    let send = |entries: Vec<FsEntry>,
-                done: bool,
-                error_code: Option<String>,
-                error: Option<String>,
-                facets: Option<ListingFacets>| {
-        let payload = SearchProgress {
-            entries,
-            done,
-            error_code,
-            error,
-            facets,
-        };
-        let _ = runtime_lifecycle::emit_if_running(&app, &progress_event, payload);
-    };
-
-    let send_error = |error: SearchError| {
-        let payload = error_progress(error);
-        send(
-            payload.entries,
-            payload.done,
-            payload.error_code,
-            payload.error,
-            payload.facets,
-        );
-    };
-
-    let cancel_guard = match cancel_state.register(progress_event.clone()) {
-        Ok(g) => g,
-        Err(e) => {
-            send_error(SearchError::new(SearchErrorCode::TaskFailed, e.to_string()));
-            return;
-        }
+    let send = |progress: SearchProgress| {
+        let _ = runtime_lifecycle::emit_if_running(&app, &progress_event, progress);
     };
     let cancel_token = cancel_guard.token();
-
-    let needle = query.trim();
-    if needle.is_empty() {
-        send(Vec::new(), true, None, None, Some(ListingFacets::default()));
-        return;
-    }
-    let parsed_query = match parse_query(needle) {
-        Ok(q) => q,
-        Err(e) => {
-            let payload = invalid_query_progress(e);
-            send(
-                payload.entries,
-                payload.done,
-                payload.error_code,
-                payload.error,
-                payload.facets,
-            );
-            return;
-        }
-    };
-    let simple_name_contains_needle_lc = simple_name_contains_needle_lc(&parsed_query);
-
-    let target = match resolve_search_root(path) {
-        Ok(target) => target,
-        Err(error) => {
-            send_error(error);
-            return;
-        }
-    };
-
-    let star_set = match db::open().and_then(|conn| db::starred_set(&conn)) {
-        Ok(set) => set,
-        Err(error) => {
-            send_error(map_db_error(error));
-            return;
-        }
-    };
-
     let cancelled =
         || cancel_token.load(Ordering::Relaxed) || runtime_lifecycle::is_shutting_down(&app);
-    match target {
-        SearchRoot::Local(target) => scan_search(
-            target,
-            &parsed_query,
-            simple_name_contains_needle_lc.as_deref(),
-            &star_set,
-            cancelled,
-            send,
-        ),
-        SearchRoot::Cloud(target) => {
-            if let Err(error) = super::cloud::run_cloud_search(
-                target,
-                &parsed_query,
-                &star_set,
-                &cancel_token,
-                cancelled,
-                |payload| {
-                    send(
-                        payload.entries,
-                        payload.done,
-                        payload.error_code,
-                        payload.error,
-                        payload.facets,
-                    );
-                },
-            ) {
-                if !cancelled() {
-                    send_error(error);
-                }
+    run_to_the_end(send, || {
+        if let Err(error) = search(path, &query, &cancel_token, cancelled, send) {
+            if !cancelled() {
+                send(error_progress(error));
             }
+        }
+    });
+}
+
+/// The page waits for a final event, so a search that panics has to send one too.
+fn run_to_the_end(send: impl Fn(SearchProgress), search: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(search)).is_err() {
+        send(error_progress(SearchError::new(
+            SearchErrorCode::TaskFailed,
+            "The search stopped because of an internal error. Try again.",
+        )));
+    }
+}
+
+fn search(
+    path: Option<String>,
+    query: &str,
+    cancel_token: &AtomicBool,
+    cancelled: impl Fn() -> bool,
+    send: impl Fn(SearchProgress),
+) -> SearchResult<()> {
+    let query = query.trim();
+    if query.is_empty() {
+        send(SearchProgress::finished(ListingFacets::default()));
+        return Ok(());
+    }
+    let query = parse_query(query).map_err(invalid_query)?;
+    let target = resolve_search_root(path)?;
+    let stars = db::stars_or_none();
+    match target {
+        SearchRoot::Local(target) => {
+            let mounts = SlowMounts::read();
+            scan_search(
+                target,
+                &query,
+                simple_name_contains_needle(&query).as_deref(),
+                &stars,
+                |folder| {
+                    !mounts.is_first_contact(folder) || answers_within(folder, MOUNT_ANSWER_LIMIT)
+                },
+                cancelled,
+                send,
+            );
+            Ok(())
+        }
+        SearchRoot::Cloud(target) => {
+            super::cloud::run_cloud_search(target, &query, &stars, cancel_token, cancelled, send)
         }
     }
 }
 
 fn scan_search(
     target: std::path::PathBuf,
-    parsed_query: &super::query::Expr,
-    simple_name_contains_needle_lc: Option<&str>,
-    star_set: &HashSet<String>,
+    query: &super::query::Expr,
+    name_needle: Option<&str>,
+    stars: &HashSet<String>,
+    is_reachable: impl Fn(&Path) -> bool,
     mut cancelled: impl FnMut() -> bool,
-    mut send: impl FnMut(Vec<FsEntry>, bool, Option<String>, Option<String>, Option<ListingFacets>),
+    mut send: impl FnMut(SearchProgress),
 ) {
     let mut visited_dirs: HashSet<FileIdentity> = HashSet::new();
     if let Some(root_id) = FileIdentity::capture(&target) {
@@ -222,6 +177,8 @@ fn scan_search(
     let mut stack = vec![target];
     let mut batch: Vec<FsEntry> = Vec::with_capacity(SEARCH_BATCH_SIZE);
     let mut facets = ListingFacetBuilder::default();
+    let mut unrepresentable_names = 0;
+    let mut unanswered = Vec::new();
 
     while let Some(dir) = stack.pop() {
         if cancelled() {
@@ -251,18 +208,9 @@ fn scan_search(
 
             let path = entry.path();
             if path.to_str().is_none() {
-                let error = SearchError::new(
-                    SearchErrorCode::UnsupportedFilenameEncoding,
-                    "A filename is not valid UTF-8; Browsey cannot represent it safely",
-                );
-                send(
-                    Vec::new(),
-                    true,
-                    Some(error.code_str_value().to_string()),
-                    Some(error.to_string()),
-                    None,
-                );
-                return;
+                // An approximated name could address another file.
+                unrepresentable_names += 1;
+                continue;
             }
             let file_type = match entry.file_type() {
                 Ok(ft) => ft,
@@ -270,41 +218,47 @@ fn scan_search(
             };
             let is_link = file_type.is_symlink();
             let is_dir = file_type.is_dir();
-            if let Some(needle_lc) = simple_name_contains_needle_lc {
-                let name_lc = entry.file_name().to_string_lossy().to_lowercase();
-                if !name_lc.contains(needle_lc) {
-                    if is_dir && !is_link {
-                        let should_push = FileIdentity::capture(&path)
-                            .map(|id| visited_dirs.insert(id))
-                            .unwrap_or(true);
-                        if should_push {
-                            stack.push(path);
-                        }
-                    }
-                    continue;
+            let name_matches = name_needle.is_none_or(|needle| {
+                comparable(&entry.file_name().to_string_lossy()).contains(needle)
+            });
+            if !name_matches && !is_dir {
+                continue;
+            }
+            let starred = stars.contains(&normalize_key_for_db(&path));
+
+            // A server that stopped answering must not stop the whole search.
+            let meta = if is_dir && !is_reachable(&path) {
+                warn!(path = %path.display(), "search leaves out a mount that does not answer");
+                unanswered.push(path.clone());
+                None
+            } else {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(m) => Some(m),
+                    Err(_) => continue,
                 }
-            }
-            let meta = match std::fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
             };
-            let mut item = crate::entry::build_entry(&path, &meta, is_link, false);
-            if star_set.contains(&normalize_key_for_db(&path)) {
-                item.starred = true;
-            }
-            if matches_query(&item, parsed_query) {
-                facets.add(&item);
-                batch.push(item);
-                if batch.len() >= SEARCH_BATCH_SIZE {
-                    send(std::mem::take(&mut batch), false, None, None, None);
+            if name_matches {
+                let item = match &meta {
+                    Some(meta) => build_entry(&path, meta, is_link, starred),
+                    None => build_stub_entry(&path, "dir", starred),
+                };
+                if matches_query(&item, query) {
+                    facets.add(&item);
+                    batch.push(item);
+                    if batch.len() >= SEARCH_BATCH_SIZE {
+                        send(SearchProgress::found(std::mem::take(&mut batch)));
+                    }
                 }
             }
 
-            if is_dir && !is_link {
+            if let Some(meta) = meta.filter(|_| is_dir) {
                 #[cfg(unix)]
                 let dir_id = FileIdentity::from_metadata(&meta);
                 #[cfg(not(unix))]
-                let dir_id = FileIdentity::capture(&path);
+                let dir_id = {
+                    let _ = meta;
+                    FileIdentity::capture(&path)
+                };
                 let should_push = dir_id.map(|id| visited_dirs.insert(id)).unwrap_or(true);
                 if should_push {
                     stack.push(path);
@@ -314,13 +268,33 @@ fn scan_search(
     }
 
     if !batch.is_empty() {
-        send(batch, false, None, None, None);
+        send(SearchProgress::found(batch));
     }
 
     if cancelled() {
         return;
     }
-    send(Vec::new(), true, None, None, Some(facets.finish()));
+    let incomplete = unanswered.first().map(|first| {
+        let others = match unanswered.len() - 1 {
+            0 => String::new(),
+            count => format!(" and {count} more"),
+        };
+        SearchError::new(
+            SearchErrorCode::Timeout,
+            format!(
+                "Not searched, because it did not answer: {}{others}. Check the connection and search again.",
+                first.display()
+            ),
+        )
+    });
+    send(SearchProgress {
+        unrepresentable_names,
+        error_code: incomplete
+            .as_ref()
+            .map(|error| error.code_str_value().to_string()),
+        error: incomplete.map(|error| error.to_string()),
+        ..SearchProgress::finished(facets.finish())
+    });
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -329,8 +303,10 @@ mod measurements;
 #[cfg(test)]
 mod tests {
     use super::{
-        invalid_query_progress, resolve_search_root, SearchError, SearchErrorCode, SearchRoot,
+        error_progress, invalid_query, resolve_search_root, run_to_the_end, SearchError,
+        SearchErrorCode, SearchProgress, SearchRoot,
     };
+    use std::cell::RefCell;
 
     #[test]
     fn search_root_rejects_implicit_relative_and_malformed_cloud_paths() {
@@ -391,7 +367,7 @@ mod tests {
 
     #[test]
     fn invalid_query_progress_matches_search_error_payload_shape() {
-        let payload = invalid_query_progress("Unclosed group at position 0");
+        let payload = error_progress(invalid_query("Unclosed group at position 0"));
         assert!(payload.done);
         assert!(payload.entries.is_empty());
         assert!(payload.facets.is_some());
@@ -405,11 +381,25 @@ mod tests {
 
     #[test]
     fn error_progress_exposes_search_error_code() {
-        let payload = super::error_progress(SearchError::new(
-            SearchErrorCode::DatabaseOpenFailed,
-            "db unavailable",
+        let payload = error_progress(SearchError::new(
+            SearchErrorCode::CloudDisabled,
+            "cloud is off",
         ));
-        assert_eq!(payload.error_code.as_deref(), Some("database_open_failed"));
-        assert_eq!(payload.error.as_deref(), Some("db unavailable"));
+        assert_eq!(payload.error_code.as_deref(), Some("cloud_disabled"));
+        assert_eq!(payload.error.as_deref(), Some("cloud is off"));
+    }
+
+    #[test]
+    fn a_search_that_panics_still_sends_its_final_event() {
+        let sent = RefCell::new(Vec::new());
+        let send = |progress: SearchProgress| sent.borrow_mut().push(progress);
+        run_to_the_end(send, || {
+            send(SearchProgress::found(Vec::new()));
+            panic!("a file nobody expected");
+        });
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[0].done && sent[1].done);
+        assert_eq!(sent[1].error_code.as_deref(), Some("task_failed"));
     }
 }

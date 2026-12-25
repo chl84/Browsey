@@ -4,6 +4,7 @@
   import VolumeUsageSummary from './VolumeUsageSummary.svelte'
   import { canEditAccess, permissionRestrictionMessage, type PermissionsState, type VolumeUsageState } from '../modals/propertiesModal'
   import ComboBox, { type ComboOption } from '../../../shared/ui/ComboBox.svelte'
+  import { visibleText } from '../../../shared/ui/visibleText'
   import { fullNameTooltip } from '../helpers/fullNameTooltip'
   import { normalizePath, parentPath } from '../utils'
   import { cloudDisplayPath } from '../cloudPaths'
@@ -48,7 +49,7 @@
     key: 'read' | 'write' | 'exec',
     next: boolean
   ) => void = () => {}
-  export let onToggleHidden: (next: boolean) => void = () => {}
+  export let onToggleHidden: (next: boolean) => void | Promise<void> = () => {}
   export let onActivateExtra: () => void = () => {}
   export let onSetOwnership: (owner: string, group: string) => void | Promise<void> = () => {}
   export let onCopyParentFolder: () => void | Promise<void> = () => {}
@@ -107,8 +108,20 @@
     return name || normalized
   }
 
-  $: hiddenBit =
+  // Shown until the change is done; then the box follows what the item really is.
+  let requestedHidden: boolean | null = null
+  const toggleHidden = async (next: boolean) => {
+    requestedHidden = next
+    try {
+      await onToggleHidden(next)
+    } finally {
+      requestedHidden = null
+    }
+  }
+
+  $: actualHidden =
     hidden !== null ? hidden : entry ? (entry.hidden === true || entry.name.startsWith('.')) : false
+  $: hiddenBit = requestedHidden ?? actualHidden
   $: parentFolderPath = entry ? cloudDisplayPath(parentPath(entry.path)) : ''
   $: parentFolderLabel = parentFolderDisplayName(parentFolderPath)
 
@@ -139,6 +152,7 @@
       groupInput = ''
     }
     if (!open && wasOpen) {
+      requestedHidden = null
       ownershipInputsInitialized = false
       ownerInput = ''
       groupInput = ''
@@ -162,6 +176,7 @@
             <button
               type="button"
               class:selected={activeTab === tab}
+              aria-pressed={activeTab === tab}
               on:click={() => switchTab(tab)}
             >
               {tabLabels[tab]}
@@ -174,20 +189,20 @@
     {#if activeTab === 'basic'}
       <div class="rows basic-rows" class:multi-basic={count > 1}>
         {#if count === 1 && entry}
-          <div class="row"><span class="label">Name</span><span class="value">{entry.name}</span></div>
+          <div class="row"><span class="label">Name</span><span class="value">{visibleText(entry.name)}</span></div>
           {#if partition}
             <div class="row"><span class="label">Type</span><span class="value">{phone ? 'Phone (MTP)' : partition.removable ? 'Removable drive' : 'Volume'}</span></div>
             <div class="row"><span class="label">Filesystem</span><span class="value">{partition.fs || 'Unknown'}</span></div>
             <div class="row"><span class="label">Status</span><span class="value">{unmounted ? 'Not mounted' : 'Mounted'}</span></div>
             <div class="row">
               <span class="label">{unmounted ? 'Device' : 'Mount point'}</span>
-              <span class="value">{drivePath}</span>
+              <span class="value">{visibleText(drivePath)}</span>
             </div>
           {:else}
           <div class="row">
             <span class="label">Parent folder</span>
             <span class="value parent-folder-value">
-              <span class="parent-folder-text" use:fullNameTooltip={() => parentFolderPath}>{parentFolderLabel}</span>
+              <span class="parent-folder-text" use:fullNameTooltip={() => parentFolderPath}>{visibleText(parentFolderLabel)}</span>
               <button
                 type="button"
                 class="secondary icon-btn"
@@ -234,8 +249,8 @@
               checked={hiddenBit === true}
               indeterminate={hiddenBit === 'mixed'}
               ariaLabel="Hidden attribute"
-              disabled={mutationsLocked}
-              on:change={(e) => onToggleHidden((e.target as HTMLInputElement).checked)}
+              disabled={mutationsLocked || requestedHidden !== null}
+              on:change={(e) => void toggleHidden((e.target as HTMLInputElement).checked)}
             />
           </span>
         </div>
@@ -255,7 +270,7 @@
         </div>
       {:else if extraMetadataError}
         <div class="rows status-rows">
-          <div class="row"><span class="label">Extra</span><span class="value">Failed to load: {extraMetadataError}</span></div>
+          <div class="row"><span class="label">Extra</span><span class="value">Failed to load: {visibleText(extraMetadataError)}</span></div>
         </div>
       {:else if extraMetadata && extraMetadata.sections.length > 0}
         {#each extraMetadata.sections as section (section.id)}
@@ -264,7 +279,7 @@
               {#each section.fields as field (field.key)}
                 <div class="row">
                   <span class="label">{field.label}</span>
-                  <span class="value">{field.value || '—'}</span>
+                  <span class="value">{visibleText(field.value, { keepLineBreaks: true }) || '—'}</span>
                 </div>
               {/each}
             </div>
@@ -289,12 +304,14 @@
           <div class="rows ownership">
             {#if permissions.ownershipSupported}
               <div class="row">
-                <span class="label">User</span>
+                <span class="label" id="properties-owner-label">User</span>
                 <span class="value">
                   <ComboBox
                     options={ownerOptions}
                     value={ownerInput}
                     placeholder={principalPlaceholder(permissions.ownerName)}
+                    ariaLabelledby="properties-owner-label"
+                    fixedDropdown
                     searchable={true}
                     searchPlaceholder="Search users"
                     emptyLabel={ownershipOptionsLoading ? 'Loading users…' : 'No users found'}
@@ -305,12 +322,14 @@
                 </span>
               </div>
               <div class="row">
-                <span class="label">Group</span>
+                <span class="label" id="properties-group-label">Group</span>
                 <span class="value">
                   <ComboBox
                     options={groupOptions}
                     value={groupInput}
                     placeholder={principalPlaceholder(permissions.groupName)}
+                    ariaLabelledby="properties-group-label"
+                    fixedDropdown
                     searchable={true}
                     searchPlaceholder="Search groups"
                     emptyLabel={ownershipOptionsLoading ? 'Loading groups…' : 'No groups found'}
@@ -332,7 +351,7 @@
                     {ownershipApplying ? 'Applying…' : 'Apply ownership'}
                   </button>
                   {#if ownershipError}
-                    <span class="ownership-error">{ownershipError}</span>
+                    <span class="ownership-error" role="alert">{visibleText(ownershipError)}</span>
                   {:else if ownershipOptionsError}
                     <span class="ownership-hint">Failed to load users/groups: {ownershipOptionsError}</span>
                   {:else if ownershipOptionsLoading}
@@ -439,8 +458,6 @@
 <style>
   /* Styling is inherited from global modal rules in app.css */
   :global(.modal.properties-modal) {
-    overflow: visible;
-    container-type: inline-size;
     padding-bottom: calc(var(--modal-padding) + 8px);
   }
 
@@ -634,7 +651,8 @@
     padding-right: 0;
   }
 
-  @container (max-width: 300px) {
+  /* Not a container query: that would make the dialog the frame of reference for the fixed lists. */
+  @media (max-width: 370px) {
     .tabs {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -2,12 +2,12 @@ use super::{
     cache::invalidate_cloud_dir_listing_cache_for_write_paths,
     configured_rclone_provider, ensure_cloud_enabled,
     error::{CloudCommandError, CloudCommandErrorCode, CloudCommandResult},
-    limits::with_cloud_remote_permits,
+    limits::with_cancellable_cloud_permits,
     map_spawn_result, parse_cloud_path_arg,
     provider::CloudProvider,
     register_cloud_cancel,
 };
-use crate::tasks::CancelState;
+use crate::tasks::{mutations, CancelState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -54,7 +54,8 @@ pub(super) async fn create_cloud_folder_impl(
     let cancel_guard = register_cloud_cancel(&cancel_state, &progress_event)?;
     let cancel_token = cancel_guard.as_ref().map(|guard| guard.token());
     let task = tauri::async_runtime::spawn_blocking(move || {
-        with_cloud_remote_permits(vec![remote], || {
+        let _mutation = mutations::begin("Creating folder");
+        with_cancellable_cloud_permits(vec![remote], cancel_token.as_deref(), || {
             let provider =
                 configured_rclone_provider().map_err(super::error::CloudCommandError::from)?;
             create_new_cloud_folder(&provider, &path, cancel_token.as_deref())
@@ -104,7 +105,8 @@ pub(super) async fn delete_cloud_file_impl(
     let cancel_guard = register_cloud_cancel(&cancel_state, &progress_event)?;
     let cancel_token = cancel_guard.as_ref().map(|guard| guard.token());
     let task = tauri::async_runtime::spawn_blocking(move || {
-        with_cloud_remote_permits(vec![remote], || {
+        let _mutation = mutations::begin("Deleting files");
+        with_cancellable_cloud_permits(vec![remote], cancel_token.as_deref(), || {
             let provider =
                 configured_rclone_provider().map_err(super::error::CloudCommandError::from)?;
             provider.delete_file(&path, cancel_token.as_deref())
@@ -145,7 +147,8 @@ pub(super) async fn delete_cloud_dir_recursive_impl(
     let cancel_guard = register_cloud_cancel(&cancel_state, &progress_event)?;
     let cancel_token = cancel_guard.as_ref().map(|guard| guard.token());
     let task = tauri::async_runtime::spawn_blocking(move || {
-        with_cloud_remote_permits(vec![remote], || {
+        let _mutation = mutations::begin("Deleting files");
+        with_cancellable_cloud_permits(vec![remote], cancel_token.as_deref(), || {
             let provider =
                 configured_rclone_provider().map_err(super::error::CloudCommandError::from)?;
             provider.delete_dir_recursive(&path, cancel_token.as_deref())
@@ -186,7 +189,8 @@ pub(super) async fn delete_cloud_dir_empty_impl(
     let cancel_guard = register_cloud_cancel(&cancel_state, &progress_event)?;
     let cancel_token = cancel_guard.as_ref().map(|guard| guard.token());
     let task = tauri::async_runtime::spawn_blocking(move || {
-        with_cloud_remote_permits(vec![remote], || {
+        let _mutation = mutations::begin("Deleting files");
+        with_cancellable_cloud_permits(vec![remote], cancel_token.as_deref(), || {
             let provider =
                 configured_rclone_provider().map_err(super::error::CloudCommandError::from)?;
             provider.delete_dir_empty(&path, cancel_token.as_deref())
@@ -233,6 +237,7 @@ pub(super) async fn move_cloud_entry_impl(
     let cancel_guard = register_cloud_cancel(&cancel_state, &progress_event)?;
     let cancel_token = cancel_guard.as_ref().map(|guard| guard.token());
     let task = tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = mutations::begin("Moving files");
         #[cfg(feature = "native-test")]
         crate::native_test::probes::checkpoint(
             &src.to_string(),
@@ -245,7 +250,7 @@ pub(super) async fn move_cloud_entry_impl(
                     .is_some_and(|token| token.load(std::sync::atomic::Ordering::Relaxed))
             },
         );
-        with_cloud_remote_permits(remotes, || {
+        with_cancellable_cloud_permits(remotes, cancel_token.as_deref(), || {
             let provider = configured_rclone_provider()
                 .map_err(super::error::CloudCommandError::from)?
                 .with_progress(&app, progress_event.as_deref());
@@ -299,7 +304,8 @@ pub(super) async fn copy_cloud_entry_impl(
     let cancel_guard = register_cloud_cancel(&cancel_state, &progress_event)?;
     let cancel_token = cancel_guard.as_ref().map(|guard| guard.token());
     let task = tauri::async_runtime::spawn_blocking(move || {
-        with_cloud_remote_permits(remotes, || {
+        let _mutation = mutations::begin("Copying files");
+        with_cancellable_cloud_permits(remotes, cancel_token.as_deref(), || {
             let provider = configured_rclone_provider()
                 .map_err(super::error::CloudCommandError::from)?
                 .with_progress(&app, progress_event.as_deref());

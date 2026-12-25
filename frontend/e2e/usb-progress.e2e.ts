@@ -11,7 +11,7 @@ type UsbControl = {
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     ;(window as unknown as { __BROWSEY_E2E__: unknown }).__BROWSEY_E2E__ = {
-      partitions: [{ label: 'USB', path: '/mock/USB', fs: 'exfat', removable: true }],
+      partitions: [{ label: 'USB', path: '/mock/USB', fs: 'exfat', removable: true, formattable: true }],
       formatHold: true, calls: [],
     }
   })

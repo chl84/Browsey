@@ -1,6 +1,6 @@
 use super::{
     error::{
-        classify_rclone_message_code, is_rclone_not_found_text, map_rclone_error,
+        classify_rclone_message_code, is_missing_item, is_rclone_not_found_text, map_rclone_error,
         map_rclone_error_for_provider,
     },
     parse::{
@@ -9,7 +9,7 @@ use super::{
         parse_lsjson_items_value, parse_lsjson_stat_item, parse_lsjson_stat_item_value,
         parse_rclone_version_stdout, parse_rclone_version_triplet,
     },
-    read::normalize_cloud_modified_time_value,
+    read::{cloud_entries_from_lsjson_items, normalize_cloud_modified_time_value},
     remotes::{remote_allowed_by_policy_with, RcloneRemotePolicy},
     runtime::{reset_runtime_probe_cache_for_tests, RCLONE_RUNTIME_PROBE_FAILURE_RETRY_BACKOFF},
     write::should_fallback_to_cli_after_rc_error,
@@ -695,6 +695,16 @@ impl FakeRcloneSandbox {
 
     fn subcommand_delay_notify_path(&self, subcommand: &str) -> PathBuf {
         self.root.join(format!("{subcommand}-delay-notify"))
+    }
+
+    /// Waits until a delayed subcommand runs. Many short processes come before it, and
+    /// a busy machine needs a while for them.
+    fn wait_for_delayed(&self, subcommand: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.subcommand_delay_notify_path(subcommand).exists() {
+            assert!(Instant::now() < deadline, "{subcommand} did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn mark_config_dump_failure(&self) {
@@ -1428,11 +1438,7 @@ fn active_cloud_upload_cancellation_stops_child_without_removing_edits() {
             Some(&worker_token),
         )
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !sandbox.subcommand_delay_notify_path("copyto").exists() {
-        assert!(Instant::now() < deadline, "upload did not start");
-        thread::sleep(Duration::from_millis(10));
-    }
+    sandbox.wait_for_delayed("copyto");
     token.store(true, Ordering::Relaxed);
     assert_eq!(
         worker.join().unwrap().unwrap_err().code(),
@@ -1472,11 +1478,7 @@ fn new_cloud_upload_refuses_a_target_created_after_preflight() {
     let worker = thread::spawn(move || {
         provider.upload_new_file(&worker_local, &cloud_path("rclone://work/new.txt"), None)
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !sandbox.subcommand_delay_notify_path("copyto").exists() {
-        assert!(Instant::now() < deadline, "upload did not start");
-        thread::sleep(Duration::from_millis(5));
-    }
+    sandbox.wait_for_delayed("copyto");
     sandbox.write_remote_file("work", "new.txt", "someone else");
     assert!(worker.join().unwrap().is_err());
     assert_eq!(
@@ -1995,8 +1997,8 @@ fn delete_ops_use_gdrive_cli_delete_policy_flags() {
         "expected Google Drive delete file policy flag, log:\n{log}"
     );
     assert!(
-        log.contains("rmdir --drive-use-trash=false drive-work:trash"),
-        "expected Google Drive delete empty-dir policy flag, log:\n{log}"
+        log.contains("rmdir --drive-use-trash=true drive-work:trash"),
+        "an emptied Google Drive folder goes to trash with what was trashed in it, log:\n{log}"
     );
     assert!(
         log.contains("purge --drive-use-trash=false drive-work:trash-deep"),
@@ -2367,46 +2369,344 @@ fn copy_with_overwrite_true_replaces_destination() {
 
 #[cfg(unix)]
 #[test]
-fn fake_rclone_shim_skips_destination_stat_when_copy_is_prechecked() {
-    let sandbox = FakeRcloneSandbox::new();
-    sandbox.write_remote_file("work", "src/file.txt", "payload");
-    let provider = sandbox.provider();
+fn a_prechecked_destination_is_looked_at_again_right_before_the_write() {
+    for (move_source, write) in [
+        (false, "copyto work:src/file.txt work:dst/new.txt"),
+        (true, "moveto work:src/file.txt work:dst/new.txt"),
+    ] {
+        let sandbox = FakeRcloneSandbox::new();
+        sandbox.write_remote_file("work", "src/file.txt", "payload");
+        let provider = sandbox.provider();
+        let src = cloud_path("rclone://work/src/file.txt");
+        let dst = cloud_path("rclone://work/dst/new.txt");
+        if move_source {
+            provider.move_entry(&src, &dst, false, true, None)
+        } else {
+            provider.copy_entry(&src, &dst, false, true, None)
+        }
+        .expect("the name is free");
 
-    provider
-        .copy_entry(
-            &cloud_path("rclone://work/src/file.txt"),
-            &cloud_path("rclone://work/dst/copied.txt"),
-            false,
-            true,
-            None,
-        )
-        .expect("copy file");
-
-    let log = sandbox.read_log();
-    assert!(log.contains("copyto work:src/file.txt work:dst/copied.txt"));
-    assert!(!log.contains("lsjson --stat work:dst/copied.txt"));
+        let log = sandbox.read_log();
+        // Attempts to start the daemon, which this shim does not support, say nothing.
+        let calls: Vec<_> = log
+            .lines()
+            .filter(|call| !call.starts_with("rcd "))
+            .collect();
+        let written = calls
+            .iter()
+            .position(|call| call.contains(write))
+            .expect("write call");
+        assert!(
+            calls[written - 1].contains("lsjson --stat work:dst/new.txt"),
+            "{log}"
+        );
+        // rclone's own protection covers what little time is left.
+        for flag in [
+            "--immutable",
+            "--checksum",
+            "--ignore-existing",
+            "--error-on-no-transfer",
+        ] {
+            assert!(calls[written].contains(flag), "{flag}: {log}");
+        }
+    }
 }
 
 #[cfg(unix)]
 #[test]
-fn fake_rclone_shim_skips_destination_stat_when_move_is_prechecked() {
-    let sandbox = FakeRcloneSandbox::new();
-    sandbox.write_remote_file("work", "src/file.txt", "payload");
-    let provider = sandbox.provider();
+fn a_file_that_appears_while_a_move_starts_is_kept_together_with_the_source() {
+    for remote in ["work", "other"] {
+        let sandbox = FakeRcloneSandbox::new();
+        sandbox.write_remote_file("work", "src/report.txt", "mine");
+        sandbox.mkdir_remote(remote, "dst");
+        sandbox.configure_subcommand_delay("moveto", 1000, 1);
+        let provider = sandbox.provider();
+        let dst = cloud_path(&format!("rclone://{remote}/dst/report.txt"));
+        let worker = thread::spawn(move || {
+            provider.move_entry(
+                &cloud_path("rclone://work/src/report.txt"),
+                &dst,
+                false,
+                true,
+                None,
+            )
+        });
+        sandbox.wait_for_delayed("moveto");
+        // Same size, which is all rclone can compare without a common checksum.
+        sandbox.write_remote_file(remote, "dst/report.txt", "else");
+        let error = worker.join().unwrap().unwrap_err();
+        assert_eq!(error.code(), CloudCommandErrorCode::TaskFailed);
+        assert_eq!(
+            fs::read_to_string(sandbox.remote_path(remote, "dst/report.txt")).unwrap(),
+            "else"
+        );
+        assert_eq!(
+            fs::read_to_string(sandbox.remote_path("work", "src/report.txt")).unwrap(),
+            "mine"
+        );
+    }
+}
 
-    provider
-        .move_entry(
-            &cloud_path("rclone://work/src/file.txt"),
-            &cloud_path("rclone://work/dst/moved.txt"),
+#[cfg(unix)]
+#[test]
+fn a_folder_move_keeps_and_names_what_could_not_be_moved() {
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.set_remote_provider_type("nc-target", "nextcloud");
+    sandbox.write_remote_file("od-source", "src/taken.txt", "mine");
+    sandbox.write_remote_file("od-source", "src/free.txt", "free");
+    sandbox.mkdir_remote("nc-target", "");
+    sandbox.configure_subcommand_delay("move", 1000, 1);
+    let provider = sandbox.provider();
+    let worker = thread::spawn(move || {
+        provider.move_entry(
+            &cloud_path("rclone://od-source/src"),
+            &cloud_path("rclone://nc-target/dst"),
             false,
             true,
             None,
         )
-        .expect("move file");
+    });
+    sandbox.wait_for_delayed("move");
+    sandbox.write_remote_file("nc-target", "dst/taken.txt", "else");
+    let error = worker.join().unwrap().unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("rclone://od-source/src") && message.contains("was not moved"),
+        "{message}"
+    );
+    for (remote, file, content) in [
+        ("od-source", "src/taken.txt", "mine"),
+        ("nc-target", "dst/taken.txt", "else"),
+        ("nc-target", "dst/free.txt", "free"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(sandbox.remote_path(remote, file)).unwrap(),
+            content
+        );
+    }
+    assert!(!sandbox.read_log().contains(" purge "));
+}
 
+#[cfg(unix)]
+#[test]
+fn a_folder_moved_within_one_remote_leaves_nothing_behind_either_way() {
+    // Between two OneDrive drives, for one, the provider cannot move a folder in one step.
+    for one_step in [true, false] {
+        let sandbox = FakeRcloneSandbox::new();
+        if !one_step {
+            fs::write(sandbox.root.join("no-folder-rename"), "1").unwrap();
+        }
+        sandbox.write_remote_file("work", "from/tree/sub/file.txt", "payload");
+        sandbox.mkdir_remote("work", "from/tree/empty");
+        sandbox.mkdir_remote("work", "to");
+        sandbox
+            .provider()
+            .move_entry(
+                &cloud_path("rclone://work/from/tree"),
+                &cloud_path("rclone://work/to/tree"),
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        assert!(!sandbox.remote_path("work", "from/tree").exists());
+        assert!(sandbox.remote_path("work", "to/tree/empty").is_dir());
+        assert_eq!(
+            fs::read_to_string(sandbox.remote_path("work", "to/tree/sub/file.txt")).unwrap(),
+            "payload"
+        );
+        assert_eq!(sandbox.read_log().contains(" rmdir "), !one_step);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_provider_that_still_answers_for_the_old_path_does_not_lose_the_moved_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    // Moves an empty folder in one step, then keeps finding it under both paths.
+    let sandbox = FakeRcloneSandbox::new();
+    fs::write(
+        &sandbox.script_path,
+        r#"#!/usr/bin/env python3
+import sys,json,pathlib
+args,base=sys.argv[1:],pathlib.Path(__file__).parent
+with (base/'fake-rclone.log').open('a') as log: log.write(' '.join(args)+'\n')
+if 'version' in args: print('rclone v1.76.0')
+elif 'config' in args: print(json.dumps({'work':{'type':'onedrive'}}))
+elif 'lsjson' in args:
+ moved=(base/'moved').exists()
+ if 'to/tree' in args[-1] and not moved: sys.stderr.write('directory not found');sys.exit(3)
+ print(json.dumps({'ID':'drive#folder','Name':'tree','IsDir':True,'Size':-1}))
+elif 'move' in args: (base/'moved').touch()
+elif 'rcd' in args: sys.exit(2)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&sandbox.script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    sandbox
+        .provider()
+        .move_entry(
+            &cloud_path("rclone://work/from/tree"),
+            &cloud_path("rclone://work/to/tree"),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
     let log = sandbox.read_log();
-    assert!(log.contains("moveto work:src/file.txt work:dst/moved.txt"));
-    assert!(!log.contains("lsjson --stat work:dst/moved.txt"));
+    assert!(log.contains(" move "), "{log}");
+    assert!(!log.contains(" rmdir "), "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn renaming_a_folder_needs_no_check_of_the_old_name() {
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.write_remote_file("work", "docs/old/file.txt", "payload");
+    sandbox
+        .provider()
+        .move_entry(
+            &cloud_path("rclone://work/docs/old"),
+            &cloud_path("rclone://work/docs/new"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    assert!(sandbox.remote_path("work", "docs/new/file.txt").exists());
+    let log = sandbox.read_log();
+    assert!(log.lines().last().unwrap().contains(" move "), "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn moves_never_inherit_a_hard_delete_setting() {
+    // rclone removes the source of a move itself, and a destination it replaces.
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.set_remote_provider_type("drive-target", "drive");
+    sandbox.mkdir_remote("drive-target", "");
+    sandbox.write_remote_file("work", "src/file.txt", "payload");
+    sandbox.write_remote_file("work", "src/tree/nested.txt", "payload");
+    let provider = sandbox.provider();
+    for (src, dst) in [
+        ("rclone://work/src/file.txt", "rclone://work/dst.txt"),
+        ("rclone://work/src/tree", "rclone://drive-target/tree"),
+    ] {
+        provider
+            .move_entry(&cloud_path(src), &cloud_path(dst), false, true, None)
+            .unwrap();
+    }
+    let log = sandbox.read_log();
+    let moves: Vec<_> = log
+        .lines()
+        .filter(|call| call.contains(" moveto ") || call.contains(" move "))
+        .collect();
+    assert_eq!(moves.len(), 2, "{log}");
+    assert!(moves[0].contains("--onedrive-hard-delete=false"));
+    assert!(!moves[0].contains("--drive-use-trash"));
+    assert!(moves[1].contains("--onedrive-hard-delete=false"));
+    assert!(moves[1].contains("--drive-use-trash=true"));
+    assert!(log.contains("rmdir --retries 1 --low-level-retries 1 --onedrive-hard-delete=false"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_source_of_a_finished_move_stays_in_the_provider_trash() {
+    for (backend, file_call, folder_call) in [
+        (
+            "onedrive",
+            "deletefile --onedrive-hard-delete=false work:src/file.txt",
+            "rmdir --retries 1 --low-level-retries 1 --onedrive-hard-delete=false work:src",
+        ),
+        (
+            "drive",
+            "deletefile --drive-use-trash=true work:src/file.txt",
+            "rmdir --retries 1 --low-level-retries 1 --drive-use-trash=true work:src",
+        ),
+        // Nextcloud keeps deleted files by itself; rclone has no option for it.
+        (
+            "nextcloud",
+            "deletefile work:src/file.txt",
+            "rmdir --retries 1 --low-level-retries 1 work:src",
+        ),
+    ] {
+        let sandbox = FakeRcloneSandbox::new();
+        sandbox.set_remote_provider_type("work", backend);
+        sandbox.write_remote_file("work", "src/file.txt", "moved away");
+        let provider = sandbox.provider();
+        let folder = cloud_path("rclone://work/src");
+        assert!(
+            provider.remove_moved_source(&folder, true, None).is_err(),
+            "a folder that still holds something stays"
+        );
+        assert!(sandbox.remote_path("work", "src/file.txt").exists());
+        let file = cloud_path("rclone://work/src/file.txt");
+        provider.remove_moved_source(&file, false, None).unwrap();
+        assert_eq!(
+            sandbox.state_root.join(".trash/file.txt").exists(),
+            backend != "nextcloud"
+        );
+        // Somebody else may have removed it already.
+        provider.remove_moved_source(&file, false, None).unwrap();
+        provider.remove_moved_source(&folder, true, None).unwrap();
+        assert!(!sandbox.remote_path("work", "src").exists());
+        let log = sandbox.read_log();
+        assert!(log.contains(file_call), "{log}");
+        assert!(log.contains(folder_call), "{log}");
+        assert!(!log.contains(" purge "), "{log}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_a_moved_file_never_takes_a_folder_that_replaced_it() {
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.write_remote_file("work", "src/report/new.txt", "somebody else's");
+    sandbox
+        .provider()
+        .remove_moved_source(&cloud_path("rclone://work/src/report"), false, None)
+        .expect("the moved file itself is gone");
+    assert!(sandbox.remote_path("work", "src/report/new.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_google_drive_restricts_what_can_be_moved_away() {
+    let sandbox = FakeRcloneSandbox::new();
+    let remote = "movable-onedrive";
+    set_cloud_provider_kind_override_for_tests(remote, CloudProviderKind::Onedrive);
+    sandbox
+        .provider()
+        .ensure_movable_out_of_drive(&cloud_path(&format!("rclone://{remote}/tree")), None)
+        .unwrap();
+    assert!(sandbox.read_log().is_empty(), "no request is needed");
+    clear_cloud_provider_kind_overrides_for_tests();
+}
+
+#[test]
+fn a_file_name_cannot_make_a_failure_look_like_a_missing_item() {
+    let failure = |code, stderr: &str| RcloneCliError::NonZero {
+        status: fake_exit_status(code),
+        stdout: String::new(),
+        stderr: stderr.to_string(),
+    };
+    for (code, stderr, missing) in [
+        (3, "Failed to lsjson: directory not found", true),
+        (
+            4,
+            "report.txt is a directory or doesn't exist: object not found",
+            true,
+        ),
+        (
+            1,
+            "Failed to lsjson: Get \"/drafts/not found.txt\": connection reset by peer",
+            false,
+        ),
+        (6, "open /notes/file not found/x: permission denied", false),
+        (3, "forced failure", false),
+    ] {
+        assert_eq!(is_missing_item(&failure(code, stderr)), missing, "{stderr}");
+    }
 }
 
 #[cfg(unix)]
@@ -2539,7 +2839,9 @@ fn directories_bypass_file_only_rc_copy_and_move() {
     );
     let log = sandbox.read_log();
     assert!(log.contains("copy --create-empty-src-dirs work:source/tree work:target/copied"));
-    assert!(log.contains("moveto work:target/copied work:target/moved"));
+    assert!(log.contains(
+        "move --create-empty-src-dirs --delete-empty-src-dirs work:target/copied work:target/moved"
+    ));
     assert!(!log.contains("operations/copyfile"));
     assert!(!log.contains("operations/movefile"));
 }
@@ -2926,4 +3228,155 @@ fn explicit_download_replaces_equal_size_time_content() {
         .unwrap();
     assert_eq!(fs::read(destination).unwrap(), b"new-0000");
     assert_eq!(fs::read(source).unwrap(), b"new-0000");
+}
+
+#[cfg(unix)]
+#[test]
+fn prechecked_move_never_replaces_a_file_that_appeared_after_the_preview() {
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.write_remote_file("work", "src/report.txt", "mine");
+    sandbox.write_remote_file("work", "dst/report.txt", "from another device");
+    let result = sandbox.provider().move_entry(
+        &cloud_path("rclone://work/src/report.txt"),
+        &cloud_path("rclone://work/dst/report.txt"),
+        false,
+        true,
+        None,
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.remote_path("work", "dst/report.txt")).unwrap(),
+        "from another device"
+    );
+    assert!(sandbox.remote_path("work", "src/report.txt").exists());
+    assert!(result.is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_move_between_remotes_takes_empty_folders_and_clears_the_source() {
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.set_remote_provider_type("nc-target", "nextcloud");
+    sandbox.write_remote_file("od-source", "src/sub/file.txt", "payload");
+    sandbox.mkdir_remote("od-source", "src/empty");
+    sandbox.mkdir_remote("nc-target", "");
+    sandbox
+        .provider()
+        .move_entry(
+            &cloud_path("rclone://od-source/src"),
+            &cloud_path("rclone://nc-target/src"),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+    let log = sandbox.read_log();
+    assert!(
+        log.lines().any(|l| l.contains(" move ")
+            && l.contains("--create-empty-src-dirs")
+            && l.contains("--delete-empty-src-dirs")),
+        "{log}"
+    );
+    assert!(!sandbox.remote_path("od-source", "src").exists());
+    assert!(sandbox.remote_path("nc-target", "src/empty").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn one_name_with_a_backslash_does_not_hide_the_whole_cloud_folder() {
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.set_remote_provider_type("backslash-listing", "drive");
+    sandbox.write_remote_file("backslash-listing", "Music/AC\\DC.mp3", "a");
+    sandbox.write_remote_file("backslash-listing", "Music/plain.txt", "b");
+    let entries = sandbox
+        .provider()
+        .list_dir_with_read_options(
+            &cloud_path("rclone://backslash-listing/Music"),
+            RcloneReadOptions {
+                backend: super::RcloneReadBackend::CliOnly,
+                ..Default::default()
+            },
+        )
+        .expect("a legal Drive name must not make its folder unreadable");
+    assert!(entries.iter().any(|entry| entry.name == "plain.txt"));
+    let song = entries
+        .iter()
+        .find(|entry| entry.name == "AC\\DC.mp3")
+        .expect("listed under its real name");
+    let song = CloudPath::parse(&song.path).unwrap();
+    assert_eq!(
+        song.to_rclone_remote_spec(),
+        "backslash-listing:Music/AC\\DC.mp3"
+    );
+}
+
+#[test]
+fn a_name_that_cannot_be_addressed_is_left_out_of_its_folder() {
+    let items = parse_lsjson_items(
+        r#"[{"Name":"..","IsDir":true,"Size":-1},{"Name":"a/b.txt","IsDir":false,"Size":1},
+            {"Name":"","IsDir":false,"Size":1},{"Name":"plain.txt","IsDir":false,"Size":1}]"#,
+    )
+    .unwrap();
+    let entries = cloud_entries_from_lsjson_items(
+        &CloudPath::parse("rclone://work/docs").unwrap(),
+        items.into_iter().map(|item| (item, None)),
+        "test",
+        false,
+    )
+    .unwrap();
+    let paths: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(paths, ["rclone://work/docs/plain.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn prechecked_cloud_move_never_replaces_a_destination_the_listing_missed() {
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.write_remote_file("work", "src/report.txt", "moved file");
+    sandbox.write_remote_file("work", "dst/report.txt", "colleague's file");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = sandbox.provider().move_entry(
+        &cloud_path("rclone://work/src/report.txt"),
+        &cloud_path("rclone://work/dst/report.txt"),
+        false,
+        true,
+        Some(&cancel),
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read_to_string(sandbox.remote_path("work", "dst/report.txt")).unwrap(),
+        "colleague's file"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_transfer_between_clouds_names_what_rclone_left_out() {
+    for moving in [false, true] {
+        let sandbox = FakeRcloneSandbox::new();
+        sandbox.write_remote_file("work", "src/caf\u{e9}.txt", "left out");
+        sandbox.write_remote_file("work", "src/other.txt", "arrives");
+        sandbox.mkdir_remote("other", "");
+        fs::write(
+            sandbox.script_path.with_file_name("left-out"),
+            "caf\u{e9}.txt",
+        )
+        .unwrap();
+        let provider = sandbox.provider();
+        let (src, dst) = (
+            cloud_path("rclone://work/src"),
+            cloud_path("rclone://other/dst"),
+        );
+        let error = if moving {
+            provider.move_entry(&src, &dst, false, true, None)
+        } else {
+            provider.copy_entry(&src, &dst, false, true, None)
+        }
+        .unwrap_err();
+        assert!(
+            error.message().contains("\"caf\u{e9}.txt\" was left out"),
+            "{error}"
+        );
+        assert!(sandbox.remote_path("other", "dst/other.txt").exists());
+        assert!(sandbox.remote_path("work", "src/caf\u{e9}.txt").exists());
+    }
 }

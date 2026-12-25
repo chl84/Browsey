@@ -228,6 +228,7 @@ pub(crate) enum FsErrorCode {
     OpenFailed,
     TrashFailed,
     NetworkConfirmationRequired,
+    UndoConfirmationRequired,
     UnknownError,
 }
 
@@ -250,6 +251,7 @@ impl ErrorCode for FsErrorCode {
             Self::OpenFailed => "open_failed",
             Self::TrashFailed => "trash_failed",
             Self::NetworkConfirmationRequired => "network_confirmation_required",
+            Self::UndoConfirmationRequired => "undo_confirmation_required",
             Self::UnknownError => "unknown_error",
         }
     }
@@ -391,6 +393,8 @@ impl From<crate::undo::UndoError> for FsError {
             crate::undo::UndoErrorCode::ReadOnlyFilesystem => FsErrorCode::ReadOnlyFilesystem,
             crate::undo::UndoErrorCode::TargetExists => FsErrorCode::TargetExists,
             crate::undo::UndoErrorCode::SymlinkUnsupported => FsErrorCode::SymlinkUnsupported,
+            crate::undo::UndoErrorCode::BackupUnavailable => FsErrorCode::UndoConfirmationRequired,
+            crate::undo::UndoErrorCode::Cancelled => FsErrorCode::Cancelled,
             crate::undo::UndoErrorCode::CrossDeviceMove
             | crate::undo::UndoErrorCode::AtomicRenameUnsupported
             | crate::undo::UndoErrorCode::SnapshotMismatch

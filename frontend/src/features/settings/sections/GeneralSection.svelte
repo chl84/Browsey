@@ -25,8 +25,8 @@
   <div class="group-heading">General</div><div class="group-spacer"></div>
 
   {#if showDefaultViewRow}
-    <div class="form-label">Default view</div>
-    <div class="form-control radios">
+    <div class="form-label" id="settings-default-view">Default view</div>
+    <div class="form-control radios" role="radiogroup" aria-labelledby="settings-default-view">
       <Radio
         name="default-view"
         value="list"
@@ -103,9 +103,10 @@
   {/if}
 
   {#if showStartDirRow}
-    <div class="form-label">Start directory</div>
+    <label class="form-label" for="settings-start-dir">Start directory</label>
     <div class="form-control">
       <input
+        id="settings-start-dir"
         type="text"
         value={settings.startDir}
         placeholder="~ or /path"

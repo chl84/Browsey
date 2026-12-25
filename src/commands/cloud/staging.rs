@@ -1,10 +1,11 @@
 //! Protected local staging for archives and copy-only external exports.
-//! Failure/cancellation retains local data and never deletes cloud originals.
+//! Failure and cancellation remove the downloads again and never delete cloud originals.
+//! A finished result that could not be uploaded is kept.
 use super::{
     error::{map_api_result, CloudCommandError, CloudCommandErrorCode, CloudCommandResult},
     path::CloudPath,
     provider::CloudProvider,
-    workspace,
+    workspace::{self, TempDirGuard},
 };
 use crate::{
     errors::api_error::{ApiError, ApiResult},
@@ -67,11 +68,36 @@ fn paths_and_parent(paths: Vec<String>) -> CloudCommandResult<(Vec<CloudPath>, C
     Ok((paths, parent))
 }
 
-fn retained(mut error: ApiError, stage: &Path) -> ApiError {
+/// Ends a job whose result could not be uploaded. The downloads are copies of what is still
+/// in the cloud. The result took work to make, so unless the user cancelled it stays, and
+/// the message says where.
+fn keep_result(stage: TempDirGuard, what: &str, result: &Path, mut error: ApiError) -> ApiError {
+    if error.code == "cancelled" {
+        return error;
+    }
+    let staged = |path: &Path| match (path.canonicalize(), stage.path().canonicalize()) {
+        (Ok(path), Ok(stage)) => path.starts_with(stage),
+        _ => false,
+    };
+    // Archives are made, and extracted, beside their inputs.
+    if let Some(inputs) = result.parent().filter(|inputs| staged(inputs)) {
+        for entry in fs::read_dir(inputs).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path != result {
+                let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir_all(&path));
+            }
+        }
+    }
+    stage.keep();
+    let end = if error.message.ends_with('.') {
+        ""
+    } else {
+        "."
+    };
     error.message = format!(
-        "{} Local working data retained at {}. Cloud originals were not removed.",
+        "{}{end} {what} kept at {}.",
         error.message,
-        stage.display()
+        result.display()
     );
     error
 }
@@ -117,9 +143,12 @@ pub async fn prepare_cloud_external_copy(
     ))?;
     let token = guard.as_ref().map(|guard| guard.token());
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let stage = map_api_result(workspace::operation_dir("export"))?;
-        download(&paths, &stage, &app, token, progress_event)
-            .map_err(|error| retained(error, &stage))
+        let _mutation = crate::tasks::mutations::begin("Downloading files");
+        let stage = TempDirGuard::new(map_api_result(workspace::operation_dir("export"))?);
+        let local = download(&paths, stage.path(), &app, token, progress_event)?;
+        // The other application reads these files after this returns.
+        stage.keep();
+        Ok(local)
     })
     .await;
     result.map_err(|error| {
@@ -151,45 +180,50 @@ pub async fn compress_cloud_entries(
     let token = guard.as_ref().map(|guard| guard.token());
     let password = password.map(Zeroizing::new);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let stage = map_api_result(workspace::operation_dir("compress"))?;
-        let result = (|| {
-            let provider = map_api_result(
-                super::configured_rclone_provider()
-                    .map(|provider| provider.with_progress(&app, progress_event.as_deref()))
-                    .map_err(CloudCommandError::from),
-            )?;
-            if map_api_result(provider.stat_path(&target))?.is_some() {
-                return Err(ApiError::new(
-                    "destination_exists",
-                    "The cloud archive already exists",
-                ));
-            }
-            let local = download(&paths, &stage, &app, token.clone(), progress_event.clone())?;
-            phase(&app, progress_event.as_deref(), "Creating local archive…");
-            let archive = crate::commands::compress::compress_staged(
-                Some(app.clone()),
-                local,
-                name,
-                level,
-                progress_event.clone(),
-                password.as_deref().map(String::as_str),
-                token.clone(),
-            )?;
-            phase(&app, progress_event.as_deref(), "Uploading archive…");
-            let _permit = super::limits_for_staging(vec![target.remote().to_owned()]);
-            let result = map_api_result(provider.upload_new_file(
-                Path::new(&archive),
-                &target,
-                token.as_deref(),
+        let _mutation = crate::tasks::mutations::begin("Creating archive");
+        let stage = TempDirGuard::new(map_api_result(workspace::operation_dir("compress"))?);
+        let provider = map_api_result(
+            super::configured_rclone_provider()
+                .map(|provider| provider.with_progress(&app, progress_event.as_deref()))
+                .map_err(CloudCommandError::from),
+        )?;
+        if map_api_result(provider.stat_path(&target))?.is_some() {
+            return Err(ApiError::new(
+                "destination_exists",
+                "The cloud archive already exists",
             ));
-            super::invalidate_cloud_write_paths(std::slice::from_ref(&target));
-            result?;
-            Ok(target.to_string())
-        })();
-        if result.is_ok() {
-            let _ = fs::remove_dir_all(&stage);
         }
-        result.map_err(|error| retained(error, &stage))
+        let local = download(
+            &paths,
+            stage.path(),
+            &app,
+            token.clone(),
+            progress_event.clone(),
+        )?;
+        phase(&app, progress_event.as_deref(), "Creating local archive…");
+        let archive = crate::commands::compress::compress_staged(
+            Some(app.clone()),
+            local,
+            name,
+            level,
+            progress_event.clone(),
+            password.as_deref().map(String::as_str),
+            token.clone(),
+        )?;
+        let archive = Path::new(&archive);
+        phase(&app, progress_event.as_deref(), "Uploading archive…");
+        let _permit = super::limits_for_staging(vec![target.remote().to_owned()]);
+        let uploaded = map_api_result(provider.upload_new_file(archive, &target, token.as_deref()));
+        super::invalidate_cloud_write_paths(std::slice::from_ref(&target));
+        match uploaded {
+            Ok(()) => Ok(target.to_string()),
+            Err(error) => Err(keep_result(
+                stage,
+                "The finished archive is",
+                archive,
+                error,
+            )),
+        }
     })
     .await;
     result.map_err(|error| {
@@ -217,20 +251,27 @@ pub async fn extract_cloud_archive(
     let token = guard.as_ref().map(|guard| guard.token());
     let password = password.map(Zeroizing::new);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let stage = map_api_result(workspace::operation_dir("extract"))?;
-        let result = (|| {
-            let local = download(&paths, &stage, &app, token.clone(), progress_event.clone())?;
-            phase(&app, progress_event.as_deref(), "Extracting local archive…");
-            let mut extracted = crate::commands::decompress::extract_staged(
-                Some(&app),
-                local[0].clone(),
-                progress_event.clone(),
-                password.as_deref().map(String::as_str),
-                token.clone(),
-            )?;
-            let output = PathBuf::from(&extracted.destination);
-            reject_upload_symlinks(&output)?;
+        let _mutation = crate::tasks::mutations::begin("Extracting archive");
+        let stage = TempDirGuard::new(map_api_result(workspace::operation_dir("extract"))?);
+        let local = download(
+            &paths,
+            stage.path(),
+            &app,
+            token.clone(),
+            progress_event.clone(),
+        )?;
+        phase(&app, progress_event.as_deref(), "Extracting local archive…");
+        let mut extracted = crate::commands::decompress::extract_staged(
+            Some(&app),
+            local[0].clone(),
+            progress_event.clone(),
+            password.as_deref().map(String::as_str),
+            token.clone(),
+        )?;
+        let output = PathBuf::from(&extracted.destination);
+        let uploaded = (|| {
             let suffix = stage
+                .path()
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| ApiError::new("invalid_path", "Invalid staging directory"))?;
@@ -251,19 +292,25 @@ pub async fn extract_cloud_archive(
             let result = crate::commands::transfer::copy_staged_entry(
                 output.to_string_lossy().into_owned(),
                 target.to_string(),
-                app,
+                app.clone(),
                 token,
-                progress_event,
+                progress_event.clone(),
             );
             super::invalidate_cloud_write_paths(std::slice::from_ref(&target));
-            result?;
-            extracted.destination = target.to_string();
-            Ok(extracted)
+            result.map(|_| target)
         })();
-        if result.is_ok() {
-            let _ = fs::remove_dir_all(&stage);
+        match uploaded {
+            Ok(target) => {
+                extracted.destination = target.to_string();
+                Ok(extracted)
+            }
+            Err(error) => Err(keep_result(
+                stage,
+                "The extracted files are",
+                &output,
+                error,
+            )),
         }
-        result.map_err(|error| retained(error, &stage))
     })
     .await;
     result.map_err(|error| {
@@ -272,23 +319,6 @@ pub async fn extract_cloud_archive(
             format!("Cloud extraction task failed: {error}"),
         )
     })?
-}
-
-fn reject_upload_symlinks(path: &Path) -> ApiResult<()> {
-    for entry in walkdir::WalkDir::new(path).follow_links(false) {
-        let entry = entry.map_err(|error| {
-            ApiError::new(
-                "task_failed",
-                format!("Cannot inspect staged output: {error}"),
-            )
-        })?;
-        let metadata =
-            map_api_result(fs::symlink_metadata(entry.path()).map_err(workspace::io_error))?;
-        if metadata.file_type().is_symlink() || (!metadata.is_file() && !metadata.is_dir()) {
-            return Err(ApiError::new("unsupported", "Cloud archive upload does not support symlinks or special files; use the retained local output"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -308,35 +338,32 @@ mod tests {
     }
 
     #[test]
-    fn retained_errors_preserve_password_and_cancellation_codes() {
-        for code in [
-            "archive_password_required",
-            "archive_invalid_password",
-            "cancelled",
-        ] {
-            let error = retained(
-                ApiError::new(code, "original failure"),
-                Path::new("/private/stage"),
+    fn only_a_finished_result_outlives_a_failed_upload() {
+        for (code, kept) in [("network_error", true), ("cancelled", false)] {
+            let root = fixture();
+            let inputs = root.join("extract-1/inputs");
+            let result = inputs.join("project");
+            fs::create_dir_all(result.join("empty")).unwrap();
+            fs::write(result.join("notes.txt"), "extracted").unwrap();
+            fs::write(inputs.join("project.zip"), "downloaded archive").unwrap();
+            let stage = TempDirGuard::new(root.join("extract-1"));
+            let error = keep_result(
+                stage,
+                "The extracted files are",
+                &result,
+                ApiError::new(code, "Upload stopped."),
             );
             assert_eq!(error.code, code);
-            assert!(error.message.contains("/private/stage"));
-            assert!(error.message.contains("Cloud originals were not removed"));
+            assert_eq!(result.join("notes.txt").exists(), kept);
+            assert_eq!(
+                error.message.contains(&*result.to_string_lossy()),
+                kept,
+                "{}",
+                error.message
+            );
+            assert!(!inputs.join("project.zip").exists());
+            fs::remove_dir_all(root).unwrap();
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn staged_upload_accepts_empty_directories_but_rejects_symlinks() {
-        let root = fixture();
-        fs::create_dir(root.join("empty")).unwrap();
-        fs::write(root.join("regular.txt"), "contents").unwrap();
-        assert!(reject_upload_symlinks(&root).is_ok());
-        std::os::unix::fs::symlink("regular.txt", root.join("link")).unwrap();
-        assert_eq!(
-            reject_upload_symlinks(&root).unwrap_err().code,
-            "unsupported"
-        );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

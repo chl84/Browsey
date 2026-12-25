@@ -841,7 +841,7 @@ fn mixed_move_source_root_cleanup_retains_replacements_new_contents_and_cancella
     fs::rename(&source, sandbox.local_path("original-held")).unwrap();
     fs::create_dir(&source).unwrap();
     assert_eq!(
-        remove_moved_source_root(&sandbox.cli(), &arg, Some(&identity), None, None)
+        remove_moved_source_root(&sandbox.cli(), &arg, Some(&identity), None)
             .unwrap_err()
             .code_str(),
         "task_failed"
@@ -850,7 +850,7 @@ fn mixed_move_source_root_cleanup_retains_replacements_new_contents_and_cancella
 
     let current = crate::fs_utils::FileIdentity::capture(&source).unwrap();
     fs::write(source.join("new.txt"), b"new source contents").unwrap();
-    assert!(remove_moved_source_root(&sandbox.cli(), &arg, Some(&current), None, None).is_err());
+    assert!(remove_moved_source_root(&sandbox.cli(), &arg, Some(&current), None).is_err());
     assert_eq!(
         fs::read(source.join("new.txt")).unwrap(),
         b"new source contents"
@@ -861,7 +861,6 @@ fn mixed_move_source_root_cleanup_retains_replacements_new_contents_and_cancella
             &sandbox.cli(),
             &arg,
             Some(&current),
-            None,
             Some(&AtomicBool::new(true))
         )
         .unwrap_err()
@@ -869,9 +868,9 @@ fn mixed_move_source_root_cleanup_retains_replacements_new_contents_and_cancella
         "cancelled"
     );
     assert!(source.is_dir());
-    remove_moved_source_root(&sandbox.cli(), &arg, Some(&current), None, None).unwrap();
+    remove_moved_source_root(&sandbox.cli(), &arg, Some(&current), None).unwrap();
     assert!(!source.exists());
-    remove_moved_source_root(&sandbox.cli(), &arg, Some(&current), None, None).unwrap();
+    remove_moved_source_root(&sandbox.cli(), &arg, Some(&current), None).unwrap();
 }
 
 #[cfg(unix)]
@@ -880,13 +879,13 @@ fn mixed_move_cloud_source_root_cleanup_is_empty_only_and_never_purges() {
     let sandbox = FakeRcloneSandbox::new();
     sandbox.write_remote_file("work", "source/new.txt", "new source contents");
     let source = LocalOrCloudArg::Cloud(sandbox.cloud_path("rclone://work/source"));
-    assert!(remove_moved_source_root(&sandbox.cli(), &source, None, Some("work"), None).is_err());
+    assert!(remove_moved_source_root(&sandbox.cli(), &source, None, None).is_err());
     assert_eq!(
         fs::read(sandbox.remote_path("work", "source/new.txt")).unwrap(),
         b"new source contents"
     );
     fs::remove_file(sandbox.remote_path("work", "source/new.txt")).unwrap();
-    remove_moved_source_root(&sandbox.cli(), &source, None, Some("work"), None).unwrap();
+    remove_moved_source_root(&sandbox.cli(), &source, None, None).unwrap();
     assert!(!sandbox.remote_path("work", "source").exists());
     let log = fs::read_to_string(sandbox.root.join("fake-rclone.log")).unwrap();
     assert!(!log.contains("purge"));
@@ -1409,7 +1408,7 @@ fn mixed_execute_cloud_to_local_move_cancels_during_second_active_transfer() {
     let sandbox = FakeRcloneSandbox::new();
     sandbox.write_remote_file("work", "src/a.txt", "alpha");
     sandbox.write_remote_file("work", "src/b.txt", "beta");
-    sandbox.set_subcommand_delay("moveto", 2, 1500);
+    sandbox.set_subcommand_delay("copyto", 2, 1500);
     let cli = sandbox.cli();
     let local_dest = sandbox.local_path("dest");
     fs::create_dir_all(&local_dest).expect("mkdir local dest");
@@ -1437,7 +1436,7 @@ fn mixed_execute_cloud_to_local_move_cancels_during_second_active_transfer() {
         )
     });
 
-    sandbox.wait_for_subcommand_delay("moveto", Duration::from_secs(3));
+    sandbox.wait_for_subcommand_delay("copyto", Duration::from_secs(3));
     cancel.store(true, Ordering::SeqCst);
     let err = worker
         .join()
@@ -2238,4 +2237,534 @@ fn completed_cloud_upload_deletes_only_unchanged_uncancelled_local_sources() {
             _ => unreachable!(),
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_cloud_file_to_local_leaves_the_original_in_provider_trash() {
+    let _guard = fake_rclone_test_lock();
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.write_remote_file("work", "src/budget.xlsx", "cloud original");
+    let dest = sandbox.local_path("dest");
+    fs::create_dir_all(&dest).unwrap();
+    execute_mixed_entry_to_blocking_with_cli(
+        &sandbox.cli(),
+        MixedTransferOp::Move,
+        MixedTransferPair {
+            src: LocalOrCloudArg::Cloud(sandbox.cloud_path("rclone://work/src/budget.xlsx")),
+            dst: LocalOrCloudArg::Local(dest.join("budget.xlsx")),
+            cloud_remote_for_error_mapping: Some("work".into()),
+        },
+        MixedTransferWriteOptions::default(),
+        None,
+        Some(TransferProgressContext {
+            app: None,
+            event_name: "cloud-local-move-trash".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(dest.join("budget.xlsx")).unwrap(),
+        b"cloud original"
+    );
+    assert!(sandbox.state_root.join(".trash/budget.xlsx").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_folder_with_nested_symlink_is_not_reported_as_copied_to_cloud() {
+    let _guard = fake_rclone_test_lock();
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.mkdir_remote("work", "dest");
+    sandbox.write_local_file("project/notes.txt", "notes");
+    let target = sandbox.write_local_file("shared/photo.jpg", "photo");
+    std::os::unix::fs::symlink(&target, sandbox.local_path("project/photo.jpg")).unwrap();
+    let error = execute_mixed_entry_to_blocking_with_cli(
+        &sandbox.cli(),
+        MixedTransferOp::Copy,
+        MixedTransferPair {
+            src: LocalOrCloudArg::Local(sandbox.local_path("project")),
+            dst: LocalOrCloudArg::Cloud(sandbox.cloud_path("rclone://work/dest/project")),
+            cloud_remote_for_error_mapping: Some("work".into()),
+        },
+        MixedTransferWriteOptions::default(),
+        None,
+        None,
+    )
+    .expect_err("skipped entries must not be a success");
+    assert_eq!(error.code_str(), "symlink_unsupported");
+}
+
+#[cfg(unix)]
+impl FakeRcloneSandbox {
+    fn patch_script(&self, from: &str, to: &str) {
+        let script = fs::read_to_string(&self.script_path).unwrap();
+        assert_eq!(script.matches(from).count(), 1, "{from}");
+        fs::write(&self.script_path, script.replace(from, to)).unwrap();
+    }
+
+    /// Every way a file can be moved out of the cloud: alone or in a batch, with progress or not.
+    fn move_file_out(&self, batch: bool, progress: bool) -> TransferResult<()> {
+        let dest = self.local_path("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let source = self.cloud_path("rclone://work/src/budget.xlsx");
+        let progress = progress.then(|| TransferProgressContext {
+            app: None,
+            event_name: "move-out-of-cloud".into(),
+        });
+        if batch {
+            let sources = vec![source, self.cloud_path("rclone://work/src/other.txt")];
+            let route = MixedTransferRoute::CloudToLocal {
+                sources,
+                dest_dir: dest,
+            };
+            execute_mixed_entries_blocking_with_cli(
+                &self.cli(),
+                MixedTransferOp::Move,
+                route,
+                MixedTransferWriteOptions::default(),
+                None,
+                progress,
+            )
+            .map(|_| ())
+        } else {
+            let pair = MixedTransferPair {
+                src: LocalOrCloudArg::Cloud(source),
+                dst: LocalOrCloudArg::Local(dest.join("budget.xlsx")),
+                cloud_remote_for_error_mapping: Some("work".into()),
+            };
+            execute_mixed_entry_to_blocking_with_cli(
+                &self.cli(),
+                MixedTransferOp::Move,
+                pair,
+                MixedTransferWriteOptions::default(),
+                None,
+                progress,
+            )
+            .map(|_| ())
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cloud_original_is_kept_when_it_changed_or_its_copy_is_incomplete() {
+    const COPY: &str = "\n        cp -f -- \"$src\" \"$dst\"\n";
+    let _guard = fake_rclone_test_lock();
+    for (after_download, expected) in [
+        (
+            "\n        cp -f -- \"$src\" \"$dst\"; printf ' and a newer edit' >> \"$src\"\n",
+            "changed in the cloud",
+        ),
+        (
+            "\n        head -c 5 -- \"$src\" > \"$dst\"\n",
+            "missing or incomplete",
+        ),
+        ("\n        :\n", "missing or incomplete"),
+    ] {
+        for batch in [false, true] {
+            for progress in [false, true] {
+                let sandbox = FakeRcloneSandbox::new();
+                sandbox.write_remote_file("work", "src/budget.xlsx", "cloud original");
+                sandbox.write_remote_file("work", "src/other.txt", "not reached");
+                sandbox.patch_script(COPY, after_download);
+                let folder = sandbox.cloud_path("rclone://work/src");
+                crate::commands::cloud::store_cloud_dir_listing_cache_entry_for_tests(
+                    &folder,
+                    vec![sample_cloud_cache_entry(
+                        "rclone://work/src/budget.xlsx",
+                        "budget.xlsx",
+                    )],
+                );
+                let error = sandbox.move_file_out(batch, progress).unwrap_err();
+                assert_eq!(error.code_str(), "task_failed");
+                assert!(error.message().contains(expected), "{error}");
+                assert!(
+                    !crate::commands::cloud::cloud_dir_listing_cache_contains_for_tests(&folder),
+                    "the user is asked to compare, so the folder must be listed anew"
+                );
+                let kept =
+                    fs::read_to_string(sandbox.remote_path("work", "src/budget.xlsx")).unwrap();
+                assert!(kept.starts_with("cloud original"));
+                assert!(sandbox.remote_path("work", "src/other.txt").exists());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cloud_original_is_removed_after_every_kind_of_verified_move() {
+    let _guard = fake_rclone_test_lock();
+    for batch in [false, true] {
+        for progress in [false, true] {
+            let sandbox = FakeRcloneSandbox::new();
+            sandbox.write_remote_file("work", "src/budget.xlsx", "cloud original");
+            sandbox.write_remote_file("work", "src/other.txt", "second");
+            sandbox.move_file_out(batch, progress).unwrap();
+            assert_eq!(
+                fs::read(sandbox.local_path("dest/budget.xlsx")).unwrap(),
+                b"cloud original"
+            );
+            assert!(!sandbox.remote_path("work", "src/budget.xlsx").exists());
+            assert_eq!(
+                sandbox.remote_path("work", "src/other.txt").exists(),
+                !batch
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cloud_source_counts_as_changed_by_size_date_or_kind() {
+    let before = sample_cloud_cache_entry("rclone://work/a.txt", "a.txt");
+    assert!(!cloud_source_changed(&before, &before.clone()));
+    for change in [
+        |entry: &mut CloudEntry| entry.size = None,
+        |entry: &mut CloudEntry| entry.modified = Some("2026-12-25 12:00".into()),
+        |entry: &mut CloudEntry| entry.kind = CloudEntryKind::Dir,
+    ] {
+        let mut now = before.clone();
+        change(&mut now);
+        assert!(cloud_source_changed(&before, &now));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rclone_moves_out_of_the_cloud_never_use_a_configured_hard_delete() {
+    let _guard = fake_rclone_test_lock();
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.write_remote_file("work", "src/folder/file.txt", "payload");
+    let dest = sandbox.local_path("dest");
+    fs::create_dir_all(&dest).unwrap();
+    execute_mixed_entries_blocking_with_cli(
+        &sandbox.cli(),
+        MixedTransferOp::Move,
+        MixedTransferRoute::CloudToLocal {
+            sources: vec![sandbox.cloud_path("rclone://work/src/folder")],
+            dest_dir: dest.clone(),
+        },
+        MixedTransferWriteOptions::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(dest.join("folder/file.txt")).unwrap(), b"payload");
+    let log = fs::read_to_string(sandbox.root.join("fake-rclone.log")).unwrap();
+    let transfer = log.lines().find(|line| line.contains(" move ")).unwrap();
+    assert!(transfer.contains("--onedrive-hard-delete=false"));
+    assert!(transfer.contains("--drive-use-trash=true"));
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_is_uploaded_when_rclone_would_leave_something_out() {
+    use std::os::unix::ffi::OsStrExt;
+    let _guard = fake_rclone_test_lock();
+    for (link, code) in [(true, "symlink_unsupported"), (false, "unsupported")] {
+        for op in [MixedTransferOp::Copy, MixedTransferOp::Move] {
+            let sandbox = FakeRcloneSandbox::new();
+            sandbox.mkdir_remote("work", "dest");
+            let plain = sandbox.write_local_file("plain.txt", "first in the selection");
+            sandbox.write_local_file("project/notes.txt", "notes");
+            sandbox.write_local_file("project/sub/deep.txt", "deep");
+            let odd = sandbox.local_path("project/sub/odd");
+            if link {
+                std::os::unix::fs::symlink("deep.txt", &odd).unwrap();
+            } else {
+                let path = std::ffi::CString::new(odd.as_os_str().as_bytes()).unwrap();
+                // SAFETY: a valid C string for a path inside this test's own folder.
+                assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            }
+            let error = execute_mixed_entries_blocking_with_cli(
+                &sandbox.cli(),
+                op,
+                MixedTransferRoute::LocalToCloud {
+                    sources: vec![plain.clone(), sandbox.local_path("project")],
+                    dest_dir: sandbox.cloud_path("rclone://work/dest"),
+                },
+                MixedTransferWriteOptions::default(),
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.code_str(), code);
+            assert!(error.message().contains("sub/odd"), "{error}");
+            assert_eq!(error.message().contains("Compress the folder"), link);
+            assert!(plain.exists() && sandbox.local_path("project/notes.txt").exists());
+            let uploaded = fs::read_dir(sandbox.remote_path("work", "dest")).unwrap();
+            assert_eq!(uploaded.count(), 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn names_a_cloud_service_cannot_tell_apart_are_refused_before_the_upload() {
+    use cloud::types::CloudProviderKind;
+    use std::os::unix::ffi::OsStrExt;
+    let _guard = fake_rclone_test_lock();
+    let sandbox = FakeRcloneSandbox::new();
+    cloud::set_cloud_provider_kind_override_for_tests("one", CloudProviderKind::Onedrive);
+    cloud::set_cloud_provider_kind_override_for_tests("next", CloudProviderKind::Nextcloud);
+    // The same name in different folders is no conflict.
+    let unnamed = std::ffi::OsStr::from_bytes(b"\xff");
+    fs::create_dir_all(sandbox.local_path("project/docs").join(unnamed)).unwrap();
+    fs::write(
+        sandbox
+            .local_path("project/docs")
+            .join(unnamed)
+            .join("readme.md"),
+        "in a folder without a readable name",
+    )
+    .unwrap();
+    for path in [
+        "README.md",
+        "docs/Readme.md",
+        "docs/a/README.md",
+        "src/readme.md",
+    ] {
+        sandbox.write_local_file(&format!("project/{path}"), path);
+    }
+    let project = sandbox.local_path("project");
+    preflight::check_upload(&project, Some("one"), None).unwrap();
+
+    let twin = sandbox.write_local_file("project/docs/README.md", "the other one");
+    preflight::check_upload(&project, Some("next"), None).unwrap();
+    let error = execute_mixed_entry_to_blocking_with_cli(
+        &sandbox.cli(),
+        MixedTransferOp::Move,
+        MixedTransferPair {
+            src: LocalOrCloudArg::Local(project.clone()),
+            dst: LocalOrCloudArg::Cloud(sandbox.cloud_path("rclone://one/project")),
+            cloud_remote_for_error_mapping: Some("one".into()),
+        },
+        MixedTransferWriteOptions::default(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    cloud::clear_cloud_provider_kind_overrides_for_tests();
+    assert_eq!(error.code_str(), "unsupported");
+    assert!(
+        error
+            .message()
+            .contains("'README.md' and 'Readme.md' in 'project/docs'"),
+        "{error}"
+    );
+    assert!(twin.exists() && project.join("docs/Readme.md").exists());
+    assert!(!sandbox.remote_path("one", "project").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_is_never_merged_into_one_that_appeared_after_the_preview() {
+    let _guard = fake_rclone_test_lock();
+    for op in [MixedTransferOp::Copy, MixedTransferOp::Move] {
+        for upload in [true, false] {
+            let sandbox = FakeRcloneSandbox::new();
+            // Equal in size, so rclone can take one for a copy of the other.
+            let local_file = sandbox.write_local_file("project/notes.txt", "local version");
+            sandbox.write_remote_file("work", "project/notes.txt", "cloud version");
+            let local = LocalOrCloudArg::Local(sandbox.local_path("project"));
+            let cloud = LocalOrCloudArg::Cloud(sandbox.cloud_path("rclone://work/project"));
+            let (src, dst) = if upload {
+                (local, cloud)
+            } else {
+                (cloud, local)
+            };
+            let error = execute_mixed_entry_to_blocking_with_cli(
+                &sandbox.cli(),
+                op,
+                MixedTransferPair {
+                    src,
+                    dst,
+                    cloud_remote_for_error_mapping: Some("work".into()),
+                },
+                MixedTransferWriteOptions {
+                    overwrite: false,
+                    prechecked: true,
+                },
+                None,
+                None,
+            )
+            .expect_err("the folder must not be merged");
+            assert_eq!(error.code_str(), "destination_exists");
+            assert_eq!(fs::read_to_string(&local_file).unwrap(), "local version");
+            assert_eq!(
+                fs::read_to_string(sandbox.remote_path("work", "project/notes.txt")).unwrap(),
+                "cloud version"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn names_that_differ_only_in_how_accents_are_stored_are_refused_before_the_upload() {
+    let _guard = fake_rclone_test_lock();
+    let sandbox = FakeRcloneSandbox::new();
+    let project = sandbox.local_path("project");
+    sandbox.write_local_file("project/menus/caf\u{e9}.txt", "one character");
+    sandbox.write_local_file("project/cafe\u{301}.txt", "in another folder");
+    sandbox.write_local_file("project/menus/cafe.txt", "another name");
+    preflight::check_upload(&project, Some("work"), None).unwrap();
+
+    sandbox.write_local_file("project/menus/cafe\u{301}.txt", "two characters");
+    let error = preflight::check_upload(&project, Some("work"), None).unwrap_err();
+    assert_eq!(error.code_str(), "unsupported");
+    assert!(
+        error
+            .message()
+            .contains("'project/menus' holds two items named"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn what_rclone_leaves_out_of_a_folder_is_reported_and_kept() {
+    let _guard = fake_rclone_test_lock();
+    for op in [MixedTransferOp::Copy, MixedTransferOp::Move] {
+        for upload in [false, true] {
+            let sandbox = FakeRcloneSandbox::new();
+            fs::write(
+                sandbox.script_path.with_file_name("left-out"),
+                "caf\u{e9}.txt",
+            )
+            .unwrap();
+            let on_disk = sandbox.local_path("project");
+            let in_cloud = sandbox.remote_path("work", "project");
+            for name in ["caf\u{e9}.txt", "other.txt"] {
+                if upload {
+                    sandbox.write_local_file(&format!("project/{name}"), name);
+                } else {
+                    sandbox.write_remote_file("work", &format!("project/{name}"), name);
+                }
+            }
+            let local = LocalOrCloudArg::Local(on_disk.clone());
+            let cloud = LocalOrCloudArg::Cloud(sandbox.cloud_path("rclone://work/project"));
+            let (src, dst, source, target) = if upload {
+                (local, cloud, on_disk, in_cloud)
+            } else {
+                (cloud, local, in_cloud, on_disk)
+            };
+            let error = execute_mixed_entry_to_blocking_with_cli(
+                &sandbox.cli(),
+                op,
+                MixedTransferPair {
+                    src,
+                    dst,
+                    cloud_remote_for_error_mapping: Some("work".into()),
+                },
+                MixedTransferWriteOptions::default(),
+                None,
+                None,
+            )
+            .expect_err("one file never arrived");
+            let done = if op == MixedTransferOp::Move {
+                "moved"
+            } else {
+                "copied"
+            };
+            assert!(
+                error.message().contains("\"caf\u{e9}.txt\" was left out")
+                    && error.message().contains(done),
+                "{error}"
+            );
+            assert!(target.join("other.txt").exists());
+            assert!(!target.join("caf\u{e9}.txt").exists());
+            assert!(source.join("caf\u{e9}.txt").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_appears_during_a_folder_move_is_kept_together_with_the_source() {
+    let _guard = fake_rclone_test_lock();
+    for upload in [true, false] {
+        let sandbox = FakeRcloneSandbox::new();
+        let on_disk = sandbox.local_path("project/notes.txt");
+        let in_cloud = sandbox.remote_path("work", "project/notes.txt");
+        let local = LocalOrCloudArg::Local(sandbox.local_path("project"));
+        let cloud = LocalOrCloudArg::Cloud(sandbox.cloud_path("rclone://work/project"));
+        // Equal in size, which is all rclone can compare without a common checksum.
+        let (pair, source, target) = if upload {
+            sandbox.write_local_file("project/notes.txt", "mine");
+            ((local, cloud), on_disk, in_cloud)
+        } else {
+            sandbox.write_remote_file("work", "project/notes.txt", "mine");
+            ((cloud, local), in_cloud, on_disk)
+        };
+        sandbox.set_subcommand_delay("move", 1, 1000);
+        let cli = sandbox.cli();
+        let worker = thread::spawn(move || {
+            execute_mixed_entry_to_blocking_with_cli(
+                &cli,
+                MixedTransferOp::Move,
+                MixedTransferPair {
+                    src: pair.0,
+                    dst: pair.1,
+                    cloud_remote_for_error_mapping: Some("work".into()),
+                },
+                MixedTransferWriteOptions::default(),
+                None,
+                None,
+            )
+        });
+        sandbox.wait_for_subcommand_delay("move", Duration::from_secs(5));
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "else").unwrap();
+        worker
+            .join()
+            .unwrap()
+            .expect_err("not everything was moved");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "else");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_selected_special_file_is_refused_and_a_missing_source_left_to_the_transfer() {
+    let sandbox = FakeRcloneSandbox::new();
+    let socket = sandbox.root.join("s");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let error = preflight::check_upload(&socket, None, None).unwrap_err();
+    assert_eq!(error.code_str(), "unsupported");
+    preflight::check_upload(&sandbox.local_path("missing"), None, None).unwrap();
+    let cancelled = AtomicBool::new(true);
+    sandbox.write_local_file("folder/file.txt", "x");
+    let error = preflight::check_upload(&sandbox.local_path("folder"), None, Some(&cancelled));
+    assert_eq!(error.unwrap_err().code_str(), "cancelled");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_connection_is_not_read_as_a_free_destination() {
+    let _guard = fake_rclone_test_lock();
+    let sandbox = FakeRcloneSandbox::new();
+    sandbox.mkdir_remote("work", "dest");
+    let source = sandbox.write_local_file("IMG_4041.jpg", "photo");
+    // What rclone prints: the path is part of the message.
+    sandbox.patch_script(
+        "    want_stat=0\n",
+        "    echo \"Propfind http://host/dest/IMG_4041.jpg: dial tcp: connection refused\" >&2\n    exit 1\n    want_stat=0\n",
+    );
+    let error = execute_mixed_entries_blocking_with_cli(
+        &sandbox.cli(),
+        MixedTransferOp::Copy,
+        MixedTransferRoute::LocalToCloud {
+            sources: vec![source],
+            dest_dir: sandbox.cloud_path("rclone://work/dest"),
+        },
+        MixedTransferWriteOptions::default(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(error.code_str(), "network_error");
+    assert!(!sandbox.remote_path("work", "dest/IMG_4041.jpg").exists());
 }

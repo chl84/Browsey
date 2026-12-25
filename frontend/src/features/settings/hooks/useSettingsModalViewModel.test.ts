@@ -1,3 +1,4 @@
+import { get } from 'svelte/store'
 import { describe, expect, it, vi } from 'vitest'
 
 import { DEFAULT_SETTINGS, rarSupportNote, type Settings } from '../settingsTypes'
@@ -164,5 +165,52 @@ describe('createSettingsModalViewModel filtering', () => {
     const model = vm.buildFilterModel({ ...DEFAULT_SETTINGS })
     expect(model.showPerformance).toBe(true)
     expect(model.showMountsPollRow).toBe(true)
+  })
+})
+
+it.each(['Tab', 'Enter', ' ', 'ArrowDown'])('does not bind the bare navigation key %s', key => {
+  const deps = buildDeps()
+  const vm = createSettingsModalViewModel(deps)
+  vm.beginShortcutCapture('delete_to_wastebasket')
+  vm.handleWindowKeydown(new KeyboardEvent('keydown', { key, cancelable: true }), true)
+  expect(deps.onChangeShortcut).not.toHaveBeenCalled()
+})
+
+describe('shortcut capture', () => {
+  const capture = () => {
+    const deps = buildDeps()
+    const vm = createSettingsModalViewModel(deps)
+    vm.beginShortcutCapture('delete_to_wastebasket')
+    const press = (key: string, init: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent('keydown', { key, cancelable: true, ...init })
+      vm.handleWindowKeydown(event, true)
+      return event
+    }
+    return { deps, vm, press }
+  }
+
+  it.each([false, true])('is left with Tab, which moves on as usual (Shift: %s)', (shiftKey) => {
+    const { deps, vm, press } = capture()
+    expect(press('Tab', { shiftKey }).defaultPrevented).toBe(false)
+    expect(get(vm.shortcutCaptureId)).toBeNull()
+    expect(deps.onChangeShortcut).not.toHaveBeenCalled()
+  })
+
+  it('says why a key on its own is not accepted and keeps waiting', () => {
+    const { deps, vm, press } = capture()
+    press('Control', { ctrlKey: true })
+    expect(get(vm.shortcutCaptureError)).toBe('')
+    expect(press('Enter').defaultPrevented).toBe(true)
+    expect(get(vm.shortcutCaptureError)).toBe('Press this key together with Ctrl or Alt.')
+    press('\u00E6', { ctrlKey: true })
+    expect(get(vm.shortcutCaptureError)).toBe('This key cannot be used in a shortcut. Press another one.')
+    expect(get(vm.shortcutCaptureId)).toBe('delete_to_wastebasket')
+    expect(deps.onChangeShortcut).not.toHaveBeenCalled()
+  })
+
+  it('still accepts a navigation key together with Ctrl', () => {
+    const { deps, press } = capture()
+    press('Enter', { ctrlKey: true })
+    expect(deps.onChangeShortcut).toHaveBeenCalledExactlyOnceWith('delete_to_wastebasket', 'Ctrl+Enter')
   })
 })

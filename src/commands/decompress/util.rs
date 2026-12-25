@@ -1,13 +1,15 @@
 use std::{
     collections::HashMap,
-    fs,
-    path::PathBuf,
+    fs::{self, File},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    time::SystemTime,
 };
 
+use super::error::DecompressResult;
 use crate::commands::archive_identity::ArchiveIdentity;
 use crate::fs_utils::debug_log;
 
@@ -16,6 +18,8 @@ mod path_ops;
 mod permissions;
 mod scan;
 mod stream_io;
+pub(super) mod streams;
+mod times;
 
 pub(super) const CHUNK: usize = 4 * 1024 * 1024;
 pub(super) const EXTRACT_TOTAL_BYTES_CAP: u64 = 100_000_000_000; // 100 GB
@@ -27,16 +31,20 @@ pub(super) use budget::{
     available_disk_bytes, effective_extract_bytes_cap, DiskSpaceGuard, ExtractBudget,
 };
 pub(super) use path_ops::{
-    clean_relative_path, create_unique_dir_nofollow, ensure_dir_nofollow, first_component,
-    open_unique_file, path_exists_nofollow, strip_known_suffixes,
+    clean_relative_path, create_unique_dir_nofollow, ensure_dir_nofollow, entry_destination,
+    first_component, open_unique_file, strip_known_suffixes,
 };
 pub(super) use permissions::{restore_file_mode, sevenz_mode};
 pub(super) use scan::ScanControl;
 #[cfg(test)]
 pub(super) use stream_io::set_copy_cancel_after_writes_for_tests;
 pub(super) use stream_io::{
-    check_cancel, copy_with_progress, is_cancelled, map_copy_err, map_io, open_buffered_file,
-    ProgressEmitter,
+    check_cancel, copy_with_progress, is_cancelled, map_copy_err, map_io, ProgressEmitter,
+};
+pub(super) use streams::{is_trailing_data, AllStreams, Codec};
+pub(super) use times::{
+    from_decimal_seconds, from_local_date_time, from_unix_seconds, from_windows_ticks,
+    restore_modified,
 };
 
 #[derive(Default, Clone)]
@@ -58,18 +66,24 @@ impl SkipStats {
 }
 
 pub(super) struct CreatedPaths {
-    files: Vec<(PathBuf, Option<ArchiveIdentity>)>,
+    files: HashMap<PathBuf, Option<ArchiveIdentity>>,
     dirs: Vec<(PathBuf, Option<ArchiveIdentity>)>,
-    dir_modes: HashMap<PathBuf, u32>,
+    dir_metadata: HashMap<PathBuf, DirMetadata>,
     active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DirMetadata {
+    mode: Option<u32>,
+    modified: Option<SystemTime>,
 }
 
 impl Default for CreatedPaths {
     fn default() -> Self {
         Self {
-            files: Vec::new(),
+            files: HashMap::new(),
             dirs: Vec::new(),
-            dir_modes: HashMap::new(),
+            dir_metadata: HashMap::new(),
             active: true,
         }
     }
@@ -78,7 +92,7 @@ impl Default for CreatedPaths {
 impl CreatedPaths {
     pub(super) fn record_file(&mut self, path: PathBuf) {
         let identity = ArchiveIdentity::capture(&path);
-        self.files.push((path, identity));
+        self.files.insert(path, identity);
     }
 
     pub(super) fn record_dir(&mut self, path: PathBuf) {
@@ -86,31 +100,115 @@ impl CreatedPaths {
         self.dirs.push((path, identity));
     }
 
+    /// Creates `path` and its missing parents. False when the entry was counted as skipped.
+    pub(super) fn create_dirs(&mut self, path: &Path, raw_name: &str, stats: &SkipStats) -> bool {
+        match ensure_dir_nofollow(path) {
+            Ok(created) => {
+                created.into_iter().for_each(|dir| self.record_dir(dir));
+                true
+            }
+            Err(error) => {
+                stats.skip_unsupported(raw_name, &format!("create dir failed: {error}"));
+                false
+            }
+        }
+    }
+
+    /// Creates the file for an entry. `None` when the entry was counted as skipped.
+    pub(super) fn create_file(
+        &mut self,
+        path: &Path,
+        raw_name: &str,
+        stats: &SkipStats,
+    ) -> DecompressResult<Option<File>> {
+        match path_ops::path_exists_nofollow(path) {
+            Ok(false) => {}
+            // `tar -u` and `tar -r` append newer versions of a file, so the last entry wins.
+            // Everything else in the way stays: another program's file, or an entry whose
+            // name differs only in case where the filesystem ignores case.
+            Ok(true) if self.remove_own_file(path) => {}
+            Ok(true) => {
+                stats.skip_unsupported(raw_name, "destination exists");
+                return Ok(None);
+            }
+            Err(error) => {
+                stats.skip_unsupported(raw_name, &format!("stat destination failed: {error}"));
+                return Ok(None);
+            }
+        }
+        if let Some(parent) = path.parent() {
+            if !self.create_dirs(parent, raw_name, stats) {
+                return Ok(None);
+            }
+        }
+        let (file, actual_path) = open_unique_file(path)?;
+        self.record_file(actual_path);
+        Ok(Some(file))
+    }
+
+    fn remove_own_file(&mut self, path: &Path) -> bool {
+        let owned = matches!(self.files.get(path), Some(Some(id)) if id.matches(path));
+        let removed = owned && fs::remove_file(path).is_ok();
+        if removed {
+            self.files.remove(path);
+        }
+        removed
+    }
+
+    /// Opens a file that this extraction wrote, to copy it for a hard link.
+    pub(super) fn open_own_file(&self, path: &Path) -> Option<File> {
+        let identity = self.files.get(path)?.as_ref()?;
+        let file = crate::fs_utils::open_regular_file_nofollow(path).ok()?;
+        (ArchiveIdentity::from_file(&file).as_ref() == Some(identity)).then_some(file)
+    }
+
     pub(super) fn disarm(&mut self) {
         self.active = false;
     }
 
-    pub(super) fn defer_directory_mode(&mut self, path: PathBuf, mode: Option<u32>) {
-        if let Some(mode) = mode {
-            self.dir_modes.insert(path, mode & 0o777);
-        }
+    /// Directories stay writable until all entries are extracted, and every new entry
+    /// changes their modification time.
+    pub(super) fn defer_dir_metadata(
+        &mut self,
+        path: PathBuf,
+        mode: Option<u32>,
+        modified: Option<SystemTime>,
+    ) {
+        self.dir_metadata
+            .insert(path, DirMetadata { mode, modified });
     }
 
-    pub(super) fn finish_permissions(&self) -> super::error::DecompressResult<()> {
+    pub(super) fn finish_dirs(&self) -> DecompressResult<()> {
         // Children first: a read-only directory must not obstruct extraction.
         for (path, identity) in self.dirs.iter().rev() {
-            if let Some(mode) = self.dir_modes.get(path) {
-                let identity = identity
-                    .as_ref()
-                    .ok_or("Cannot verify extracted directory identity")?;
-                if !identity.matches(path) {
-                    return Err("Extracted directory changed".into());
+            let Some(metadata) = self.dir_metadata.get(path) else {
+                continue;
+            };
+            match open_own_dir(path, identity.as_ref()) {
+                Ok(dir) => {
+                    restore_file_mode(&dir, metadata.mode)?;
+                    restore_modified(&dir, metadata.modified);
                 }
-                permissions::restore_directory_mode(path, *mode)?;
+                // Dates are best effort, but an unverified directory must not pass as finished.
+                Err(error) if cfg!(unix) && metadata.mode.is_some() => {
+                    return Err(format!(
+                        "Failed to restore extracted directory permissions: {error}"
+                    )
+                    .into());
+                }
+                Err(_) => {}
             }
         }
         Ok(())
     }
+}
+
+fn open_own_dir(path: &Path, identity: Option<&ArchiveIdentity>) -> std::io::Result<File> {
+    let dir = path_ops::open_dir_nofollow(path)?;
+    if identity.is_none() || ArchiveIdentity::from_file(&dir).as_ref() != identity {
+        return Err(std::io::Error::other("directory changed during extraction"));
+    }
+    Ok(dir)
 }
 
 impl Drop for CreatedPaths {
@@ -121,11 +219,11 @@ impl Drop for CreatedPaths {
         // Undo any restrictive directory modes applied before a later failure.
         for (dir, identity) in &self.dirs {
             if identity.as_ref().is_some_and(|id| id.matches(dir)) {
-                let _ = permissions::restore_directory_mode(dir, 0o700);
+                permissions::make_dir_writable(dir);
             }
         }
         // Remove files first, then dirs in reverse to clean up partially extracted content.
-        for (file, identity) in self.files.iter().rev() {
+        for (file, identity) in &self.files {
             if identity.as_ref().is_some_and(|id| id.matches(file)) {
                 let _ = fs::remove_file(file);
             }
@@ -186,6 +284,48 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn a_later_entry_replaces_only_a_file_of_the_same_extraction() {
+        use super::SkipStats;
+        use std::io::Write;
+        let root = unique_temp_dir("later-entry");
+        let (own, foreign, swapped) = (
+            root.join("own.txt"),
+            root.join("foreign.txt"),
+            root.join("swapped.txt"),
+        );
+        fs::write(&foreign, b"foreign").unwrap();
+        let stats = SkipStats::default();
+        let mut created = CreatedPaths::default();
+        for (path, content) in [
+            (&own, b"first"),
+            (&own, b"later"),
+            (&foreign, b"entry"),
+            (&swapped, b"entry"),
+        ] {
+            if let Some(mut file) = created.create_file(path, "entry", &stats).unwrap() {
+                file.write_all(content).unwrap();
+            }
+        }
+        // Another program replaces an extracted file before its second entry arrives.
+        fs::rename(&swapped, root.join("moved.txt")).unwrap();
+        fs::write(&swapped, b"foreign").unwrap();
+        assert!(created
+            .create_file(&swapped, "entry", &stats)
+            .unwrap()
+            .is_none());
+        assert!(created.open_own_file(&swapped).is_none());
+
+        assert_eq!(fs::read(&own).unwrap(), b"later");
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(fs::read(&swapped).unwrap(), b"foreign");
+        assert_eq!(stats.unsupported.load(Ordering::Relaxed), 2);
+        drop(created);
+        assert!(!own.exists(), "rollback must know the later file");
+        assert!(foreign.exists() && swapped.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

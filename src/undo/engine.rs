@@ -1,4 +1,4 @@
-use super::path_ops::move_with_fallback;
+use super::path_ops::{move_to_backup, move_with_fallback, restore_from_backup};
 use super::{Action, Direction};
 use crate::undo::error::UndoErrorCode;
 use crate::undo::{UndoError, UndoResult};
@@ -182,20 +182,13 @@ pub(super) fn execute_action(action: &mut Action, direction: Direction) -> UndoR
             Direction::Forward => receipt.execute_forward(from, to),
             Direction::Backward => receipt.execute_backward(to),
         },
-        Action::Create { path, backup } => match direction {
-            Direction::Forward => move_with_fallback(backup, path),
-            Direction::Backward => {
-                let parent = backup
-                    .parent()
-                    .ok_or_else(|| UndoError::invalid_input("Invalid backup path"))?;
-                fs::create_dir_all(parent).map_err(|e| {
-                    UndoError::from_io_error(
-                        format!("Failed to create backup dir {}", parent.display()),
-                        e,
-                    )
-                })?;
-                move_with_fallback(path, backup)
-            }
+        Action::Create {
+            path,
+            backup,
+            receipt,
+        } => match direction {
+            Direction::Forward => receipt.execute_forward(path, backup),
+            Direction::Backward => receipt.execute_backward(path, backup),
         },
         Action::Delete {
             path,
@@ -206,19 +199,8 @@ pub(super) fn execute_action(action: &mut Action, direction: Direction) -> UndoR
                 protection.ensure(backup, path)?;
             }
             match direction {
-                Direction::Forward => {
-                    let parent = backup
-                        .parent()
-                        .ok_or_else(|| UndoError::invalid_input("Invalid backup path"))?;
-                    fs::create_dir_all(parent).map_err(|e| {
-                        UndoError::from_io_error(
-                            format!("Failed to create backup dir {}", parent.display()),
-                            e,
-                        )
-                    })?;
-                    move_with_fallback(path, backup)
-                }
-                Direction::Backward => move_with_fallback(backup, path),
+                Direction::Forward => move_to_backup(path, backup, &mut || Ok(())),
+                Direction::Backward => restore_from_backup(backup, path),
             }
         }
         #[cfg(target_os = "windows")]
@@ -242,8 +224,12 @@ pub(super) fn execute_action(action: &mut Action, direction: Direction) -> UndoR
 }
 
 fn remove_empty_folder_nofollow(path: &std::path::Path) -> UndoResult<()> {
-    use crate::fs_utils::check_no_symlink_components;
-    check_no_symlink_components(path).map_err(UndoError::from)?;
+    use crate::fs_utils::{check_no_symlink_components, FsUtilsErrorCode};
+    match check_no_symlink_components(path) {
+        // Already gone, on its own or together with a folder above it.
+        Err(error) if error.code() == FsUtilsErrorCode::NotFound => return Ok(()),
+        result => result?,
+    }
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -333,21 +319,24 @@ fn set_windows_hidden_attr(path: &Path, hidden: bool) -> UndoResult<()> {
 }
 
 fn execute_batch(actions: &mut [Action], direction: Direction) -> UndoResult<()> {
-    // Pure copy batches have no path-moving dependencies. Check every target
-    // before deleting any, so an already changed member cannot strand peers.
+    // Copies and creations have no path-moving dependencies. Check every target
+    // before removing any, so an already changed member cannot strand peers.
     // Mixed batches still use per-action checks: earlier reverse moves may be
-    // necessary before a copy target exists at its recorded path.
+    // necessary before a target exists at its recorded path.
     if matches!(direction, Direction::Backward)
         && actions
             .iter()
-            .all(|action| matches!(action, Action::Copy { .. }))
+            .all(|action| matches!(action, Action::Copy { .. } | Action::Create { .. }))
     {
-        for (idx, action) in actions.iter().enumerate() {
-            if let Action::Copy { to, receipt, .. } = action {
-                receipt.preflight_undo(to).map_err(|error| {
-                    error.with_context(format!("Batch action {} preflight failed", idx + 1))
-                })?;
-            }
+        for (idx, action) in actions.iter_mut().enumerate() {
+            let checked = match action {
+                Action::Copy { to, receipt, .. } => receipt.preflight_undo(to),
+                Action::Create { path, receipt, .. } => receipt.preflight_undo(path),
+                _ => continue,
+            };
+            checked.map_err(|error| {
+                error.with_context(format!("Batch action {} preflight failed", idx + 1))
+            })?;
         }
     }
     let order: Vec<usize> = match direction {

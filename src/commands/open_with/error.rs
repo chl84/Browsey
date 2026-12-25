@@ -15,7 +15,6 @@ pub(super) enum OpenWithErrorCode {
     InvalidPath,
     NotFound,
     PermissionDenied,
-    DatabaseOpenFailed,
     AppNotFound,
     LaunchFailed,
     #[cfg(target_os = "linux")]
@@ -31,7 +30,6 @@ impl ErrorCode for OpenWithErrorCode {
             Self::InvalidPath => "invalid_path",
             Self::NotFound => "not_found",
             Self::PermissionDenied => "permission_denied",
-            Self::DatabaseOpenFailed => "database_open_failed",
             Self::AppNotFound => "app_not_found",
             Self::LaunchFailed => "launch_failed",
             #[cfg(target_os = "linux")]

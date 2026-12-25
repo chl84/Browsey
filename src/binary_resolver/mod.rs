@@ -116,7 +116,10 @@ fn normalize_candidate(
         }
     }
 
-    Ok(canonical)
+    // Snap and version managers link every program to one launcher that reads the
+    // name it was started under. Only the check may follow the link.
+    std::path::absolute(candidate)
+        .map_err(|error| BinaryResolverError::canonicalize_failed(candidate, error))
 }
 
 fn binary_name_matches(path: &Path, expected: &str) -> bool {
@@ -130,4 +133,52 @@ fn binary_name_matches(path: &Path, expected: &str) -> bool {
             && [".exe", ".cmd", ".bat", ".com"]
                 .iter()
                 .any(|ext| actual == format!("{expected}{ext}")))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn argv0_dispatchers_keep_the_requested_program_name() {
+        let root = std::env::temp_dir().join(format!("browsey-resolver-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let dispatcher = root.join("snap");
+        std::fs::write(&dispatcher, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&dispatcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.join("rclone");
+        symlink(&dispatcher, &link).unwrap();
+        let resolved = resolve_explicit_binary_path_checked(&link).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "rclone");
+    }
+
+    #[test]
+    fn the_file_behind_a_link_must_be_an_executable_program() {
+        let root =
+            std::env::temp_dir().join(format!("browsey-resolver-target-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        std::fs::write(root.join("notes.txt"), "not a program").unwrap();
+        std::fs::set_permissions(
+            root.join("notes.txt"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let resolve = |target: &str| {
+            let link = root.join(format!("link-to-{target}"));
+            symlink(root.join(target), &link).unwrap();
+            resolve_explicit_binary_path_checked(&link).map_err(|error| error.code())
+        };
+        let results = [resolve("missing"), resolve("folder"), resolve("notes.txt")];
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            results,
+            [
+                Err(BinaryResolverErrorCode::CanonicalizeFailed),
+                Err(BinaryResolverErrorCode::NotFound),
+                Err(BinaryResolverErrorCode::NotExecutable),
+            ]
+        );
+    }
 }

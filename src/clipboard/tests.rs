@@ -12,6 +12,11 @@ use std::time::{Duration, SystemTime};
 #[cfg(target_os = "linux")]
 mod measurements;
 #[cfg(unix)]
+mod metadata;
+mod overwriting;
+mod rollback;
+mod sources;
+#[cfg(unix)]
 use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
 fn uniq_path(label: &str) -> PathBuf {
@@ -48,6 +53,11 @@ fn lock_clipboard_test() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Makes a rename take the copy, verify and delete route.
+fn cross_device() -> std::io::Error {
+    std::io::Error::from_raw_os_error(18)
+}
+
 fn write_file(path: &Path, content: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -77,10 +87,7 @@ fn overwrite_interruption_child() {
     let paused_target = target.clone();
     let _scope = Scope::new(move |src, dst, phase, bytes| {
         if moving && phase == Phase::Rename {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "force copy fallback",
-            ));
+            return Err(cross_device());
         }
         let pause = match boundary.as_str() {
             "prepared" => src == paused_target && phase == Phase::OverwritePrepared,
@@ -385,10 +392,7 @@ fn local_copy_rejects_target_edits_masked_by_later_writes() {
         let reached = observed.clone();
         let scope = Scope::new(move |_, dst, phase, bytes| {
             if moving && phase == Phase::Rename {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "force fallback",
-                ));
+                return Err(cross_device());
             }
             if phase == Phase::Write && bytes == 8192 && !reached.replace(true) {
                 fs::OpenOptions::new()
@@ -438,10 +442,7 @@ fn local_copy_readback_faults_and_cancellation_preserve_both_paths() {
             let reached = observed.clone();
             let scope = Scope::new(move |_, dst, phase, bytes| {
                 if moving && phase == Phase::Rename {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "force fallback",
-                    ));
+                    return Err(cross_device());
                 }
                 if phase == Phase::Readback && bytes == 0 && !reached.replace(true) {
                     match fault {
@@ -596,10 +597,7 @@ fn failed_streaming_copy_preserves_in_place_target_edits() {
             let observed = reached.clone();
             let scope = Scope::new(move |_, dst, phase, bytes| {
                 if moving && phase == Phase::Rename {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "force copy fallback",
-                    ));
+                    return Err(cross_device());
                 }
                 let boundary = if failure == "write" {
                     Phase::Write
@@ -663,10 +661,7 @@ fn failed_overwrite_preserves_foreign_edits_and_reports_protected_original() {
                 *observed.borrow_mut() = Some(dst.to_path_buf());
             }
             if moving && phase == Phase::Rename {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "force copy fallback",
-                ));
+                return Err(cross_device());
             }
             if phase == Phase::Write && bytes == 8192 {
                 fs::OpenOptions::new()
@@ -738,7 +733,7 @@ fn local_copy_and_move_faults_preserve_sources_and_retain_uncertain_targets() {
                 assert_eq!(src, expected_source);
                 assert_eq!(dst, expected_target);
                 if moving && current == Phase::Rename {
-                    return Err(Error::new(ErrorKind::Unsupported, "force copy fallback"));
+                    return Err(cross_device());
                 }
                 if current == phase && bytes > 0 {
                     observed.set(true);
@@ -788,10 +783,7 @@ fn local_copy_refuses_sources_changed_during_streaming_and_retains_uncertain_out
             let observed = changed.clone();
             let scope = Scope::new(move |src, _, phase, bytes| {
                 if moving && phase == Phase::Rename {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "force fallback",
-                    ));
+                    return Err(cross_device());
                 }
                 if phase == Phase::Read && bytes == 8192 && !observed.replace(true) {
                     match change {
@@ -852,10 +844,7 @@ fn local_copy_and_move_preserve_targets_edited_during_finalization() {
             write_file(&source, &data);
             let scope = Scope::new(move |_, dst, phase, _| {
                 if moving && phase == Phase::Rename {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "force fallback",
-                    ));
+                    return Err(cross_device());
                 }
                 if phase == if failure { Phase::Sync } else { Phase::Synced } {
                     fs::write(dst, b"other-writer-data")?;
@@ -912,10 +901,7 @@ fn local_fallback_move_rechecks_outputs_and_preserves_late_source_changes() {
         let dst_root = target.clone();
         let scope = Scope::new(move |src, dst, phase, _| {
             if phase == Phase::Rename {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "force fallback",
-                ));
+                return Err(cross_device());
             }
             if phase == Phase::BeforeSourceDelete {
                 match change {
@@ -1003,10 +989,7 @@ fn local_fallback_move_honors_cancellation_during_source_removal() {
     let checked_root = source.clone();
     let scope = Scope::new(move |src, dst, phase, _| {
         if phase == Phase::Rename {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "force fallback",
-            ));
+            return Err(cross_device());
         }
         if phase == Phase::CopyUndoEntry && src == checked_root && dst == checked_root.join("a.bin")
         {
@@ -1064,7 +1047,7 @@ fn gvfs_fallback_move_uses_owned_writers_and_preserves_nested_contents() {
     fs::create_dir_all(source.join("empty")).unwrap();
     fs::create_dir_all(target.parent().unwrap()).unwrap();
     let _scope = Scope::new(|_, _, phase, _| match phase {
-        Phase::Rename => Err(std::io::Error::from_raw_os_error(libc::EXDEV)),
+        Phase::Rename => Err(cross_device()),
         Phase::SetPermissions => Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
         _ => Ok(()),
     });
@@ -1088,7 +1071,7 @@ fn gvfs_fallback_move_readback_failure_keeps_both_sides_without_retry() {
     write_file(&source, b"generated payload");
     fs::create_dir_all(target.parent().unwrap()).unwrap();
     let _scope = Scope::new(|_, _, phase, _| match phase {
-        Phase::Rename => Err(std::io::Error::from_raw_os_error(libc::EXDEV)),
+        Phase::Rename => Err(cross_device()),
         Phase::Readback => Err(std::io::Error::other("generated readback fault")),
         Phase::BeforeSourceDelete => panic!("source must not be removed after failed verification"),
         _ => Ok(()),
@@ -1112,10 +1095,7 @@ fn local_move_cancelled_after_sync_retains_both_complete_copies() {
     let hook_cancel = cancel.clone();
     let scope = Scope::new(move |_, _, phase, _| {
         if phase == Phase::Rename {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "force copy fallback",
-            ));
+            return Err(cross_device());
         }
         if phase == Phase::Synced {
             hook_cancel.store(true, Ordering::Relaxed);
@@ -1147,10 +1127,7 @@ fn local_move_cancelled_mid_stream_preserves_source_and_retains_uncertain_partia
     let hook_cancel = cancel.clone();
     let scope = Scope::new(move |_, _, phase, bytes| {
         if phase == Phase::Rename {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "force copy fallback",
-            ));
+            return Err(cross_device());
         }
         if phase == Phase::Write && bytes == 8192 {
             hook_cancel.store(true, Ordering::Relaxed);
@@ -1210,10 +1187,7 @@ fn local_move_with_unlinked_open_source_retains_completed_destination() {
     write_file(&source, &data);
     let scope = Scope::new(move |src, _, phase, bytes| {
         if phase == Phase::Rename {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "force copy fallback",
-            ));
+            return Err(cross_device());
         }
         if phase == Phase::Read && bytes == 8192 {
             fs::remove_file(src)?;
@@ -1241,10 +1215,7 @@ fn local_move_with_unlinked_open_target_must_not_delete_source() {
     write_file(&source, &data);
     let scope = Scope::new(move |_, dst, phase, bytes| {
         if phase == Phase::Rename {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "force copy fallback",
-            ));
+            return Err(cross_device());
         }
         if phase == Phase::Write && bytes == 8192 {
             fs::remove_file(dst)?;
@@ -1278,10 +1249,7 @@ fn local_move_with_replaced_target_preserves_source_and_competing_file() {
         let saved_copy = retained.clone();
         let scope = Scope::new(move |_, dst, phase, _| {
             if phase == Phase::Rename {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "force copy fallback",
-                ));
+                return Err(cross_device());
             }
             let replacement_phase = if sync_failure {
                 Phase::Sync
@@ -1425,10 +1393,7 @@ fn local_fallback_move_keeps_sources_edited_after_copying() {
         write_file(&source_file, &data);
         let scope = Scope::new(|src, _, phase, _| {
             if phase == Phase::Rename {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "force fallback",
-                ));
+                return Err(cross_device());
             }
             if phase == Phase::Synced {
                 fs::write(src, b"edited-source-content")?;
@@ -1572,23 +1537,14 @@ fn merge_copy_can_undo_without_touching_existing() {
     fs::create_dir_all(&src).unwrap();
     write_file(&src.join("a.txt"), b"a");
 
-    let mut actions = Vec::new();
-    merge_dir(
-        &src,
-        &dest,
-        ClipboardMode::Copy,
-        &mut actions,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let mut paste = PasteRecord::new(ClipboardMode::Copy);
+    merge_dir(&src, &dest, &mut paste, None, None, None).unwrap();
 
     assert!(dest.join("old.txt").exists());
     assert!(dest.join("a.txt").exists());
     assert!(src.join("a.txt").exists());
 
-    run_actions(&mut actions, Direction::Backward).unwrap();
+    run_actions(&mut paste.actions, Direction::Backward).unwrap();
 
     assert!(dest.join("old.txt").exists());
     assert!(!dest.join("a.txt").exists());
@@ -1615,23 +1571,14 @@ fn merge_copy_undo_preserves_edited_output_and_overwrite_backup() {
         // A pre-existing file replaced by a directory exercises the other
         // merge branch as well as preservation of a Delete action's backup.
         write_file(&destination.join("item"), b"preexisting");
-        let mut actions = Vec::new();
-        merge_dir(
-            &source,
-            &destination,
-            ClipboardMode::Copy,
-            &mut actions,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let backup = match &actions[0] {
+        let mut paste = PasteRecord::new(ClipboardMode::Copy);
+        merge_dir(&source, &destination, &mut paste, None, None, None).unwrap();
+        let backup = match &paste.actions[0] {
             Action::Delete { backup, .. } => backup.clone(),
             _ => panic!("overwrite must retain a backup"),
         };
         write_file(&destination.join(child), b"edited");
-        let error = run_actions(&mut actions, Direction::Backward).unwrap_err();
+        let error = run_actions(&mut paste.actions, Direction::Backward).unwrap_err();
         assert!(error.to_string().contains("retained"));
         assert_eq!(fs::read(destination.join(child)).unwrap(), b"edited");
         assert_eq!(fs::read(source.join(child)).unwrap(), b"original");
@@ -1701,23 +1648,14 @@ fn merge_cut_undo_restores_source_and_target() {
     fs::create_dir_all(&src).unwrap();
     write_file(&src.join("a.txt"), b"a");
 
-    let mut actions = Vec::new();
-    merge_dir(
-        &src,
-        &dest,
-        ClipboardMode::Cut,
-        &mut actions,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let mut paste = PasteRecord::new(ClipboardMode::Cut);
+    merge_dir(&src, &dest, &mut paste, None, None, None).unwrap();
 
     assert!(dest.join("old.txt").exists());
     assert!(dest.join("a.txt").exists());
     assert!(!src.exists());
 
-    run_actions(&mut actions, Direction::Backward).unwrap();
+    run_actions(&mut paste.actions, Direction::Backward).unwrap();
 
     assert!(src.join("a.txt").exists());
     assert!(dest.join("old.txt").exists());
@@ -3355,15 +3293,15 @@ fn copy_keeps_bytes_when_destination_permissions_are_unsupported() {
 }
 
 #[test]
-fn copy_permission_denial_remains_an_error_and_preserves_source() {
+fn copy_permission_failure_remains_an_error_and_preserves_source() {
     use crate::fs_utils::copy_test_hooks::{Phase, Scope};
-    let base = uniq_path("copy-denied-permissions");
+    let base = uniq_path("copy-failed-permissions");
     let src = base.join("source");
     let dst = base.join("target");
     write_file(&src.join("payload.txt"), b"generated payload");
     let _scope = Scope::new(|_, target, phase, _| {
         if phase == Phase::SetPermissions && target.is_dir() {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            Err(std::io::Error::other("injected permission failure"))
         } else {
             Ok(())
         }
@@ -3674,4 +3612,366 @@ fn conflict_names_preserve_hidden_status_and_archive_kind() {
         assert_eq!(fs::read(&path).unwrap(), b"keep original");
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+fn clipboard_input(paths: &[PathBuf], mode: &str) -> ClipboardInput {
+    ClipboardInput {
+        paths: paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        mode: mode.into(),
+    }
+}
+
+fn paste_recorded(
+    undo: &UndoState,
+    paths: &[PathBuf],
+    dest: &Path,
+    policy: &str,
+    mode: &str,
+) -> ClipboardResult<Vec<String>> {
+    paste_entries_core(
+        None,
+        dest.to_string_lossy().into_owned(),
+        Some(policy.into()),
+        undo.clone_inner(),
+        CancelState::default(),
+        None,
+        Some(clipboard_input(paths, mode)),
+    )
+}
+
+fn paste_paths(
+    paths: &[PathBuf],
+    dest: &Path,
+    policy: &str,
+    mode: &str,
+) -> ClipboardResult<Vec<String>> {
+    paste_recorded(&UndoState::default(), paths, dest, policy, mode)
+}
+
+/// Relative paths and contents of all files below `root`.
+fn files_below(root: &Path) -> std::collections::BTreeMap<String, String> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            let name = entry.path().strip_prefix(root).unwrap();
+            (
+                name.to_string_lossy().replace('\\', "/"),
+                fs::read_to_string(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn files<const N: usize>(
+    expected: [(&str, &str); N],
+) -> std::collections::BTreeMap<String, String> {
+    expected
+        .map(|(name, content)| (name.into(), content.into()))
+        .into()
+}
+
+#[test]
+fn overwrite_never_replaces_an_item_moved_by_the_same_paste() {
+    let _guard = lock_clipboard_test();
+    let _ = ensure_undo_dir();
+    for (mode, occupied) in [
+        ("cut", false),
+        ("cut", true),
+        ("copy", false),
+        ("copy", true),
+    ] {
+        let root = uniq_path("paste-same-names");
+        let sources = [root.join("a/readme.txt"), root.join("b/readme.txt")];
+        let dest = root.join("dest");
+        write_file(&sources[0], b"first document");
+        write_file(&sources[1], b"second document");
+        fs::create_dir_all(&dest).unwrap();
+        if occupied {
+            write_file(&dest.join("readme.txt"), b"document from before");
+        }
+        let before = files_below(&root);
+        let undo = UndoState::default();
+
+        let pasted = paste_recorded(&undo, &sources, &dest, "overwrite", mode).unwrap();
+        assert_eq!(
+            pasted,
+            ["readme.txt", "readme-1.txt"]
+                .map(|name| dest.join(name).to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            files_below(&dest),
+            files([
+                ("readme.txt", "first document"),
+                ("readme-1.txt", "second document"),
+            ]),
+            "{mode}, occupied: {occupied}"
+        );
+        for source in &sources {
+            assert_eq!(source.exists(), mode == "copy");
+        }
+
+        undo.undo().unwrap();
+        assert_eq!(
+            files_below(&root),
+            before,
+            "{mode}, occupied: {occupied}, undone"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn copies_and_fallback_moves_keep_modification_times() {
+    use crate::fs_utils::copy_test_hooks::{Phase, Scope};
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    for moving in [false, true] {
+        let root = uniq_path("keep-mtime");
+        let (source, target) = (root.join("source"), root.join("target"));
+        write_file(&source.join("photo.jpg"), b"photo");
+        let file = fs::File::options()
+            .write(true)
+            .open(source.join("photo.jpg"))
+            .unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        drop(file);
+        let scope = Scope::new(|_, _, phase, _| match phase {
+            Phase::Rename => Err(cross_device()),
+            _ => Ok(()),
+        });
+        if moving {
+            move_entry(&source, &target, None, None, None).unwrap();
+        } else {
+            copy_entry(&source, &target, None, None, None).unwrap();
+        }
+        drop(scope);
+        let kept = fs::metadata(target.join("photo.jpg"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(kept, modified, "moving: {moving}");
+    }
+}
+
+#[test]
+fn cancelled_copy_does_not_copy_finished_items_into_undo_storage() {
+    use crate::fs_utils::copy_test_hooks::{Phase, Scope};
+    let _guard = lock_clipboard_test();
+    let _ = ensure_undo_dir();
+    let root = uniq_path("rollback-without-backup");
+    let dest = root.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let sources = [root.join("src/first.bin"), root.join("src/second.bin")];
+    for source in &sources {
+        write_file(source, &[7_u8; 16 * 1024]);
+    }
+    let backups = std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+    let (observed, copied_from) = (backups.clone(), dest.clone());
+    let scope = Scope::new(move |src, dst, phase, bytes| {
+        if phase == Phase::Write && bytes == 0 && src.starts_with(&copied_from) {
+            observed.borrow_mut().push(dst.into());
+        }
+        Ok(())
+    });
+    let cancel = CancelState::default();
+    let after_first = cancel.clone();
+    set_after_paste_item_test_hook(Some(Box::new(move || {
+        let _ = after_first.cancel("rollback-without-backup");
+    })));
+    let result = paste_entries_core(
+        None,
+        dest.to_string_lossy().into_owned(),
+        None,
+        UndoState::default().clone_inner(),
+        cancel,
+        Some("rollback-without-backup".into()),
+        Some(ClipboardInput {
+            paths: sources
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+            mode: "copy".into(),
+        }),
+    );
+    set_after_paste_item_test_hook(None);
+    drop(scope);
+    let backups = backups.borrow().clone();
+    let leaked = backups.iter().filter(|path| path.exists()).count();
+    let rolled_back = !dest.join("first.bin").exists();
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(result.unwrap_err().code(), ClipboardErrorCode::Cancelled);
+    assert!(rolled_back);
+    assert!(
+        backups.is_empty(),
+        "copied to {backups:?}; {leaked} still there"
+    );
+}
+
+#[test]
+fn copy_succeeds_when_the_mount_refuses_chmod() {
+    use crate::fs_utils::copy_test_hooks::{Phase, Scope};
+    let root = uniq_path("chmod-refused");
+    write_file(&root.join("source/payload.txt"), b"payload");
+    let scope = Scope::new(|_, _, phase, _| match phase {
+        Phase::SetPermissions => Err(std::io::Error::from_raw_os_error(1)), // EPERM
+        _ => Ok(()),
+    });
+    let result = copy_entry(&root.join("source"), &root.join("target"), None, None, None);
+    drop(scope);
+    fs::remove_dir_all(&root).unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}
+#[cfg(unix)]
+#[test]
+fn copies_drop_setuid_and_setgid() {
+    let root = uniq_path("copy-special-bits");
+    let (source, target) = (root.join("tool"), root.join("copy"));
+    write_file(&source, b"tool");
+    fs::set_permissions(&source, Permissions::from_mode(0o6755)).unwrap();
+    copy_entry(&source, &target, None, None, None).unwrap();
+    let mode = fs::metadata(&target).unwrap().permissions().mode();
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(mode & 0o7777, 0o755);
+}
+
+#[test]
+fn pasting_from_the_wastebasket_uses_the_original_name() {
+    let _guard = lock_clipboard_test();
+    let _ = ensure_undo_dir();
+    let root = uniq_path("paste-from-trash");
+    let dest = root.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let payload = root.join("Trash/files/browsey-trash-stage-1-2-0");
+    write_file(&payload, b"photo");
+    write_file(
+        &root.join("Trash/info/browsey-trash-stage-1-2-0.trashinfo"),
+        b"[Trash Info]\nPath=/home/user/holiday.jpg\nDeletionDate=2026-12-01T10:00:00\n",
+    );
+    let pasted = paste_paths(&[payload], &dest, "rename", "copy");
+    let expected = dest.join("holiday.jpg").exists();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(expected, "pasted as {pasted:?}");
+}
+
+#[test]
+fn nested_name_collision_does_not_restart_the_folder_copy() {
+    use crate::fs_utils::copy_test_hooks::{Phase, Scope};
+    let _guard = lock_clipboard_test();
+    let _ = ensure_undo_dir();
+    for same_item in [true, false] {
+        let root = uniq_path("nested-collision");
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        write_file(&root.join("project/a.txt"), b"data");
+        write_file(&root.join("project/b.txt"), b"data");
+        let tried = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (count, under) = (tried.clone(), dest.clone());
+        let scope = Scope::new(move |_, dst, phase, bytes| {
+            if phase == Phase::Write && bytes == 0 && dst.starts_with(&under) {
+                let taken = dst.with_file_name(if dst.ends_with("a.txt") {
+                    "b.txt"
+                } else {
+                    "a.txt"
+                });
+                if same_item {
+                    // FAT, exFAT and SMB lead both names to one file.
+                    fs::hard_link(dst, taken)?;
+                } else {
+                    fs::write(taken, b"from another program")?;
+                }
+                count.set(count.get() + 1);
+            }
+            Ok(())
+        });
+        let result = paste_paths(&[root.join("project")], &dest, "rename", "copy");
+        drop(scope);
+        let left = fs::read_dir(&dest).unwrap().count();
+        fs::remove_dir_all(&root).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(
+            tried.get(),
+            1,
+            "the folder copy was started {} times",
+            tried.get()
+        );
+        assert_eq!(error.code(), ClipboardErrorCode::IoError);
+        assert_eq!(left, 1, "only the attempt with the unknown file may remain");
+        let message = error.to_string();
+        let names = |path: PathBuf| message.contains(&*path.to_string_lossy());
+        let project = root.join("project");
+        let both_named = if same_item {
+            names(project.join("a.txt")) && names(project.join("b.txt"))
+        } else {
+            ["a.txt", "b.txt"]
+                .iter()
+                .any(|name| names(project.join(name)) && names(dest.join("project").join(name)))
+        };
+        assert!(both_named, "{message}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trailing_backslash_is_part_of_a_unix_file_name() {
+    let root = uniq_path("trailing-backslash");
+    let selected = root.join("report\\");
+    write_file(&root.join("report"), b"other document");
+    write_file(&selected, b"selected document");
+    let state = validate_clipboard_input(vec![selected.to_string_lossy().into()], "cut".into());
+    let folder = validate_clipboard_input(vec![format!("{}//", root.display())], "cut".into());
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(state.unwrap().entries, [selected]);
+    assert_eq!(folder.unwrap().entries, [root]);
+}
+
+#[test]
+fn pasted_items_can_still_be_undone_after_an_undone_rename() {
+    let _guard = lock_clipboard_test();
+    let _ = ensure_undo_dir();
+    for folder in [false, true] {
+        let root = uniq_path("paste-rename-undo-undo");
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let source = root.join("report");
+        let nested = |item: &Path| {
+            if folder {
+                item.join("nested.txt")
+            } else {
+                item.to_path_buf()
+            }
+        };
+        write_file(&nested(&source), b"report");
+        let undo = UndoState::default();
+        paste_entries_core(
+            None,
+            dest.to_string_lossy().into_owned(),
+            None,
+            undo.clone_inner(),
+            CancelState::default(),
+            None,
+            Some(ClipboardInput {
+                paths: vec![source.to_string_lossy().into_owned()],
+                mode: "copy".into(),
+            }),
+        )
+        .unwrap();
+        let pasted = dest.join("report");
+        let renamed = nested(&pasted).with_file_name("renamed");
+        undo.record(Action::Rename {
+            from: nested(&pasted),
+            to: renamed,
+        })
+        .unwrap();
+        undo.undo().unwrap();
+        let result = undo.undo();
+        let left = pasted.exists();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(result.is_ok() && !left, "{result:?}");
+    }
 }

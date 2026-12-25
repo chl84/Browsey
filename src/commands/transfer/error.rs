@@ -97,6 +97,16 @@ impl TransferError {
     pub(super) fn message(&self) -> &str {
         &self.message
     }
+
+    /// For a failure after the transfer itself, saying first what was done. Callers answer
+    /// `destination_exists` with another name, which would transfer everything again.
+    pub(super) fn after_transfer(self, done: impl AsRef<str>) -> Self {
+        let code = match self.code {
+            TransferErrorCode::DestinationExists => TransferErrorCode::TaskFailed,
+            code => code,
+        };
+        Self::new(code, format!("{}: {}", done.as_ref(), self.message))
+    }
 }
 
 impl fmt::Display for TransferError {
@@ -221,6 +231,20 @@ mod tests {
         let transfer: TransferError = cloud.into();
         assert_eq!(transfer.code_str(), "rate_limited");
         assert_eq!(transfer.message(), "slow down");
+    }
+
+    #[test]
+    fn failures_after_a_transfer_never_ask_for_another_name() {
+        let cloud = CloudCommandError::new(CloudCommandErrorCode::DestinationExists, "not empty");
+        let transfer = TransferError::from(cloud).after_transfer("Moved, but the folder stayed");
+        assert_eq!(transfer.code_str(), "task_failed");
+        assert_eq!(
+            transfer.message(),
+            "Moved, but the folder stayed: not empty"
+        );
+        let cloud = CloudCommandError::new(CloudCommandErrorCode::RateLimited, "slow down");
+        let transfer = TransferError::from(cloud).after_transfer("Moved");
+        assert_eq!(transfer.code_str(), "rate_limited");
     }
 
     #[test]

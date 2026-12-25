@@ -1,5 +1,6 @@
 <script lang="ts">
   import ModalShell from '@/shared/ui/ModalShell.svelte'
+  import { visibleText } from '@/shared/ui/visibleText'
   import { invoke } from '@/shared/lib/tauri'
   import { getErrorMessage } from '@/shared/lib/error'
   import { useDragDrop } from '../file-ops/useDragDrop'
@@ -52,7 +53,7 @@
   closeOnEscape={!busy} closeOnOverlay={!busy} onClose={() => { if (!busy) { drag.end(); paths = [] } }}>
   <p>Download protected local copies first, then drag the button below to another app.
     External drag is copy-only and never deletes cloud originals. Local copies remain available in Settings → Cloud → Working copies → Show storage folder.</p>
-  {#if error}<p role="alert" class="error">{error}</p>{/if}
+  {#if error}<p role="alert" class="error">{visibleText(error)}</p>{/if}
   <div class="actions">
     <button type="button" disabled={busy} on:click={() => void prepare()}>{busy ? 'Downloading…' : prepared.length ? 'Download again' : 'Prepare copies'}</button>
     <button type="button" disabled={!prepared.length || busy} draggable={prepared.length > 0 && !busy}

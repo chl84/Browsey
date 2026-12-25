@@ -2,6 +2,111 @@
 
 ## Unreleased
 
+- **Cloud transfers.** A transfer no longer ends when an idle background
+  thread does, which 1.0.8 introduced. If rclone restarts during a transfer,
+  the outcome is reported as unknown and the source is kept; earlier, a killed
+  move could be reported as done and delete the original.
+
+- **Moving out of the cloud** checks the complete local copy, keeps an
+  original that changed in the meantime, and puts it in the trash of OneDrive
+  or Google Drive instead of deleting it for good. Google documents, and
+  folders holding one or a shortcut to another folder, are refused; copy them
+  instead. Without overwrite, a file that appeared since the last listing is
+  never replaced, and folders are never merged into one that appeared.
+
+- **Uploading a folder** is refused before anything is sent when it holds
+  links, pipes or devices, or two names the service cannot tell apart. Earlier,
+  those were left out and the upload was reported as complete. Copying a folder
+  from the cloud names files that rclone leaves out for the same reason.
+
+- **Cloud editing.** Several windows no longer cause false conflicts, and any
+  open one saves edits. Large files on a slow connection are saved, files over
+  512 MB open again, and failed work removes its temporary files. Add
+  **Discard local copy…** for copies with problems.
+
+- **Pasting.** Items with the same name in one paste never replace each other
+  under Overwrite. Copies and moves keep modification dates, and moves to
+  another filesystem keep extended attributes and access lists. Cancelling a
+  copy no longer copies finished items to the home folder. Copying works on
+  drives that refuse permission changes, and copies never carry setuid or
+  setgid. The newest clipboard content always wins, also with cloud folders,
+  and only visible selected items are copied, cut, dragged or deleted.
+
+- **Undo.** Undo of a new file, an extraction or an archive is refused once the
+  contents changed, instead of taking later edits away. Undo again skips a
+  refused entry, and other actions no longer wait for a running undo. Redo of a
+  deletion leaves an item alone that was changed or replaced after it was put
+  back.
+
+- **Renaming** on NFS, SSHFS, NTFS-3G and rclone mounts no longer copies the
+  contents.
+
+- **Wastebasket.** Items from other drives can be restored. An item is copied
+  to the home trash only when that can be completed, a drive or server mounted
+  inside a folder is never emptied, one folder that cannot be deleted no
+  longer stops the rest, and names survive a symlinked home folder.
+
+- **Permanent deletion** from another drive keeps links and asks before
+  deleting without undo when the item does not fit in the home folder. Cancel
+  during a cloud deletion stops before the next item. The same question now
+  also comes for a selection with both local and server items, before anything
+  is gone.
+
+- **Archives.** Read all parts of multi-stream gzip, bzip2, xz and zstd files,
+  report damaged compressed tars, extract the newest version of repeated
+  entries, hard links and sparse files, keep ZIP names such as `A: Intro.txt`,
+  recognise `git archive` tarballs, restore modification dates, and extract to
+  SMB shares and phones. Files just under 4 GiB compress even when they get no
+  smaller, a large compressed tar shows how much has been read, and FTP servers
+  are no longer taken for full.
+
+- **Thumbnails.** PDF and SVG files are rendered in helper processes with
+  memory and CPU limits, so a crafted file can no longer crash Browsey, exhaust
+  memory or keep a core busy. Videos shorter than 1.5 seconds get a picture,
+  and so does a file that replaces another one with the same date.
+
+- **Full or read-only disk.** Folders, search and opening files work again
+  without the state database, which 1.0.8 had made impossible.
+
+- **Unreachable servers** no longer freeze the window or block the drive list,
+  Home, Starred or Recent. Commands that touch files run outside the window's
+  thread. Folders outside home refresh by themselves again.
+
+- **Drives.** Format works on a mounted USB drive again, the dialog names the
+  drive, and Eject switches a USB drive off once nothing on it is in use. The
+  first login with a typed user name succeeds, SMB addresses without a share
+  are explained, and dragging between servers copies by default. Format is only
+  offered where it is allowed.
+
+- **Listing and search.** A name that is not UTF-8 or a date outside the
+  calendar no longer hides a whole folder. Folders refresh while a file in
+  them keeps growing. Refresh keeps search results, results show their folder,
+  date groups follow calendar days, and accents are found however they are
+  stored.
+
+- **Closing the window** while files are being changed asks first and lets
+  cancelled work clean up.
+
+- **Stored data.** Folders with links can be recovered in Settings, and their
+  links stay links.
+
+- **Cut and paste.** Other file managers now see that files were cut in
+  Browsey, and move them.
+
+- **Stars** stay on servers in Network, open the server from Starred, and
+  follow a Google Drive file that gets another name.
+
+- **Keyboard.** Home and End select in the list, arrow keys move through the
+  main menu, Shift with an arrow key changes the width of a focused column, and
+  Enter opens the selected file after a click on Back. Rename stays quick with
+  thousands of files.
+
+- **Interface.** Names always show their extension and mark hidden characters,
+  Enter presses the focused button, any letter starts a filter, and the
+  default sort is always saved. Selection, fields and errors are exposed to
+  screen readers, focus is visible in every theme, column filters work from
+  the keyboard, and dialogs and menus fit small windows.
+
 ## v1.0.8 — 2026-12-07
 
 - Confirm removing a sidebar bookmark before deleting it, add explicit Content

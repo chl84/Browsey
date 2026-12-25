@@ -485,4 +485,166 @@ describe('useExplorerData cloud refresh event', () => {
     expect(activityApi.cleanup).toHaveBeenCalledTimes(1)
     expect(activityApi.hideSoon).not.toHaveBeenCalled()
   })
+
+  it('keeps refreshing while a file in the folder is written continuously', async () => {
+    vi.useFakeTimers()
+    const { loadMock } = installExplorerStateMock('/downloads')
+    useExplorerData()
+    await vi.advanceTimersByTimeAsync(0)
+    loadMock.mockClear()
+    for (let i = 0; i < 25; i += 1) {
+      eventHandlers.get('dir-changed')?.({ payload: '/downloads' })
+      await vi.advanceTimersByTimeAsync(200)
+    }
+    expect(loadMock).toHaveBeenCalled()
+  })
+
+  it('refreshes within a bounded time while changes keep arriving', async () => {
+    vi.useFakeTimers()
+    const { loadMock } = installExplorerStateMock('/dest')
+    useExplorerData()
+    await vi.advanceTimersByTimeAsync(0)
+    loadMock.mockClear()
+    for (let elapsed = 0; elapsed < 10_000; elapsed += 100) {
+      eventHandlers.get('dir-changed')?.({ payload: '/dest' })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(loadMock).toHaveBeenCalledWith('/dest', { recordHistory: false, silent: true })
+  })
+
+  const startIn = async (path: string) => {
+    vi.useFakeTimers()
+    const fixture = installExplorerStateMock(path)
+    const hook = useExplorerData()
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.loadMock.mockClear()
+    const change = (changed = path) => eventHandlers.get('dir-changed')?.({ payload: changed })
+    return { ...fixture, hook, change }
+  }
+
+  it('refreshes 300 ms after the last change and every two seconds while changes continue', async () => {
+    const { loadMock, change } = await startIn('/downloads')
+    change()
+    await vi.advanceTimersByTimeAsync(250)
+    change()
+    await vi.advanceTimersByTimeAsync(299)
+    expect(loadMock).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(loadMock).toHaveBeenCalledOnce()
+
+    loadMock.mockClear()
+    const refreshedAt: number[] = []
+    const start = performance.now()
+    loadMock.mockImplementation(async () => { refreshedAt.push(performance.now() - start) })
+    for (let elapsed = 0; elapsed < 8_000; elapsed += 100) {
+      change()
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(refreshedAt.length).toBeGreaterThanOrEqual(3)
+    expect(refreshedAt.length).toBeLessThanOrEqual(4)
+    refreshedAt.reduce((previous, at) => {
+      expect(at - previous).toBeLessThanOrEqual(2_100)
+      return at
+    }, 0)
+  })
+
+  it('lists a slow folder one refresh at a time and rests as long in between', async () => {
+    const { loadMock, change } = await startIn('/slow')
+    let running = 0
+    let overlapped = false
+    loadMock.mockImplementation(async () => {
+      overlapped ||= running > 0
+      running += 1
+      await new Promise(resolve => setTimeout(resolve, 3_000))
+      running -= 1
+    })
+    // Two seconds of waiting, then three of listing and three of rest in turn.
+    for (let elapsed = 0; elapsed < 19_000; elapsed += 100) {
+      change()
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(overlapped).toBe(false)
+    expect(loadMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('refreshes once more for a change that came while the folder was being listed', async () => {
+    const { loadMock, change } = await startIn('/downloads')
+    loadMock.mockImplementationOnce(() => new Promise<void>(resolve => { setTimeout(resolve, 100) }))
+    change()
+    await vi.advanceTimersByTimeAsync(350)
+    expect(loadMock).toHaveBeenCalledOnce()
+    change()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(loadMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(loadMock).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['dir-changed', 'cloud-dir-refreshed'])('catches up on %s once another load has ended', async event => {
+    const path = event === 'dir-changed' ? '/downloads' : 'rclone://work/docs'
+    const { loadMock, loading } = await startIn(path)
+    loading.set(true)
+    eventHandlers.get(event)?.({ payload: event === 'dir-changed' ? path : { path } })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(loadMock).not.toHaveBeenCalled()
+    loading.set(false)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(loadMock).toHaveBeenCalledExactlyOnceWith(path, { recordHistory: false, silent: true })
+  })
+
+  it('does not replace search results when a cloud folder was refreshed in the background', async () => {
+    const { loadMock, searchMode } = await startIn('rclone://work/docs')
+    searchMode.set(true)
+    eventHandlers.get('cloud-dir-refreshed')?.({ payload: { path: 'rclone://work/docs' } })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(loadMock).not.toHaveBeenCalled()
+  })
+
+  it('starts afresh in a new folder although a refresh of the last one hangs', async () => {
+    const { loadMock, current, change } = await startIn('/mnt/dead')
+    loadMock.mockImplementationOnce(() => new Promise<void>(() => {}))
+    change()
+    await vi.advanceTimersByTimeAsync(300)
+    change()
+    current.set('/downloads')
+    loadMock.mockClear()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(loadMock).not.toHaveBeenCalled()
+    change('/downloads')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(loadMock).toHaveBeenCalledExactlyOnceWith('/downloads', { recordHistory: false, silent: true })
+  })
+
+  it('skips drive polls while one is running and lists once more after a change', async () => {
+    vi.useFakeTimers()
+    const { mountsPollMs, loadPartitionsMock } = installExplorerStateMock('~')
+    mountsPollMs.set(500)
+    useExplorerData()
+    await vi.advanceTimersByTimeAsync(0)
+    loadPartitionsMock.mockClear()
+    let finish!: () => void
+    loadPartitionsMock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(loadPartitionsMock).toHaveBeenCalledOnce()
+    eventHandlers.get('volumes-changed')?.({ payload: null })
+    await vi.advanceTimersByTimeAsync(200)
+    expect(loadPartitionsMock).toHaveBeenCalledOnce()
+    finish()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(loadPartitionsMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(loadPartitionsMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('repeats a cloud search on refresh without announcing that the folder is loading', async () => {
+    const { loadMock, loadDetailedMock, searchMode } = installExplorerStateMock('rclone://work/docs')
+    const activityApi = createActivity()
+    const start = vi.spyOn(activityApi, 'start')
+    const explorer = useExplorerData({ activityApi })
+    searchMode.set(true)
+    await explorer.load('rclone://work/docs', { recordHistory: false, forceRefresh: true })
+    expect(start).not.toHaveBeenCalled()
+    expect(loadDetailedMock).not.toHaveBeenCalled()
+    expect(loadMock).toHaveBeenCalledWith('rclone://work/docs', { recordHistory: false, forceRefresh: true })
+  })
 })

@@ -1,5 +1,5 @@
 import type { Entry, SortDirection, SortField } from '../model/types'
-import { mapNameLower } from './helpers'
+import { comparableName, mapNameLower } from './helpers'
 
 const compareString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 
@@ -45,7 +45,7 @@ export const sortExplorerEntriesInMemory = (
 ) => {
   const dir = spec.direction === 'asc' ? 1 : -1
   const decorated = list.map((entry, index) => {
-    const nameKey = entry.nameLower ?? entry.name.toLowerCase()
+    const nameKey = entry.nameLower ?? comparableName(entry.name)
     return {
       entry,
       index,

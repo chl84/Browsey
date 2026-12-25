@@ -1,5 +1,6 @@
 import { mount, tick, unmount } from 'svelte'
 import { afterEach, expect, it, vi } from 'vitest'
+import { DEFAULT_SHORTCUTS } from '@/features/shortcuts'
 import TopbarActionMenu from './TopbarActionMenu.svelte'
 
 const components: ReturnType<typeof mount>[] = []
@@ -25,4 +26,13 @@ it('returns focus to the opener before an action opens its dialog', async () => 
   document.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click()
   expect(onSelect).toHaveBeenCalledWith('open-settings')
   expect(focusAtAction).toBe(opener)
+})
+it('shows the shortcuts as they are bound now', async () => {
+  const shortcuts = DEFAULT_SHORTCUTS.map(shortcut => shortcut.commandId === 'search' ? { ...shortcut, accelerator: 'F3' } : shortcut)
+  components.push(mount(TopbarActionMenu, { target: document.body, props: { open: true, shortcuts } }))
+  await tick()
+  const shown = Array.from(document.querySelectorAll('.menu button'), item => item.textContent!.replace(/\s+/g, ' ').trim())
+  expect(shown).toContain('Settings… Ctrl+S')
+  expect(shown).toContain('Search F3')
+  expect(shown).toContain('Show Hidden Files Ctrl+H')
 })

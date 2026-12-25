@@ -244,6 +244,7 @@ dependencies = [
  "flate2",
  "gio",
  "gtk",
+ "icu_normalizer",
  "image",
  "jpeg-decoder",
  "libc",

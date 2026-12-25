@@ -3,13 +3,20 @@
   import { iconPath as assetIconPath, formatSize, formatItems } from '../utils'
   import { iconPath as iconPathById } from '../helpers/icons'
   import BrowseyIcon from '@/shared/icons/BrowseyIcon.svelte'
+  import { tooltip } from '@/shared/ui/tooltip'
   import type { Entry } from '../model/types'
   import { fullNameTooltip } from '../helpers/fullNameTooltip'
+  import EntryFolder from './EntryFolder.svelte'
+  import { entryFolder, entryLocation, entryNameParts } from './entryLabels'
   import { createThumbnailLoader } from '../thumbnailLoader'
   import { onDestroy } from 'svelte'
   import { convertFileSrc } from '@/shared/lib/tauri'
 
   export let currentPath = ''
+  export let loading = false
+  export let emptyMessage = 'No items here.'
+  export let searchMode = false
+  export let filterValue = ''
   export let videoThumbs = true
   export let cloudThumbs = false
   export let thumbnailsEnabled = true
@@ -82,7 +89,6 @@
   export let clipboardMode: 'copy' | 'cut' = 'copy'
   export let clipboardPaths: Set<string> = new Set()
   export let isHidden: (entry: Entry) => boolean = () => false
-  export let displayName: (entry: Entry) => string = (e) => e.name
   export let onWheel: (event: WheelEvent) => void = () => {}
   export let selectionActive = false
   export let selectionRect: { x: number; y: number; width: number; height: number } = {
@@ -110,6 +116,22 @@
 
   const readOnlyIcon = assetIconPath('status/eye-svgrepo-com.svg')
   const lockIcon = assetIconPath('status/padlock.svg')
+
+  $: folderContext = { currentPath, searchMode, query: filterValue }
+
+  // A click in the empty area focuses the grid, but only keyboard focus is worth a ring around it.
+  let pointerFocus = false
+
+  const describe = (entry: Entry, folder: string | null) => {
+    const parts = [folder === null ? entry.name : entryLocation(entry)]
+    if (entry.kind === 'file' && entry.size !== null && entry.size !== undefined) {
+      parts.push(formatSize(entry.size))
+    } else if (entry.kind === 'dir' && entry.items !== null && entry.items !== undefined) {
+      const items = formatItems(entry.items)
+      if (items) parts.push(items)
+    }
+    return parts.join(' • ')
+  }
 
   const observeThumb = (node: Element, payload: { entry: Entry; thumbnailsEnabled: boolean }) => {
     let binding: ReturnType<typeof thumbLoader.observe> | null = null
@@ -149,6 +171,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions -->
   <div
     class="grid"
+    class:pointer-focus={pointerFocus}
     data-drop-background
     data-drop-scroll
     role="group"
@@ -160,15 +183,24 @@
     on:wheel|nonpassive={onWheel}
     on:contextmenu={onRowsContextMenu}
     on:click={onRowsClick}
-    on:mousedown={onRowsMousedown}
-    on:keydown={onRowsKeydown}
+    on:focusout={() => { pointerFocus = false }}
+    on:mousedown={(event) => {
+      onRowsMousedown(event)
+      pointerFocus = true
+    }}
+    on:keydown={(event) => {
+      pointerFocus = false
+      onRowsKeydown(event)
+    }}
   >
     {#if entries.length === 0}
-      <div class="muted">No items here.</div>
+      {#if !loading}<div class="muted">{emptyMessage}</div>{/if}
     {:else}
       <div class="spacer" style={`height:${totalHeight}px`}>
         <div class="grid-viewport" style={`top:${offsetY}px;`}>
           {#each visibleEntries as entry, i (entry.path)}
+            {@const name = entryNameParts(entry)}
+            {@const folder = entryFolder(entry, folderContext)}
             <button
               use:observeThumb={{ entry, thumbnailsEnabled }}
               class="card"
@@ -179,6 +211,7 @@
               class:drop-target={dragTargetPath === entry.path}
               class:drop-blocked={dragTargetPath === entry.path && !dragAllowed}
               type="button"
+              aria-pressed={selected.has(entry.path)}
               data-index={start + i}
               data-path={entry.path}
               data-drop-path={entry.kind === 'dir' ? entry.path : ''}
@@ -223,19 +256,10 @@
               {/if}
               <div
                 class="name"
-                use:fullNameTooltip={() => {
-                  const parts = [entry.name]
-                  if (entry.kind === 'file' && entry.size !== null && entry.size !== undefined) {
-                    parts.push(formatSize(entry.size))
-                  } else if (entry.kind === 'dir' && entry.items !== null && entry.items !== undefined) {
-                    const items = formatItems(entry.items)
-                    if (items) parts.push(items)
-                  }
-                  return parts.join(' • ')
-                }}
-              >
-                {displayName(entry)}
-              </div>
+                class:with-folder={folder !== null}
+                use:tooltip={{ content: () => describe(entry, folder), focusOwner: '.card' }}
+              ><span class="lines" data-ending={`…${name.extension}`}><span class="stem">{name.stem}</span><span class="extension">{name.extension}</span></span></div>
+              {#if folder !== null}<EntryFolder path={folder} />{/if}
             </button>
           {/each}
         </div>
@@ -260,6 +284,8 @@
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior-y: contain;
+    /* The virtualizer keeps the place when the columns change; the browser must not add to that. */
+    overflow-anchor: none;
     min-height: 0;
     direction: ltr;
     position: relative;
@@ -271,8 +297,12 @@
     scrollbar-gutter: stable;
   }
 
-  .grid:focus,
   .grid:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: calc(-1 * var(--focus-ring-width));
+  }
+
+  .grid.pointer-focus {
     outline: none;
   }
 
@@ -303,15 +333,16 @@
   }
 
   .card {
+    --card-fill: transparent;
     width: 100%;
     height: 100%;
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-start;
     gap: 2px;
     padding: 8px 6px;
-    background: transparent;
+    background: var(--card-fill);
     border: 1px solid transparent;
     border-radius: 0;
     text-align: center;
@@ -325,19 +356,24 @@
   }
 
   .card:hover {
-    background: var(--bg-hover);
+    --card-fill: var(--bg-hover);
     z-index: 1;
   }
 
   :global(.is-scrolling) .card:hover:not(.selected):not(.drop-target) {
-    background: transparent;
+    --card-fill: transparent;
     z-index: auto;
   }
 
   .card.selected {
-    background: var(--selection-fill);
+    --card-fill: var(--selection-fill);
     border-color: transparent;
     box-shadow: none;
+  }
+
+  /* The fill alone is hard to tell from other cards here. */
+  :global([data-high-contrast='true']) .card.selected {
+    border-color: var(--selection-border);
   }
 
   .card.cut {
@@ -345,13 +381,13 @@
   }
 
   .card.drop-target {
-    background: var(--drop-allowed-bg);
+    --card-fill: var(--drop-allowed-bg);
     border-color: var(--drop-allowed-border);
     box-shadow: var(--drop-allowed-shadow);
   }
 
   .card.drop-target.drop-blocked {
-    background: var(--drop-blocked-bg);
+    --card-fill: var(--drop-blocked-bg);
     border-color: var(--drop-blocked-border);
     box-shadow: var(--drop-blocked-shadow);
   }
@@ -361,7 +397,7 @@
   }
 
   .card:focus-visible {
-    outline: none;
+    outline-offset: calc(-1 * var(--focus-ring-width));
   }
 
   .card :global(.icon) {
@@ -389,20 +425,46 @@
   }
 
   .name {
+    --lines: 3;
+    flex-shrink: 0;
     font-weight: var(--font-weight-base);
     color: var(--fg-strong);
     line-height: 1.3;
-    max-height: calc(1.3em * 3);
-    display: -webkit-box;
-    -webkit-line-clamp: 3;
-    line-clamp: 3;
-    -webkit-box-orient: vertical;
-    box-orient: vertical;
+    max-height: calc(1.3em * var(--lines));
     overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 100%;
     width: 100%;
     text-align: center;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .name.with-folder {
+    --lines: 2;
+  }
+
+  .lines {
+    display: block;
+    position: relative;
+  }
+
+  /* An ordinary ellipsis would hide the extension of a long name. This one covers the end of the last
+     line with "….ext" once the text (100%) is taller than the label, and is out of sight above it
+     otherwise. */
+  .lines::after {
+    content: attr(data-ending);
+    position: absolute;
+    right: 0;
+    top: min(1.3em * (var(--lines) - 1), (100% - 1.3em * var(--lines)) * 10 - 6em);
+    padding-left: 0.6em;
+    background:
+      linear-gradient(to right, transparent, var(--card-fill) 0.6em),
+      linear-gradient(to right, transparent, var(--bg) 0.6em);
+  }
+
+  .card :global(.folder) {
+    flex-shrink: 0;
+    max-width: 100%;
+    line-height: 1.3;
   }
 
   .card.dragging * {

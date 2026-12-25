@@ -10,19 +10,15 @@ mod zip_format;
 
 use std::{
     fs,
-    fs::File,
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom},
+    io::{BufWriter, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc, Mutex},
+    time::SystemTime,
 };
 
 use crate::errors::domain::DomainError;
-use bzip2::read::BzDecoder;
-use flate2::read::{GzDecoder, MultiGzDecoder};
 use serde::Serialize;
-use xz2::read::XzDecoder;
 use zeroize::Zeroizing;
-use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::errors::api_error::ApiResult;
 use crate::fs_utils::{check_no_symlink_components, sanitize_path_follow, sanitize_path_nofollow};
@@ -36,13 +32,14 @@ use rar_format::{
     extract_rar, parse_rar_entries, rar_uncompressed_total_from_entries, single_root_in_rar,
 };
 use seven_z_format::{extract_7z, sevenz_uncompressed_total, single_root_in_7z};
-use tar_format::{extract_tar_with_reader, single_root_in_tar, tar_uncompressed_total};
+use tar_format::{extract_tar_file, single_root_in_tar, tar_uncompressed_total};
 use util::{
     available_disk_bytes, copy_with_progress, create_unique_dir_nofollow,
-    effective_extract_bytes_cap, ensure_dir_nofollow, map_copy_err, map_io, open_buffered_file,
-    open_unique_file, strip_known_suffixes, CreatedPaths, DiskSpaceGuard, ExtractBudget,
-    ProgressEmitter, ScanControl, SkipStats, CHUNK, EXTRACT_DISK_CHECK_INTERVAL_BYTES,
-    EXTRACT_MIN_FREE_DISK_RESERVE, EXTRACT_TOTAL_BYTES_CAP, EXTRACT_TOTAL_ENTRIES_CAP,
+    effective_extract_bytes_cap, ensure_dir_nofollow, from_unix_seconds, map_copy_err, map_io,
+    open_unique_file, restore_modified, strip_known_suffixes, AllStreams, Codec, CreatedPaths,
+    DiskSpaceGuard, ExtractBudget, ProgressEmitter, ScanControl, SkipStats, CHUNK,
+    EXTRACT_DISK_CHECK_INTERVAL_BYTES, EXTRACT_MIN_FREE_DISK_RESERVE, EXTRACT_TOTAL_BYTES_CAP,
+    EXTRACT_TOTAL_ENTRIES_CAP,
 };
 use zip_format::{extract_zip, single_root_in_zip, zip_uncompressed_total};
 
@@ -60,6 +57,19 @@ enum ArchiveKind {
     Bz2,
     Xz,
     Zstd,
+}
+
+impl ArchiveKind {
+    /// The compression around the whole file, if any.
+    fn codec(self) -> Option<Codec> {
+        match self {
+            Self::TarGz | Self::Gz => Some(Codec::Gzip),
+            Self::TarBz2 | Self::Bz2 => Some(Codec::Bzip2),
+            Self::TarXz | Self::Xz => Some(Codec::Xz),
+            Self::TarZstd | Self::Zstd => Some(Codec::Zstd),
+            Self::Zip | Self::Tar | Self::SevenZ | Self::Rar => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -109,8 +119,15 @@ pub(crate) fn are_extractable_archive_paths(paths: &[String]) -> bool {
 }
 
 #[tauri::command]
-pub fn can_extract_paths(paths: Vec<String>) -> ApiResult<bool> {
-    Ok(are_extractable_archive_paths(&paths))
+pub async fn can_extract_paths(paths: Vec<String>) -> ApiResult<bool> {
+    let task =
+        tauri::async_runtime::spawn_blocking(move || are_extractable_archive_paths(&paths)).await;
+    map_api_result(task.map_err(|error| {
+        DecompressError::new(
+            DecompressErrorCode::TaskFailed,
+            format!("Archive check failed: {error}"),
+        )
+    }))
 }
 
 pub(crate) fn extract_staged(
@@ -164,6 +181,7 @@ async fn extract_archive_impl(
     password: Option<Zeroizing<String>>,
 ) -> DecompressResult<ExtractResult> {
     let task = tauri::async_runtime::spawn_blocking(move || -> DecompressResult<ExtractResult> {
+        let _mutation = crate::tasks::mutations::begin("Extracting archive");
         do_extract_with_password(
             Some(&app),
             cancel_state,
@@ -213,6 +231,7 @@ async fn extract_archives_impl(
     progress_event: Option<String>,
 ) -> DecompressResult<Vec<ExtractBatchItem>> {
     let task = tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = crate::tasks::mutations::begin("Extracting archive");
         extract_archives_blocking(Some(app), cancel_state, undo_state, paths, progress_event)
     });
     match task.await {
@@ -489,6 +508,7 @@ fn do_extract_with_password(
 
     let control = ScanControl {
         max_bytes: budget.max_total_bytes(),
+        progress: progress.as_ref(),
         ..control
     };
     let stats = SkipStats::default();
@@ -509,11 +529,16 @@ fn do_extract_with_password(
             )?;
             dest_dir
         }
-        ArchiveKind::Tar => {
+        ArchiveKind::Tar
+        | ArchiveKind::TarGz
+        | ArchiveKind::TarBz2
+        | ArchiveKind::TarXz
+        | ArchiveKind::TarZstd => {
             let (dest_dir, strip) = choose_destination_dir(&archive_path, kind, control)?;
             created.record_dir(dest_dir.clone());
-            extract_tar_with_reader(
+            extract_tar_file(
                 &archive_path,
+                kind,
                 &dest_dir,
                 strip.as_deref(),
                 &stats,
@@ -521,79 +546,6 @@ fn do_extract_with_password(
                 &mut created,
                 cancel_token,
                 &budget,
-                |reader| Ok(Box::new(reader) as Box<dyn Read>),
-            )?;
-            dest_dir
-        }
-        ArchiveKind::TarGz => {
-            let (dest_dir, strip) = choose_destination_dir(&archive_path, kind, control)?;
-            created.record_dir(dest_dir.clone());
-            extract_tar_with_reader(
-                &archive_path,
-                &dest_dir,
-                strip.as_deref(),
-                &stats,
-                progress.as_ref(),
-                &mut created,
-                cancel_token,
-                &budget,
-                |reader| Ok(Box::new(GzDecoder::new(reader)) as Box<dyn Read>),
-            )?;
-            dest_dir
-        }
-        ArchiveKind::TarBz2 => {
-            let (dest_dir, strip) = choose_destination_dir(&archive_path, kind, control)?;
-            created.record_dir(dest_dir.clone());
-            extract_tar_with_reader(
-                &archive_path,
-                &dest_dir,
-                strip.as_deref(),
-                &stats,
-                progress.as_ref(),
-                &mut created,
-                cancel_token,
-                &budget,
-                |reader| Ok(Box::new(BzDecoder::new(reader)) as Box<dyn Read>),
-            )?;
-            dest_dir
-        }
-        ArchiveKind::TarXz => {
-            let (dest_dir, strip) = choose_destination_dir(&archive_path, kind, control)?;
-            created.record_dir(dest_dir.clone());
-            extract_tar_with_reader(
-                &archive_path,
-                &dest_dir,
-                strip.as_deref(),
-                &stats,
-                progress.as_ref(),
-                &mut created,
-                cancel_token,
-                &budget,
-                |reader| Ok(Box::new(XzDecoder::new(reader)) as Box<dyn Read>),
-            )?;
-            dest_dir
-        }
-        ArchiveKind::TarZstd => {
-            let (dest_dir, strip) = choose_destination_dir(&archive_path, kind, control)?;
-            created.record_dir(dest_dir.clone());
-            extract_tar_with_reader(
-                &archive_path,
-                &dest_dir,
-                strip.as_deref(),
-                &stats,
-                progress.as_ref(),
-                &mut created,
-                cancel_token,
-                &budget,
-                |reader| {
-                    ZstdDecoder::new(reader)
-                        .map(|r| Box::new(r) as Box<dyn Read>)
-                        .map_err(|e| {
-                            DecompressError::from_external_message(format!(
-                                "Failed to create zstd decoder: {e}"
-                            ))
-                        })
-                },
             )?;
             dest_dir
         }
@@ -629,69 +581,49 @@ fn do_extract_with_password(
             )?;
             dest_dir
         }
-        ArchiveKind::Gz => decompress_single_with_reader(
-            &archive_path,
-            parent,
-            progress.as_ref(),
-            &mut created,
-            cancel_token,
-            &budget,
-            |reader| Ok(Box::new(MultiGzDecoder::new(reader)) as Box<dyn Read>),
-        )?,
-        ArchiveKind::Bz2 => decompress_single_with_reader(
-            &archive_path,
-            parent,
-            progress.as_ref(),
-            &mut created,
-            cancel_token,
-            &budget,
-            |reader| Ok(Box::new(BzDecoder::new(reader)) as Box<dyn Read>),
-        )?,
-        ArchiveKind::Xz => decompress_single_with_reader(
-            &archive_path,
-            parent,
-            progress.as_ref(),
-            &mut created,
-            cancel_token,
-            &budget,
-            |reader| Ok(Box::new(XzDecoder::new(reader)) as Box<dyn Read>),
-        )?,
-        ArchiveKind::Zstd => decompress_single_with_reader(
-            &archive_path,
-            parent,
-            progress.as_ref(),
-            &mut created,
-            cancel_token,
-            &budget,
-            |reader| {
-                ZstdDecoder::new(reader)
-                    .map(|r| Box::new(r) as Box<dyn Read>)
-                    .map_err(|e| {
-                        DecompressError::from_external_message(format!(
-                            "Failed to create zstd decoder: {e}"
-                        ))
-                    })
-            },
-        )?,
+        ArchiveKind::Gz | ArchiveKind::Bz2 | ArchiveKind::Xz | ArchiveKind::Zstd => {
+            // Like the command-line tools, fall back to the date of the compressed file.
+            let modified = matches!(kind, ArchiveKind::Gz)
+                .then(|| gzip_modified(&archive_path))
+                .flatten()
+                .or_else(|| meta.modified().ok());
+            let codec = kind.codec().ok_or("Unsupported archive format")?;
+            let reader = AllStreams::open(&archive_path, codec, cancel_token)
+                .map_err(map_io("open compressed file"))?;
+            decompress_single(
+                reader,
+                &archive_path,
+                parent,
+                modified,
+                progress.as_ref(),
+                &mut created,
+                cancel_token,
+                &budget,
+            )?
+        }
     };
 
-    let backup = temp_backup_path(&destination).map_err(|e| {
-        DecompressError::new(
-            DecompressErrorCode::TaskFailed,
-            format!("Cannot allocate undo backup: {e}"),
-        )
-    })?;
-    created.finish_permissions()?;
+    created.finish_dirs()?;
     if owns_progress {
         if let Some(p) = progress.as_ref() {
             p.finish();
         }
     }
     created.disarm();
-    let action = Action::Create {
-        path: destination.clone(),
-        backup,
+    let result = ExtractResult {
+        destination: destination.to_string_lossy().into_owned(),
+        skipped_symlinks: stats.symlinks.load(std::sync::atomic::Ordering::Relaxed),
+        skipped_entries: stats.unsupported.load(std::sync::atomic::Ordering::Relaxed),
     };
+    let backup = match temp_backup_path(&destination) {
+        Ok(backup) => backup,
+        Err(error) => {
+            // The files are complete. A full home disk must not cost the user this work.
+            tracing::warn!(%error, "extraction finished without undo");
+            return Ok(result);
+        }
+    };
+    let action = Action::created(destination.clone(), backup);
     if let Some(list) = batch_actions.as_ref() {
         if let Ok(mut guard) = list.lock() {
             guard.push(action);
@@ -700,11 +632,7 @@ fn do_extract_with_password(
         let _ = undo.record_applied(action);
     }
 
-    Ok(ExtractResult {
-        destination: destination.to_string_lossy().into_owned(),
-        skipped_symlinks: stats.symlinks.load(std::sync::atomic::Ordering::Relaxed),
-        skipped_entries: stats.unsupported.load(std::sync::atomic::Ordering::Relaxed),
-    })
+    Ok(result)
 }
 
 fn archive_root_name(path: &Path) -> String {
@@ -853,35 +781,12 @@ fn choose_destination_dir(
     }
 }
 
-fn decompress_single_with_reader<F>(
-    archive_path: &Path,
-    parent: &Path,
-    progress: Option<&ProgressEmitter>,
-    created: &mut CreatedPaths,
-    cancel: Option<&AtomicBool>,
-    budget: &ExtractBudget,
-    wrap: F,
-) -> DecompressResult<PathBuf>
-where
-    F: FnOnce(BufReader<File>) -> DecompressResult<Box<dyn Read>>,
-{
-    let reader = open_buffered_file(archive_path, "open compressed file")?;
-    let reader = wrap(reader)?;
-    decompress_single(
-        reader,
-        archive_path,
-        parent,
-        progress,
-        created,
-        cancel,
-        budget,
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 fn decompress_single<R: Read>(
     mut reader: R,
     archive: &Path,
     parent: &Path,
+    modified: Option<SystemTime>,
     progress: Option<&ProgressEmitter>,
     created: &mut CreatedPaths,
     cancel: Option<&AtomicBool>,
@@ -917,7 +822,20 @@ fn decompress_single<R: Read>(
     copy_with_progress(&mut reader, &mut out, progress, cancel, budget, &mut buf).map_err(|e| {
         DecompressError::from_external_message(map_copy_err("write decompressed file", e))
     })?;
+    restore_modified(out.get_ref(), modified);
     Ok(dest_path)
+}
+
+/// The original date, which most gzip writers store in the header.
+fn gzip_modified(path: &Path) -> Option<SystemTime> {
+    let mut header = [0u8; 8];
+    crate::fs_utils::open_regular_file_nofollow(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .ok()?;
+    match u32::from_le_bytes([header[4], header[5], header[6], header[7]]) {
+        0 => None,
+        seconds => from_unix_seconds(seconds.into(), 0),
+    }
 }
 
 fn gzip_uncompressed_size(path: &Path) -> DecompressResult<u64> {

@@ -75,6 +75,28 @@ impl RcloneCloudProvider {
         &self.cli
     }
 
+    /// Refuses a move out of Google Drive that would lose data. A native Google
+    /// document only leaves as an Office export, and a folder shortcut would take
+    /// the linked folder's files along. Other providers have neither.
+    pub(crate) fn ensure_movable_out_of_drive(
+        &self,
+        path: &CloudPath,
+        cancel: Option<&AtomicBool>,
+    ) -> CloudCommandResult<()> {
+        self.ensure_movable_out_of_drive_impl(path, cancel)
+    }
+
+    /// Removes the source of a finished move. It goes to the provider's trash where
+    /// there is one, so the user can still get it back. A folder must be empty.
+    pub(crate) fn remove_moved_source(
+        &self,
+        path: &CloudPath,
+        is_dir: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> CloudCommandResult<()> {
+        self.remove_moved_source_impl(path, is_dir, cancel)
+    }
+
     pub(crate) fn list_dir_with_read_options(
         &self,
         path: &CloudPath,
@@ -228,10 +250,10 @@ impl CloudProvider for RcloneCloudProvider {
         src: &CloudPath,
         dst: &CloudPath,
         overwrite: bool,
-        prechecked: bool,
+        _prechecked: bool,
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()> {
-        self.move_entry_impl(src, dst, overwrite, prechecked, cancel)
+        self.move_entry_impl(src, dst, overwrite, cancel)
     }
 
     fn copy_entry(
@@ -239,10 +261,10 @@ impl CloudProvider for RcloneCloudProvider {
         src: &CloudPath,
         dst: &CloudPath,
         overwrite: bool,
-        prechecked: bool,
+        _prechecked: bool,
         cancel: Option<&AtomicBool>,
     ) -> CloudCommandResult<()> {
-        self.copy_entry_impl(src, dst, overwrite, prechecked, cancel)
+        self.copy_entry_impl(src, dst, overwrite, cancel)
     }
 
     fn download_file(

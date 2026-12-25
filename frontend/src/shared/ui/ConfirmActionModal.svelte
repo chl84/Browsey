@@ -1,5 +1,6 @@
 <script lang="ts">
   import ModalShell from './ModalShell.svelte'
+  import { visibleText } from './visibleText'
 
   export let open = false
   export let title = 'Confirm action'
@@ -25,7 +26,7 @@
   >
     <svelte:fragment slot="header">{title}</svelte:fragment>
     {#if message}
-      <p class="muted">{message}</p>
+      <p class="muted" aria-live="assertive">{visibleText(message, { keepLineBreaks: true })}</p>
     {/if}
     <div slot="actions">
       <button type="button" data-cancel="1" class="secondary" on:click={onCancel} disabled={busy}>{cancelLabel}</button>
