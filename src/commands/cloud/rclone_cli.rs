@@ -1055,7 +1055,8 @@ mod tests {
         let waited = started.elapsed();
         std::fs::remove_dir_all(root).unwrap();
         assert!(child.try_wait().unwrap().is_some(), "must be reaped");
-        assert!(waited >= std::time::Duration::from_millis(200));
+        // wait-timeout 0.2.1 truncates remaining sub-millisecond poll timeouts to integer ms.
+        assert!(waited >= std::time::Duration::from_millis(180));
         assert!(waited < std::time::Duration::from_secs(5));
     }
 
