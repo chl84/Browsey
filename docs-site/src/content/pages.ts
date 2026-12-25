@@ -932,7 +932,7 @@ capabilities/default.json`,
           "Interface. Names always show their extension and mark hidden characters, Enter presses the focused button, any letter starts a filter, and the default sort is always saved. Selection, fields and errors are exposed to screen readers, focus is visible in every theme, column filters work from the keyboard, and dialogs and menus fit small windows.",
           "Development tooling security. Update transitive npm lockfile packages (`postcss-selector-parser` 7.2.1, `semver` 7.8.6) and override `css-what` (8.1.0), `domutils` (4.1.2) and `parse5` (8.1.1) in the frontend and docs-site development toolchains to resolve moderate and high npm advisories.",
         ],
-        note: 'See CHANGELOG.md and docs/releases/1.0.9.md for full changes. Release preparation does not confirm testing or publication; review validation evidence before publishing.',
+        note: 'RPM, DEB and SHA256SUMS are published on GitHub. See CHANGELOG.md and docs/releases/1.0.9.md for full changes, validation evidence and remaining platform acceptance checks.',
       },
       {
         id: 'v1-0-8',
