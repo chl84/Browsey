@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.9 — 2026-12-25
+
 - **Cloud transfers.** A transfer no longer ends when an idle background
   thread does, which 1.0.8 introduced. If rclone restarts during a transfer,
   the outcome is reported as unknown and the source is kept; earlier, a killed
